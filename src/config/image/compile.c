@@ -156,32 +156,14 @@ static uint64_t target(cfg_context_t *c, const char *name, int groups) {
                 return c->image->groups[i].id;
     return 0;
 }
-/* Adapter from module diagnostics to image diagnostics. Messages are static
- * text from the module; the field name only extends the path. A position of
- * zero (a view assembled without one) falls back to the record's. */
-typedef struct node_sink {
-    cfg_context_t *c;
-    const char *path;
-    uint32_t line, column;
-    unsigned reported;
-} node_sink_t;
-static void node_report(void *context, uint32_t line, uint32_t column, const char *field, solaris_status_t status,
-                        const char *message) {
-    node_sink_t *sink = context;
-    char path[256];
-    (void)snprintf(path, sizeof(path), "%s%s%s", sink->path, field ? "." : "", field ? field : "");
-    cfg_node_t at = {.line = line ? line : sink->line, .column = line ? column : sink->column};
-    cfg_fail(sink->c, &at, path, status, message);
-    ++sink->reported;
-}
 /* Compiles one record through its module; the module owns every field, name,
  * default and range. Returns the compiled configuration or NULL after
  * reporting. */
 static solaris_module_config_t *module_compile(cfg_context_t *c, const solaris_outbound_module_t *module,
                                                const solaris_config_view_t *view, const char *path, uint32_t line,
                                                uint32_t column) {
-    node_sink_t state = {c, path, line, column, 0};
-    solaris_config_sink_t sink = {&state, node_report};
+    cfg_sink_t state;
+    solaris_config_sink_t sink = cfg_sink(c, &state, path, line, column);
     solaris_module_config_t *config = NULL;
     solaris_status_t rc = solaris_registry_compile(c->registry, module->name, view, &sink, &config, NULL);
     if (rc != SOLARIS_OK && !state.reported) {
