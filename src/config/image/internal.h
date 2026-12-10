@@ -3,6 +3,7 @@
 #include "contracts/config/dns.h"
 #include "contracts/config/image.h"
 #include "contracts/io/buffer.h"
+#include "contracts/module/module.h"
 #include "runtime/memory/alignment.h"
 #include <stdatomic.h>
 #include <stdio.h>
@@ -49,6 +50,7 @@ typedef struct cfg_context {
     solaris_config_options_t options;
     solaris_budget_t *budget;
     cfg_arena_t ast;
+    solaris_registry_t *registry;
     solaris_config_t *image;
     solaris_diagnostics_t *diagnostics;
     solaris_status_t status;

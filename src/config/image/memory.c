@@ -80,6 +80,8 @@ void solaris_config_release(solaris_config_t *c)
 {
     if (c && atomic_fetch_sub_explicit(&c->references, 1, memory_order_acq_rel) == 1) {
         if (c->dns) solaris_hosts_release(c->dns->validated_hosts);
+        for (size_t i = 0; i < c->snapshot.node_count; ++i)
+            solaris_module_config_release(c->nodes[i].module);
         cfg_arena_clear(&c->arena);
         solaris_memory_free(c);
     }

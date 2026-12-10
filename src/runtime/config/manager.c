@@ -1209,7 +1209,7 @@ static void prepare_start_owners(request_t *request)
     solaris_status_t rc = SOLARIS_OK;
     if (!manager->replay)
         for (size_t i = 0; i < node_count; ++i)
-            if (!strcmp(nodes[i].type, "shadowsocks")) {
+            if (nodes[i].requirements & SOLARIS_MODULE_REQUIRES_REPLAY) {
                 rc = solaris_replay_create(budget, 16384, 0, NULL, NULL, &manager->replay);
                 break;
             }

@@ -1,13 +1,6 @@
 #include "config/image/internal.h"
 #include "contracts/io/address.h"
 #include "solaris_builtin_modules.h"
-#if SOLARIS_HAS_SHADOWSOCKS
-#include "adapters/outbound/shadowsocks/internal.h"
-#endif
-#if SOLARIS_HAS_VLESS
-#include "adapters/outbound/vless/encryption/config.h"
-#endif
-#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -163,228 +156,130 @@ static uint64_t target(cfg_context_t *c, const char *name, int groups) {
                 return c->image->groups[i].id;
     return 0;
 }
-static int available(const char *type) {
-    if (!strcmp(type, "direct"))
-        return SOLARIS_HAS_DIRECT;
-    if (!strcmp(type, "block"))
-        return SOLARIS_HAS_BLOCK;
-    if (!strcmp(type, "socks5"))
-        return SOLARIS_HAS_SOCKS5;
-    if (!strcmp(type, "shadowsocks"))
-        return SOLARIS_HAS_SHADOWSOCKS;
-    if (!strcmp(type, "vless"))
-        return SOLARIS_HAS_VLESS;
-    if (!strcmp(type, "anytls"))
-        return SOLARIS_HAS_ANYTLS;
-    return 0;
+/* Adapter from module diagnostics to image diagnostics. Messages are static
+ * text from the module; the field name only extends the path. A position of
+ * zero (a view assembled without one) falls back to the record's. */
+typedef struct node_sink {
+    cfg_context_t *c;
+    const char *path;
+    uint32_t line, column;
+    unsigned reported;
+} node_sink_t;
+static void node_report(void *context, uint32_t line, uint32_t column, const char *field, solaris_status_t status,
+                        const char *message) {
+    node_sink_t *sink = context;
+    char path[256];
+    (void)snprintf(path, sizeof(path), "%s%s%s", sink->path, field ? "." : "", field ? field : "");
+    cfg_node_t at = {.line = line ? line : sink->line, .column = line ? column : sink->column};
+    cfg_fail(sink->c, &at, path, status, message);
+    ++sink->reported;
 }
-static solaris_config_view_t *module_view(cfg_context_t *c, cfg_node_t *map, solaris_config_field_t **fields) {
-    solaris_config_view_t *view = cfg_alloc(&c->image->arena, sizeof(*view));
-    *fields = cfg_alloc(&c->image->arena, 24 * sizeof(**fields));
-    if (!view || !*fields) {
-        cfg_fail(c, map, "$", SOLARIS_ENOMEM, "configuration memory budget exhausted");
+/* Compiles one record through its module; the module owns every field, name,
+ * default and range. Returns the compiled configuration or NULL after
+ * reporting. */
+static solaris_module_config_t *module_compile(cfg_context_t *c, const solaris_outbound_module_t *module,
+                                               const solaris_config_view_t *view, const char *path, uint32_t line,
+                                               uint32_t column) {
+    node_sink_t state = {c, path, line, column, 0};
+    solaris_config_sink_t sink = {&state, node_report};
+    solaris_module_config_t *config = NULL;
+    solaris_status_t rc = solaris_registry_compile(c->registry, module->name, view, &sink, &config, NULL);
+    if (rc != SOLARIS_OK && !state.reported) {
+        cfg_node_t at = {.line = line, .column = column};
+        cfg_fail(c, &at, path, rc, rc == SOLARIS_ENOMEM ? "configuration memory budget exhausted" : "invalid node");
+    }
+    if (rc != SOLARIS_OK) {
+        solaris_module_config_release(config);
         return NULL;
     }
-    view->kind = SOLARIS_CONFIG_MAP;
-    view->line = map ? map->line : 0;
-    view->column = map ? map->column : 0;
-    view->value.map.fields = *fields;
-    return view;
+    return config;
 }
-static void add_string(solaris_config_view_t *view, solaris_config_field_t *fields, const char *key, const char *value,
-                       cfg_node_t *source) {
-    if (!value)
-        return;
-    solaris_config_field_t *f = &fields[view->value.map.count++];
-    f->name = key;
-    f->value = (solaris_config_view_t){.kind = SOLARIS_CONFIG_STRING,
-                                       .line = source ? source->line : 0,
-                                       .column = source ? source->column : 0,
-                                       .value.string = {value, strlen(value)}};
+static solaris_config_node_t *node_add(cfg_context_t *c, uint64_t id, const char *name, const char *type, int udp,
+                                       solaris_module_config_t *config, uint32_t line, uint32_t column) {
+    solaris_config_node_t *out = &c->image->nodes[c->image->snapshot.node_count++];
+    *out = (solaris_config_node_t){.id = id,
+                                   .name = name,
+                                   .type = type,
+                                   .udp_enabled = (uint32_t)udp,
+                                   .module = config,
+                                   .requirements = solaris_module_config_requirements(config),
+                                   .line = line,
+                                   .column = column};
+    return out;
 }
-static void add_integer(solaris_config_view_t *view, solaris_config_field_t *fields, const char *key, uint64_t value,
-                        cfg_node_t *source, int boolean) {
-    solaris_config_field_t *f = &fields[view->value.map.count++];
-    f->name = key;
-    f->value = (solaris_config_view_t){.kind = boolean ? SOLARIS_CONFIG_BOOL : SOLARIS_CONFIG_INTEGER,
-                                       .line = source ? source->line : 0,
-                                       .column = source ? source->column : 0};
-    if (boolean)
-        f->value.value.boolean = value != 0;
-    else
-        f->value.value.integer = (int64_t)value;
+/* Reserved parameters the common compiler consumes; the rest, including the
+ * server and port positionals, goes to the module as strings with positions. */
+static int common_key(const char *key) {
+    const char *common[] = {"name", "type", "udp-relay", "network"};
+    return name_in(key, common, sizeof(common) / sizeof(*common));
 }
 static void node_compile(cfg_context_t *c, cfg_node_t *map, size_t index) {
     char path[256];
     (void)snprintf(path, sizeof(path), "Proxy[%zu]", index);
+    if (!map || map->kind != CFG_MAP) {
+        cfg_fail(c, map, path, SOLARIS_EINVAL, "expected a proxy map");
+        return;
+    }
     const char *name = text_field(c, map, "name", path, 1, 127, 0);
     const char *type = text_field(c, map, "type", path, 1, 31, 0);
     if (!name || !type)
         return;
-    const char *public_types[] = {"direct", "reject", "socks5", "ss", "vless", "anytls"};
-    if (!name_in(type, public_types, sizeof(public_types) / sizeof(*public_types))) {
-        cfg_fail(c, get(map, "type"), path, SOLARIS_ENOTSUP, "unsupported public protocol type");
-        return;
-    }
-    if (!strcmp(type, "ss"))
-        type = "shadowsocks";
-    else if (!strcmp(type, "reject"))
-        type = "block";
-    if (!available(type)) {
-        cfg_fail(c, get(map, "type"), path, SOLARIS_ENOTSUP, "protocol is unsupported or disabled in this build");
+    const solaris_outbound_module_t *module = solaris_registry_find(c->registry, type);
+    if (!module) {
+        cfg_fail(c, get(map, "type"), path, SOLARIS_ENOTSUP, "unknown or disabled in this build");
         return;
     }
     uint64_t id = identity(name);
     if (!register_name(c, get(map, "name"), path, name, id))
         return;
-    const char *common[] = {"name", "type", "udp-relay", "server", "port", "network"};
-    const char *specific_ss[] = {"encrypt-method", "password", "udp-over-tcp", "udp-over-tcp-version"};
-    const char *specific_vless[] = {"uuid", "flow", "encryption", "tls", "tls-server-name", "packet-encoding"};
-    const char *specific_anytls[] = {"password", "tls-server-name", "idle-session-timeout-ms",
-                                     "idle-session-check-interval-ms", "min-idle-session"};
-    const char *specific_socks[] = {"username", "password"};
-    const char *const *specific = NULL;
-    size_t specific_count = 0;
-    if (!strcmp(type, "shadowsocks")) {
-        specific = specific_ss;
-        specific_count = sizeof(specific_ss) / sizeof(*specific_ss);
-    } else if (!strcmp(type, "vless")) {
-        specific = specific_vless;
-        specific_count = sizeof(specific_vless) / sizeof(*specific_vless);
-    } else if (!strcmp(type, "anytls")) {
-        specific = specific_anytls;
-        specific_count = sizeof(specific_anytls) / sizeof(*specific_anytls);
-    } else if (!strcmp(type, "socks5")) {
-        specific = specific_socks;
-        specific_count = sizeof(specific_socks) / sizeof(*specific_socks);
+    const unsigned errors = c->errors;
+    cfg_node_t *server = get(map, "server"), *port = get(map, "port");
+    if (module->address && (!server || !port))
+        cfg_fail(c, map, path, SOLARIS_EINVAL, "protocol requires address and port");
+    else if (!module->address && (server || port))
+        cfg_fail(c, server ? server : port, path, SOLARIS_EINVAL, "protocol takes no address or port");
+    cfg_node_t *network = get(map, "network");
+    if (network) {
+        char full[256];
+        path_field(full, path, "network");
+        const char *carrier = text_field(c, map, "network", path, 0, 16, 1);
+        if (!module->address)
+            cfg_fail(c, network, full, SOLARIS_ENOTSUP, "field is unsupported for this protocol");
+        else if (carrier && *carrier && strcmp(carrier, "tcp"))
+            cfg_fail(c, network, full, SOLARIS_ENOTSUP, "only TCP carrier is implemented");
     }
-    if (!map || map->kind != CFG_MAP) {
-        cfg_fail(c, map, path, SOLARIS_EINVAL, "expected a proxy map");
-        return;
-    }
+    int udp = bool_field(c, map, "udp-relay", path, module->udp_default);
+    size_t count = 0;
     for (cfg_node_t *key = map->children; key; key = key->next->next)
-        if (!name_in(key->scalar, common, sizeof(common) / sizeof(*common)) &&
-            !name_in(key->scalar, specific, specific_count)) {
-            char full[256];
-            path_field(full, path, "unknown-field");
-            cfg_fail(c, key, full, SOLARIS_ENOTSUP, "unknown or unsupported protocol field");
-        }
-    const char *network = text_field(c, map, "network", path, 0, 16, 1);
-    if (network && *network && strcmp(network, "tcp"))
-        cfg_fail(c, get(map, "network"), path, SOLARIS_ENOTSUP, "only TCP carrier is implemented");
-    solaris_config_node_t *out = &c->image->nodes[c->image->snapshot.node_count++];
-    *out = (solaris_config_node_t){
-        .id = id,
-        .name = name,
-        .type = type,
-        .udp_enabled = bool_field(c, map, "udp-relay", path, !strcmp(type, "direct") || !strcmp(type, "block")),
-        .line = map->line,
-        .column = map->column};
-    solaris_config_field_t *fields;
-    solaris_config_view_t *view = module_view(c, map, &fields);
-    out->fields = view;
-    if (!view)
-        return;
-    if (!strcmp(type, "direct") || !strcmp(type, "block")) {
-        for (cfg_node_t *key = map->children; key; key = key->next->next)
-            if (strcmp(key->scalar, "name") && strcmp(key->scalar, "type") && strcmp(key->scalar, "udp-relay"))
-                cfg_fail(c, key, path, SOLARIS_ENOTSUP, "field is unsupported for this protocol");
+        count += !common_key(key->scalar);
+    solaris_config_field_t *fields = cfg_alloc(&c->ast, (count ? count : 1) * sizeof(*fields));
+    solaris_config_view_t *view = cfg_alloc(&c->ast, sizeof(*view));
+    if (!fields || !view) {
+        cfg_fail(c, map, path, SOLARIS_ENOMEM, "configuration memory budget exhausted");
         return;
     }
-    const char *server = text_field(c, map, "server", path, 1, 255, 0);
-    uint64_t port = uint_field(c, map, "port", path, 0, 1, 65535, 1);
-    solaris_address_t address;
-    if (server && solaris_address_parse(server, (uint16_t)port, &address) != SOLARIS_OK)
-        cfg_fail(c, get(map, "server"), path, SOLARIS_EINVAL, "invalid server address");
-    add_string(view, fields, "server", server, get(map, "server"));
-    add_integer(view, fields, "port", port, get(map, "port"), 0);
-    if (!strcmp(type, "socks5")) {
-        const char *user = text_field(c, map, "username", path, 0, 255, 0),
-                   *password = text_field(c, map, "password", path, 0, 255, 0);
-        if (!!user != !!password)
-            cfg_fail(c, map, path, SOLARIS_EINVAL, "username and password must both be provided");
-        add_string(view, fields, "username", user, get(map, "username"));
-        add_string(view, fields, "password", password, get(map, "password"));
-    } else if (!strcmp(type, "shadowsocks")) {
-        const char *cipher = text_field(c, map, "encrypt-method", path, 1, 63, 0),
-                   *password = text_field(c, map, "password", path, 1, 1024, 0);
-        int uot = bool_field(c, map, "udp-over-tcp", path, 0);
-        uint64_t version = uint_field(c, map, "udp-over-tcp-version", path, 0, 0, 2, 0);
-        if (uot && version != 2)
-            cfg_fail(c, map, path, SOLARIS_ENOTSUP,
-                     "UoT requires explicit udp-over-tcp-version=2; legacy is unsupported");
-#if SOLARIS_HAS_SHADOWSOCKS
-        solaris_ss_key_t key;
-        if (cipher && password && solaris_ss_key_parse(cipher, password, &key) != SOLARIS_OK)
-            cfg_fail(c, map, path, SOLARIS_EINVAL, "invalid Shadowsocks cipher or key material");
-        memset(&key, 0, sizeof(key));
-#endif
-        add_string(view, fields, "cipher", cipher, get(map, "encrypt-method"));
-        add_string(view, fields, "password", password, get(map, "password"));
-        add_integer(view, fields, "udp-over-tcp", uot, get(map, "udp-over-tcp"), 1);
-    } else if (!strcmp(type, "vless")) {
-        const char *uuid = text_field(c, map, "uuid", path, 1, 36, 0),
-                   *flow = text_field(c, map, "flow", path, 0, 31, 1);
-        const char *encryption = text_field(c, map, "encryption", path, 0, 16383, 0),
-                   *sni = text_field(c, map, "tls-server-name", path, 0, 253, 0);
-        const char *packet = text_field(c, map, "packet-encoding", path, 0, 32, 0);
-        if (packet && strcmp(packet, "xudp"))
-            cfg_fail(c, get(map, "packet-encoding"), path, SOLARIS_ENOTSUP, "only XUDP packet encoding is implemented");
-        if (uuid) {
-            size_t len = strlen(uuid), digits = 0;
-            int valid = len == 32 || len == 36;
-            for (size_t i = 0; i < len; ++i) {
-                if (len == 36 && (i == 8 || i == 13 || i == 18 || i == 23))
-                    valid &= uuid[i] == '-';
-                else {
-                    valid &= isxdigit((unsigned char)uuid[i]) != 0;
-                    digits++;
-                }
-            }
-            if (!valid || digits != 32)
-                cfg_fail(c, get(map, "uuid"), path, SOLARIS_EINVAL, "invalid UUID");
-        }
-        int tls = bool_field(c, map, "tls", path, 0), encrypted = 0;
-        if (encryption && !strcmp(encryption, "none"))
-            encryption = NULL;
-#if SOLARIS_HAS_VLESS
-        if (encryption) {
-            solaris_vless_encryption_config_t parsed;
-            if (solaris_vless_encryption_config_parse(encryption, &parsed) != SOLARIS_OK)
-                cfg_fail(c, get(map, "encryption"), path, SOLARIS_EINVAL, "invalid VLESS encryption configuration");
-            else
-                encrypted = parsed.key_count != 0;
-            memset(&parsed, 0, sizeof(parsed));
-        }
-#endif
-        if (flow && *flow) {
-            if (strcmp(flow, "xtls-rprx-vision") && strcmp(flow, "xtls-rprx-vision-udp443"))
-                cfg_fail(c, get(map, "flow"), path, SOLARIS_ENOTSUP, "unsupported VLESS flow");
-            if (!tls && !encrypted)
-                cfg_fail(c, get(map, "flow"), path, SOLARIS_EINVAL, "Vision requires TLS or VLESS encryption");
-        }
-        if (sni && !tls)
-            cfg_fail(c, get(map, "tls-server-name"), path, SOLARIS_EINVAL, "servername requires TLS");
-        add_string(view, fields, "uuid", uuid, get(map, "uuid"));
-        if (flow && *flow)
-            add_string(view, fields, "flow", flow, get(map, "flow"));
-        add_string(view, fields, "encryption", encryption, get(map, "encryption"));
-        add_string(view, fields, "servername", sni, get(map, "tls-server-name"));
-        add_integer(view, fields, "tls", tls, get(map, "tls"), 1);
-    } else if (!strcmp(type, "anytls")) {
-        const char *password = text_field(c, map, "password", path, 1, 1024, 0),
-                   *sni = text_field(c, map, "tls-server-name", path, 0, 253, 0);
-        uint64_t timeout = uint_field(c, map, "idle-session-timeout-ms", path, 30000, 1, 3600000, 0),
-                 interval = uint_field(c, map, "idle-session-check-interval-ms", path, 30000, 1, 3600000, 0);
-        uint64_t minimum = uint_field(c, map, "min-idle-session", path, 0, 0, 64, 0);
-        add_string(view, fields, "password", password, get(map, "password"));
-        add_string(view, fields, "servername", sni, get(map, "tls-server-name"));
-        add_integer(view, fields, "tls", 1, NULL, 1);
-        add_integer(view, fields, "idle-session-timeout-ms", timeout, get(map, "idle-session-timeout-ms"), 0);
-        add_integer(view, fields, "idle-session-check-interval-ms", interval,
-                    get(map, "idle-session-check-interval-ms"), 0);
-        add_integer(view, fields, "min-idle-session", minimum, get(map, "min-idle-session"), 0);
+    *view = (solaris_config_view_t){.kind = SOLARIS_CONFIG_MAP, .line = map->line, .column = map->column};
+    view->value.map.fields = fields;
+    for (cfg_node_t *key = map->children; key; key = key->next->next) {
+        cfg_node_t *value = key->next;
+        if (common_key(key->scalar))
+            continue;
+        fields[view->value.map.count++] = (solaris_config_field_t){
+            .name = key->scalar,
+            .line = key->line,
+            .column = key->column,
+            .value = {.kind = SOLARIS_CONFIG_STRING,
+                      .line = value->line,
+                      .column = value->column,
+                      .value.string = {value->scalar, value->length}}};
     }
+    /* The node is registered even when invalid, so references to it do not
+     * cascade into further diagnostics; such an image is never published. */
+    solaris_config_node_t *node = node_add(c, id, name, module->name, udp, NULL, map->line, map->column);
+    if (c->errors != errors)
+        return;
+    node->module = module_compile(c, module, view, path, map->line, map->column);
+    node->requirements = solaris_module_config_requirements(node->module);
 }
 static void groups_compile(cfg_context_t *c, cfg_node_t *groups) {
     if (groups && !null_value(groups) && groups->kind != CFG_SEQUENCE) {
@@ -736,30 +631,38 @@ void cfg_image_compile(cfg_context_t *c, cfg_node_t *root) {
         else
             cfg_fail(c, get(general, "mode"), "General.mode", SOLARIS_EINVAL, "unsupported routing mode");
     }
-    if (!SOLARIS_HAS_DIRECT || !SOLARIS_HAS_BLOCK) {
-        cfg_fail(c, root, "Proxy", SOLARIS_ENOTSUP, "configuration requires built-in DIRECT and REJECT modules");
+    solaris_status_t rc = solaris_builtin_registry_create(c->budget, &c->registry, NULL);
+    if (rc != SOLARIS_OK) {
+        cfg_fail(c, root, "Proxy", rc, "module registry could not be created");
         return;
     }
+    size_t builtin = 0;
+    for (size_t i = 0; i < solaris_registry_count(c->registry); ++i)
+        builtin += solaris_registry_at(c->registry, i)->builtin != NULL;
     cfg_node_t *proxies = get(root, "Proxy");
     size_t count = proxies && proxies->kind == CFG_SEQUENCE ? proxies->count : 0;
-    c->image->nodes = cfg_alloc(&c->image->arena, (count + 2) * sizeof(*c->image->nodes));
+    c->image->nodes = cfg_alloc(&c->image->arena, (count + builtin) * sizeof(*c->image->nodes));
     if (!c->image->nodes) {
         cfg_fail(c, proxies, "Proxy", SOLARIS_ENOMEM, "configuration memory budget exhausted");
         return;
     }
-    const char *builtin_names[] = {"DIRECT", "REJECT"}, *builtin_types[] = {"direct", "block"};
-    for (size_t i = 0; i < 2; ++i) {
-        solaris_config_field_t *fields;
-        solaris_config_view_t *view = module_view(c, NULL, &fields);
-        if (!view)
+    /* Reserved nodes (DIRECT, REJECT) come from descriptors that name one, in
+     * descriptor order, compiled from an empty view like any other node. */
+    for (size_t i = 0; i < solaris_registry_count(c->registry); ++i) {
+        const solaris_outbound_module_t *module = solaris_registry_at(c->registry, i);
+        if (!module->builtin)
+            continue;
+        solaris_config_view_t empty = {.kind = SOLARIS_CONFIG_MAP};
+        solaris_module_config_t *config = module_compile(c, module, &empty, "Proxy", 0, 0);
+        if (!config)
             return;
-        c->image->nodes[c->image->snapshot.node_count++] = (solaris_config_node_t){.id = identity(builtin_names[i]),
-                                                                                   .name = builtin_names[i],
-                                                                                   .type = builtin_types[i],
-                                                                                   .udp_enabled = 1,
-                                                                                   .fields = view};
+        node_add(c, identity(module->builtin), module->builtin, module->name, module->udp_default, config, 0, 0);
     }
-    c->image->direct_target = c->image->nodes[0].id;
+    c->image->direct_target = target(c, "DIRECT", 0);
+    if (!c->image->direct_target || !target(c, "REJECT", 0)) {
+        cfg_fail(c, root, "Proxy", SOLARIS_ENOTSUP, "configuration requires built-in DIRECT and REJECT modules");
+        return;
+    }
     if (proxies && !null_value(proxies)) {
         if (proxies->kind != CFG_SEQUENCE)
             cfg_fail(c, proxies, "Proxy", SOLARIS_EINVAL, "expected a sequence");

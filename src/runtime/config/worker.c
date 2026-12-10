@@ -133,6 +133,7 @@ solaris_status_t solaris_config_worker_create(const solaris_config_worker_option
     solaris_module_services_t services = options->services;
     services.owner = options->owner;
     services.parent_scope = &worker->scope;
+    services.trust = solaris_config_module_set_trust(options->set);
     for (size_t i = 0; i < count; ++i) {
         config_node_slot_t *slot = &worker->nodes[i];
         slot->worker = worker;

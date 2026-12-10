@@ -6,7 +6,7 @@ typedef struct solaris_config_worker solaris_config_worker_t;
 typedef struct solaris_config_worker_options {
     solaris_executor_t *owner;
     solaris_config_module_set_t *set;
-    /* owner and parent_scope are supplied by the worker. Other borrowed host
+    /* owner, parent_scope and trust are supplied by the worker. Other borrowed host
      * contexts outlive its final on_close, including all rejected factories. */
     solaris_module_services_t services;
     /* Optional same-owner transaction scope. Its drain includes a rejected

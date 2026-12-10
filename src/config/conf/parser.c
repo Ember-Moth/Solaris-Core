@@ -166,8 +166,12 @@ static void parameter(cfg_context_t *c, cfg_node_t *map, span_t s, const char *p
     }
     pair(c, map, key, value, path);
 }
+/* A record is `name = type, [positional...], key = value...`. Leading tokens
+ * without an unquoted `=` are positional: the first two are named after the
+ * section (server and port, or listen and port). The grammar knows nothing of
+ * protocols; whether a type takes positionals is decided at compile. */
 static cfg_node_t *record(cfg_context_t *c, cfg_node_t *name, span_t s, const char *section) {
-    cfg_node_t *out = node(c, CFG_MAP, s);
+    cfg_node_t *out = node(c, CFG_MAP, trim(s));
     pair(c, out, literal(c, "name", s), name, section);
     size_t end = delimiter(s, ',');
     cfg_node_t *type = scalar(c, slice(s, 0, end), section);
@@ -175,9 +179,9 @@ static cfg_node_t *record(cfg_context_t *c, cfg_node_t *name, span_t s, const ch
     if (!type || c->errors)
         return out;
     int group = !strcmp(section, "Proxy Group");
-    int local = !strcmp(section, "Proxy") && (!strcmp(type->scalar, "direct") || !strcmp(type->scalar, "reject"));
     const char *positionals[] = {!strcmp(section, "Listener") ? "listen" : "server", "port"};
     size_t pos = 0;
+    int leading = 1;
     cfg_node_t *members = group ? node(c, CFG_SEQUENCE, s) : NULL;
     while (end < s.size && !c->errors) {
         s = slice(s, end + 1, s.size - end - 1);
@@ -185,16 +189,16 @@ static cfg_node_t *record(cfg_context_t *c, cfg_node_t *name, span_t s, const ch
         span_t token = slice(s, 0, end);
         if (group)
             append(members, scalar(c, token, section));
-        else if (!local && pos < 2) {
+        else if (leading && pos < 2 && delimiter(token, '=') == token.size) {
             cfg_node_t *value = scalar(c, token, section);
             pair(c, out, literal(c, positionals[pos++], token), value, section);
-        } else
+        } else {
+            leading = 0;
             parameter(c, out, token, section);
+        }
     }
     if (group)
         pair(c, out, literal(c, "members", s), members, section);
-    else if (!local && pos < 2 && !c->errors)
-        fail(c, s, section, SOLARIS_EINVAL, "protocol requires address and port");
     return out;
 }
 static int utf8(cfg_context_t *c, span_t s) {
