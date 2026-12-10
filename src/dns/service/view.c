@@ -61,19 +61,13 @@ static void copy_upstreams(solaris_dns_upstream_t *to, const solaris_dns_upstrea
         to[i].path = copy_text(text, from[i].path);
     }
 }
-/* Normalized policy names: lowercase ASCII LDH-ish labels without empty
- * labels or a trailing dot; at most 253 bytes and 63 per label. */
-static size_t policy_name(const char *name)
+/* Length of an already normalized EXACT/SUFFIX name, or 0. */
+static size_t policy_name(uint32_t kind, const char *name)
 {
-    size_t length = 0, label = 0;
-    if (!name) return 0;
-    for (; name[length]; length++) {
-        char c = name[length];
-        if (length == 253u) return 0;
-        if (c == '.') { if (!label) return 0; label = 0; continue; }
-        if (c <= 0x20 || c >= 0x7f || (c >= 'A' && c <= 'Z') || c == '\\' || ++label > 63u) return 0;
-    }
-    return label ? length : 0;
+    char normalized[256];
+    if (!name || (kind != SOLARIS_DOMAIN_EXACT && kind != SOLARIS_DOMAIN_SUFFIX) ||
+        solaris_domain_normalize(kind, name, strlen(name), normalized) != SOLARIS_OK || strcmp(normalized, name)) return 0;
+    return strlen(name);
 }
 solaris_status_t solaris_dns_resolver_view_create(solaris_budget_t *budget,
     const solaris_dns_resolver_view_options_t *o, solaris_dns_resolver_view_t **out)
@@ -98,8 +92,8 @@ solaris_status_t solaris_dns_resolver_view_create(solaris_budget_t *budget,
     }
     for (size_t p = 0; p < o->policy_count; p++) {
         const solaris_dns_policy_rule_t *rule = &o->policies[p];
-        size_t length = policy_name(rule->name);
-        if ((rule->kind != SOLARIS_DNS_POLICY_DOMAIN && rule->kind != SOLARIS_DNS_POLICY_SUFFIX) || !length ||
+        size_t length = policy_name(rule->kind, rule->name);
+        if (!length ||
             !rule->servers.upstream_count || !rule->servers.policy_id || !valid_servers(&rule->servers, egress, trust, &text))
             return SOLARIS_EINVAL;
         for (size_t q = 0; q < p; q++)
@@ -108,8 +102,8 @@ solaris_status_t solaris_dns_resolver_view_create(solaris_budget_t *budget,
         upstreams += rule->servers.upstream_count; text += length + 1u;
     }
     for (size_t f = 0; f < o->fakeip_filter_count; f++) {
-        size_t length = policy_name(o->fakeip_filter[f].name);
-        if (!length || o->fakeip_filter[f].suffix > 1u) return SOLARIS_EINVAL;
+        size_t length = policy_name(o->fakeip_filter[f].kind, o->fakeip_filter[f].name);
+        if (!length) return SOLARIS_EINVAL;
         text += length + 1u;
     }
     size_t head = sizeof(solaris_dns_resolver_view_t);
@@ -145,7 +139,7 @@ solaris_status_t solaris_dns_resolver_view_create(solaris_budget_t *budget,
     v->options.policies = o->policy_count ? rules : NULL;
     for (size_t f = 0; f < o->fakeip_filter_count; f++) {
         size_t length = strlen(o->fakeip_filter[f].name);
-        filters[f].suffix = o->fakeip_filter[f].suffix;
+        filters[f].kind = o->fakeip_filter[f].kind;
         memcpy(names, o->fakeip_filter[f].name, length + 1u); filters[f].name = names; names += length + 1u;
     }
     v->options.fakeip_filter = o->fakeip_filter_count ? filters : NULL;
@@ -171,38 +165,31 @@ void solaris_dns_resolver_view_release(const solaris_dns_resolver_view_t *v)
         solaris_memory_free((void *)v);
     }
 }
-/* Converts a wire name into lowercase dotted text. Names whose labels carry
- * bytes outside printable ASCII, dots or backslashes never match a policy. */
-static size_t lower_name(const solaris_dns_name_t *name, char out[254])
+int solaris_dns_name_normalized(const solaris_dns_name_t *name, char out[256])
 {
-    size_t p = 0, n = 0;
+    char text[256]; size_t p = 0, n = 0;
     while (p < name->length && name->bytes[p]) {
         size_t label = name->bytes[p++];
-        if (n) { if (n >= 253u) return 0; out[n++] = '.'; }
-        if (n + label > 253u || p + label > name->length) return 0;
+        if (n) { if (n >= 255u) return 0; text[n++] = '.'; }
+        if (n + label > 255u || p + label > name->length) return 0;
         for (size_t i = 0; i < label; i++) {
             uint8_t c = name->bytes[p++];
-            if (c <= 0x20u || c >= 0x7fu || c == '.' || c == '\\') return 0;
-            out[n++] = (char)(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c);
+            if (c == '.') return 0; /* A dot inside a label has no text form here. */
+            text[n++] = (char)c;
         }
     }
-    out[n] = 0; return n;
+    return n && solaris_domain_normalize(SOLARIS_DOMAIN_EXACT, text, n, out) == SOLARIS_OK;
 }
 const solaris_dns_role_options_t *solaris_dns_view_servers(const solaris_dns_resolver_view_t *v,
     uint32_t role, const solaris_dns_name_t *name)
 {
     const solaris_dns_role_options_t *fallback = &v->options.role[role - 1u];
-    if (!v->options.policy_count || role == SOLARIS_DNS_PROXY_SERVER || role == SOLARIS_DNS_BOOTSTRAP || !name)
-        return fallback;
-    char text[254]; size_t length = lower_name(name, text);
-    if (!length) return fallback;
-    for (size_t i = 0; i < v->options.policy_count; i++) {
-        const solaris_dns_policy_rule_t *rule = &v->options.policies[i];
-        size_t size = strlen(rule->name);
-        if (size == length && !memcmp(text, rule->name, size)) return &rule->servers;
-        if (rule->kind == SOLARIS_DNS_POLICY_SUFFIX && length > size && text[length - size - 1u] == '.' &&
-            !memcmp(text + length - size, rule->name, size)) return &rule->servers;
-    }
+    char text[256];
+    if (!v->options.policy_count || role == SOLARIS_DNS_PROXY_SERVER || role == SOLARIS_DNS_BOOTSTRAP || !name ||
+        !solaris_dns_name_normalized(name, text)) return fallback;
+    for (size_t i = 0; i < v->options.policy_count; i++)
+        if (solaris_domain_match(v->options.policies[i].kind, v->options.policies[i].name, text))
+            return &v->options.policies[i].servers;
     return fallback;
 }
 solaris_status_t solaris_dns_binding_create(solaris_dns_service_t *service,

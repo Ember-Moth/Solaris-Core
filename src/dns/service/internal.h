@@ -9,6 +9,9 @@ struct solaris_dns_resolver_view {
      * hosts and the egress context, which are retained. */
     solaris_dns_resolver_view_options_t options;
 };
+/* Wire name to a normalized domain (see core/domain); 0 when the name has
+ * bytes the shared matcher cannot represent, which then matches nothing. */
+int solaris_dns_name_normalized(const solaris_dns_name_t *name, char out[256]);
 /* Role list or the first matching policy for the upstream question name.
  * PROXY_SERVER and BOOTSTRAP never consult policies. Pure, any thread. */
 const solaris_dns_role_options_t *solaris_dns_view_servers(const solaris_dns_resolver_view_t *view,

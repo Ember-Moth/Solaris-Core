@@ -17,22 +17,6 @@ static void trim(const char **text, size_t *length)
     while (*length && space((unsigned char)**text)) { ++*text; --*length; }
     while (*length && space((unsigned char)(*text)[*length - 1])) --*length;
 }
-solaris_status_t solaris_route_normalize_domain(const char *text, size_t length, int suffix, int keyword,
-    char out[256])
-{
-    if (suffix && length && text[0] == '.') { ++text; --length; }
-    if (!keyword && length && text[length - 1] == '.') --length;
-    if (!length || length > 255) return SOLARIS_EINVAL;
-    for (size_t i = 0; i < length; ++i) {
-        unsigned char value = (unsigned char)text[i];
-        if (!((value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') ||
-            (value >= '0' && value <= '9') || value == '-' || value == '_' || value == '.')) return SOLARIS_EINVAL;
-        if (!keyword && value == '.' && (!i || i + 1 == length || text[i - 1] == '.')) return SOLARIS_EINVAL;
-        out[i] = value >= 'A' && value <= 'Z' ? (char)(value + ('a' - 'A')) : (char)value;
-    }
-    out[length] = 0;
-    return SOLARIS_OK;
-}
 static int number(const char *text, size_t length, unsigned limit, unsigned *out)
 {
     if (!length) return 0;
@@ -66,8 +50,7 @@ solaris_status_t solaris_route_rule_compile(const char *kind, const char *value,
     if (rule.kind == SOLARIS_ROUTE_FINAL) {
         if (length) return invalid(error, SOLARIS_EINVAL, "FINAL has no matcher value");
     } else if (rule.kind <= SOLARIS_ROUTE_DOMAIN_KEYWORD) {
-        if (solaris_route_normalize_domain(value, length, rule.kind == SOLARIS_ROUTE_DOMAIN_SUFFIX,
-            rule.kind == SOLARIS_ROUTE_DOMAIN_KEYWORD, rule.domain) != SOLARIS_OK)
+        if (solaris_domain_normalize(solaris_route_domain_kind(rule.kind), value, length, rule.domain) != SOLARIS_OK)
             return invalid(error, SOLARIS_EINVAL, "Invalid ASCII domain matcher");
     } else if (cidr) {
         const char *slash = memchr(value, '/', length);

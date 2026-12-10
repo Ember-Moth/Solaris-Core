@@ -120,7 +120,7 @@ static void restored(void *user, solaris_status_t status, const char *name, sola
         size_t length = name ? strlen(name) : 0;
         if (!length || solaris_address_parse(name, original.port, &target) != SOLARIS_OK ||
             target.family != SOLARIS_ADDRESS_DOMAIN ||
-            solaris_route_normalize_domain(name, length, 0, 0, job->domain) != SOLARIS_OK) status = SOLARIS_EINVAL;
+            solaris_domain_normalize(SOLARIS_DOMAIN_EXACT, name, length, job->domain) != SOLARIS_OK) status = SOLARIS_EINVAL;
         else {
             job->result.synthetic = original; job->result.synthetic_valid = 1; job->result.lease = lease;
             memset(&lease, 0, sizeof(lease));
@@ -193,13 +193,8 @@ static int matches(const solaris_route_job_t *job, const solaris_route_rule_t *r
 {
     const solaris_flow_metadata_t *metadata = &job->result.metadata;
     switch (rule->kind) {
-    case SOLARIS_ROUTE_DOMAIN: return job->domain[0] && !strcmp(job->domain, rule->domain);
-    case SOLARIS_ROUTE_DOMAIN_SUFFIX: {
-        size_t domain = strlen(job->domain), suffix = strlen(rule->domain);
-        return domain >= suffix && !memcmp(job->domain + domain - suffix, rule->domain, suffix) &&
-            (domain == suffix || job->domain[domain - suffix - 1] == '.');
-    }
-    case SOLARIS_ROUTE_DOMAIN_KEYWORD: return job->domain[0] && strstr(job->domain, rule->domain);
+    case SOLARIS_ROUTE_DOMAIN: case SOLARIS_ROUTE_DOMAIN_SUFFIX: case SOLARIS_ROUTE_DOMAIN_KEYWORD:
+        return solaris_domain_match(solaris_route_domain_kind(rule->kind), rule->domain, job->domain);
     case SOLARIS_ROUTE_IP_CIDR: case SOLARIS_ROUTE_IP_CIDR6:
         if (numeric(&metadata->destination)) return cidr_match(rule, &metadata->destination);
         return metadata->resolved_valid && cidr_match(rule, &metadata->resolved);
@@ -294,7 +289,7 @@ solaris_status_t solaris_route_start(const solaris_route_options_t *options, sol
     const solaris_address_t *target = &options->metadata.destination;
     if (target->family == SOLARIS_ADDRESS_DOMAIN) {
         const char *end = memchr(target->host, 0, sizeof(target->host));
-        if (!end || solaris_route_normalize_domain(target->host, (size_t)(end - target->host), 0, 0, domain) != SOLARIS_OK)
+        if (!end || solaris_domain_normalize(SOLARIS_DOMAIN_EXACT, target->host, (size_t)(end - target->host), domain) != SOLARIS_OK)
             return SOLARIS_EINVAL;
     } else if (!numeric(target)) return SOLARIS_EINVAL;
     uint64_t now = solaris_executor_now_ns(options->owner), duration = options->timeout_ms * UINT64_C(1000000);

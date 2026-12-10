@@ -145,15 +145,15 @@ static void policy_contract(void) {
                                             "DOMAIN,api.example,127.0.0.3\nDOMAIN,corp.example,tcp://[::1]\n");
     const solaris_config_dns_t *dns = solaris_config_dns(image);
     CHECK(dns->failover_rcodes == (SOLARIS_DNS_FAILOVER_SERVFAIL | SOLARIS_DNS_FAILOVER_REFUSED | SOLARIS_DNS_FAILOVER_NOTIMP));
-    CHECK(dns->policy_count == 3 && dns->policies[0].kind == SOLARIS_DNS_POLICY_SUFFIX);
+    CHECK(dns->policy_count == 3 && dns->policies[0].kind == SOLARIS_DOMAIN_SUFFIX);
     CHECK(!strcmp(dns->policies[0].name, "corp.example") && dns->policies[0].servers.upstream_count == 2);
     CHECK(dns->policies[0].servers.upstreams[0].transport == SOLARIS_DNS_TRANSPORT_TCP &&
           dns->policies[0].servers.upstreams[0].address.port == 5354 && !dns->policies[0].servers.upstreams[0].egress_id);
     CHECK(dns->policies[0].servers.upstreams[1].address.family == SOLARIS_ADDRESS_IPV6 &&
           dns->policies[0].servers.upstreams[1].transport == SOLARIS_DNS_TRANSPORT_UDP);
-    CHECK(dns->policies[1].kind == SOLARIS_DNS_POLICY_DOMAIN && !strcmp(dns->policies[1].name, "api.example") &&
+    CHECK(dns->policies[1].kind == SOLARIS_DOMAIN_EXACT && !strcmp(dns->policies[1].name, "api.example") &&
           dns->policies[1].servers.upstreams[0].address.port == 53);
-    CHECK(dns->policies[2].servers.upstreams[0].address.port == 53 && dns->policies[2].kind == SOLARIS_DNS_POLICY_DOMAIN);
+    CHECK(dns->policies[2].servers.upstreams[0].address.port == 53 && dns->policies[2].kind == SOLARIS_DOMAIN_EXACT);
     for (size_t i = 0; i < dns->policy_count; ++i)
         for (size_t j = 0; j < SOLARIS_DNS_ROLE_COUNT; ++j)
             CHECK(dns->policies[i].servers.upstream_set_id != dns->upstream_set_id[j] && dns->policies[i].servers.policy_id);
@@ -286,8 +286,8 @@ static void fakeip_contract(void) {
                                          "fake-ip-filter=+.Lan.Example., exact.example\nfake-ip-ttl=30\n");
     const solaris_config_dns_t *dns = solaris_config_dns(image);
     CHECK(dns->fakeip && dns->fakeip_ttl == 30 && dns->fakeip_prefix[0] == 16 && dns->fakeip_prefix[1] == 64);
-    CHECK(dns->fakeip_filter_count == 2 && dns->fakeip_filter[0].suffix && !strcmp(dns->fakeip_filter[0].name, "lan.example"));
-    CHECK(!dns->fakeip_filter[1].suffix && !strcmp(dns->fakeip_filter[1].name, "exact.example"));
+    CHECK(dns->fakeip_filter_count == 2 && dns->fakeip_filter[0].kind == SOLARIS_DOMAIN_SUFFIX && !strcmp(dns->fakeip_filter[0].name, "lan.example"));
+    CHECK(dns->fakeip_filter[1].kind == SOLARIS_DOMAIN_EXACT && !strcmp(dns->fakeip_filter[1].name, "exact.example"));
     solaris_address_t inside, outside, mapped;
     CHECK(solaris_address_parse("198.18.255.254", 0, &inside) == SOLARIS_OK &&
           solaris_address_parse("198.19.0.1", 0, &outside) == SOLARIS_OK &&

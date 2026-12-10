@@ -123,7 +123,8 @@
         "dns_cache",
         "dns_hosts",
         "dns_exchange",
-        "runtime"
+        "runtime",
+        "domain_match"
       ]
     },
     {
@@ -533,6 +534,13 @@
       ]
     },
     {
+      "name": "domain_match",
+      "sources": [
+        "src/core/domain/domain.c"
+      ],
+      "dependencies": []
+    },
+    {
       "name": "route_policy",
       "sources": [
         "src/policy/route/rule.c",
@@ -541,7 +549,8 @@
       "dependencies": [],
       "requires": [
         "flow_plan",
-        "runtime"
+        "runtime",
+        "domain_match"
       ]
     },
     {

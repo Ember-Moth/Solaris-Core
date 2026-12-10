@@ -148,13 +148,13 @@ static void setup(void *context, solaris_status_t status)
         gone[] = {upstream(e, 1, 3, tcp, 9), upstream(e, 2, 1, udp, 0)},
         proxy_loop[] = {upstream(e, 1, 3, tcp, 8), upstream(e, 2, 1, udp, 0)};
     solaris_dns_policy_rule_t rules[] = {
-        {SOLARIS_DNS_POLICY_SUFFIX, "corp.test", {1u, 11u, corp, 1u}},
-        {SOLARIS_DNS_POLICY_DOMAIN, "api.test", {2u, 12u, api, 1u}},
-        {SOLARIS_DNS_POLICY_SUFFIX, "fail.test", {3u, 13u, fail, 2u}},
-        {SOLARIS_DNS_POLICY_SUFFIX, "double.test", {4u, 14u, twice, 2u}},
-        {SOLARIS_DNS_POLICY_SUFFIX, "egress.test", {5u, 15u, egress, 1u}},
-        {SOLARIS_DNS_POLICY_SUFFIX, "loop.test", {6u, 16u, loop, 1u}},
-        {SOLARIS_DNS_POLICY_SUFFIX, "gone.test", {7u, 17u, gone, 2u}}};
+        {SOLARIS_DOMAIN_SUFFIX, "corp.test", {1u, 11u, corp, 1u}},
+        {SOLARIS_DOMAIN_EXACT, "api.test", {2u, 12u, api, 1u}},
+        {SOLARIS_DOMAIN_SUFFIX, "fail.test", {3u, 13u, fail, 2u}},
+        {SOLARIS_DOMAIN_SUFFIX, "double.test", {4u, 14u, twice, 2u}},
+        {SOLARIS_DOMAIN_SUFFIX, "egress.test", {5u, 15u, egress, 1u}},
+        {SOLARIS_DOMAIN_SUFFIX, "loop.test", {6u, 16u, loop, 1u}},
+        {SOLARIS_DOMAIN_SUFFIX, "gone.test", {7u, 17u, gone, 2u}}};
     solaris_dns_resolver_view_options_t options; solaris_dns_resolver_view_options_init(&options);
     options.network_revision = 13u; options.query_timeout_ms = 2000u; options.wire_use_hosts = 0u;
     for (size_t i = 0; i < SOLARIS_DNS_ROLE_COUNT; i++) options.role[i] = (solaris_dns_role_options_t){0u, i + 1u, base, 1u};

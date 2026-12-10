@@ -209,7 +209,7 @@ GOAWAY 只在新连接上按原期限重试一次被证明未处理的流；RST_
 加密 DNS 模块关闭（`SOLARIS_ENABLE_ENCRYPTED_DNS=OFF` 或关闭 TLS）的构建对 `tls://`、`https://` 返回 ENOTSUP，且不下载、不链接 nghttp2。
 
 **DNS Policy。** 每行为 `DOMAIN,名称,上游[,上游...]` 或 `DOMAIN-SUFFIX,后缀,上游[,上游...]`，上游 1–16 个，语法同上。
-名称按 Host 的规则规范化（ASCII、折叠大小写、去除一个尾点、label 与总长限制），不支持通配与非 ASCII。
+名称与匹配和 `[Rule]` 的 DOMAIN/DOMAIN-SUFFIX 完全相同（共享同一域名组件）：ASCII `[A-Za-z0-9_-]` label、折叠大小写、去除一个尾点（SUFFIX 另去除一个前导点）、总长不超过 255，不支持通配与非 ASCII。
 DOMAIN 只匹配该名称；DOMAIN-SUFFIX 匹配该名称及其按 label 对齐的子域。规则按文件顺序匹配，第一条命中生效，最多 1024 条；
 规范化后类型与名称相同的重复规则报 EINVAL。声明本段要求 `[DNS]` 中 `enabled=true`。
 策略只作用于客户端查询、路由目的和 Direct 目的三个角色，匹配名称是 Host 别名改写后真正发往上游的查询名；未命中时使用该角色的列表。

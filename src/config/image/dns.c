@@ -86,7 +86,7 @@ static int decimal_port(const char *text, size_t size, uint16_t *out) {
     *out = (uint16_t)value;
     return value != 0;
 }
-static char *policy_name(cfg_context_t *c, const char *text);
+static char *domain_name(cfg_context_t *c, uint32_t kind, const char *text);
 /* [scheme://]numeric-address[:port][/path][?key=value&...]. Returns the failure
  * status and sets *message, or SOLARIS_OK. Names never trigger DNS here. */
 static solaris_status_t parse_upstream(cfg_context_t *c, const char *text, solaris_dns_upstream_t *out,
@@ -212,7 +212,7 @@ static solaris_status_t parse_upstream(cfg_context_t *c, const char *text, solar
                 !literal.scope_id && name[0] != '[')
                 out->server_name = cfg_string(&c->image->arena, name, length);
             else
-                out->server_name = policy_name(c, name);
+                out->server_name = domain_name(c, SOLARIS_DOMAIN_EXACT, name);
             if (!out->server_name) {
                 *message = "DNS upstream server-name requires a DNS name or an unscoped IP literal";
                 return SOLARIS_EINVAL;
@@ -316,36 +316,12 @@ static void upstreams(cfg_context_t *c, cfg_node_t *map, const char *field, cons
     }
     *count = upstream_list(c, list->children, list->count, path, out, sources);
 }
-/* ASCII, one trailing dot removed, lowercase; labels 1..63 of [A-Za-z0-9_-],
- * total <= 253. No wildcard or IDNA conversion. */
-static char *policy_name(cfg_context_t *c, const char *text) {
-    size_t length = strlen(text);
-    if (length && text[length - 1] == '.')
-        --length;
-    if (!length || length > 253)
+/* The shared routing rules (core/domain); returns an arena copy or NULL. */
+static char *domain_name(cfg_context_t *c, uint32_t kind, const char *text) {
+    char normalized[256];
+    if (solaris_domain_normalize(kind, text, strlen(text), normalized) != SOLARIS_OK)
         return NULL;
-    char *out = cfg_alloc(&c->image->arena, length + 1);
-    if (!out)
-        return NULL;
-    size_t label = 0;
-    for (size_t i = 0; i < length; ++i) {
-        char ch = text[i];
-        if (ch == '.') {
-            if (!label)
-                return NULL;
-            label = 0;
-        } else if (((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') ||
-                   (ch >= 'A' && ch <= 'Z')) {
-            if (++label > 63)
-                return NULL;
-            if (ch >= 'A' && ch <= 'Z')
-                ch = (char)(ch - 'A' + 'a');
-        } else
-            return NULL;
-        out[i] = ch;
-    }
-    out[length] = 0;
-    return label ? out : NULL;
+    return cfg_string(&c->image->arena, normalized, strlen(normalized));
 }
 static void policies(cfg_context_t *c, cfg_node_t *section, solaris_config_dns_t *dns) {
     if (!section || cfg_is_null(section) || section->kind != CFG_SEQUENCE || !section->count)
@@ -379,14 +355,14 @@ static void policies(cfg_context_t *c, cfg_node_t *section, solaris_config_dns_t
         if (!kind || !value)
             continue;
         solaris_dns_policy_rule_t *rule = &rules[index];
-        rule->kind = !strcmp(kind, "DOMAIN")          ? SOLARIS_DNS_POLICY_DOMAIN
-                     : !strcmp(kind, "DOMAIN-SUFFIX") ? SOLARIS_DNS_POLICY_SUFFIX
+        rule->kind = !strcmp(kind, "DOMAIN")          ? SOLARIS_DOMAIN_EXACT
+                     : !strcmp(kind, "DOMAIN-SUFFIX") ? SOLARIS_DOMAIN_SUFFIX
                                                       : 0;
         if (!rule->kind) {
             cfg_fail(c, type, path, SOLARIS_ENOTSUP, "DNS Policy supports DOMAIN and DOMAIN-SUFFIX");
             continue;
         }
-        rule->name = policy_name(c, value);
+        rule->name = domain_name(c, rule->kind, value);
         if (!rule->name) {
             cfg_fail(c, name, path, SOLARIS_EINVAL, "DNS Policy name requires ASCII labels without wildcards");
             continue;
@@ -502,12 +478,13 @@ static void fakeip_filter(cfg_context_t *c, cfg_node_t *map, solaris_config_dns_
         const char *text = cfg_string_value(c, item, path, 256, 0);
         if (!text)
             continue;
-        items[index].suffix = !strncmp(text, "+.", 2);
-        items[index].name = policy_name(c, text + (items[index].suffix ? 2 : 0));
+        int suffix = !strncmp(text, "+.", 2);
+        items[index].kind = suffix ? SOLARIS_DOMAIN_SUFFIX : SOLARIS_DOMAIN_EXACT;
+        items[index].name = domain_name(c, items[index].kind, text + (suffix ? 2 : 0));
         if (!items[index].name)
             cfg_fail(c, item, path, SOLARIS_EINVAL, "fake-ip-filter requires a name or +.name without wildcards");
         for (size_t j = 0; j < index && items[index].name; ++j)
-            if (items[j].name && items[j].suffix == items[index].suffix && !strcmp(items[j].name, items[index].name))
+            if (items[j].name && items[j].kind == items[index].kind && !strcmp(items[j].name, items[index].name))
                 cfg_fail(c, item, path, SOLARIS_EINVAL, "duplicate fake-ip-filter name");
     }
     dns->fakeip_filter = items;

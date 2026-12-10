@@ -4,6 +4,7 @@
 #include "contracts/dns/cache.h"
 #include "contracts/dns/exchange.h"
 #include "contracts/dns/hosts.h"
+#include "core/domain/domain.h"
 
 #define SOLARIS_DNS_ROLE_COUNT 5u
 #define SOLARIS_DNS_MAX_UPSTREAMS 16u
@@ -33,12 +34,11 @@ typedef struct solaris_dns_role_options {
     const solaris_dns_upstream_t *upstreams;
     size_t upstream_count;
 } solaris_dns_role_options_t;
-/* Ordered name policy. Names are normalized ASCII (lowercase, no trailing
- * dot, valid labels). DOMAIN matches exactly; SUFFIX matches the name and its
- * label-aligned subdomains. Policies apply to ROUTE/DIRECT/CLIENT roles only;
- * PROXY_SERVER and BOOTSTRAP always use their role lists. policy_id and
- * upstream_set_id of each rule must be unique within the view. */
-enum { SOLARIS_DNS_POLICY_DOMAIN = 1, SOLARIS_DNS_POLICY_SUFFIX = 2 };
+/* Ordered name policy. kind is SOLARIS_DOMAIN_EXACT or SOLARIS_DOMAIN_SUFFIX
+ * and name is normalized by solaris_domain_normalize (the shared routing
+ * matcher). Policies apply to ROUTE/DIRECT/CLIENT roles only; PROXY_SERVER and
+ * BOOTSTRAP always use their role lists. policy_id and upstream_set_id of each
+ * rule must be unique within the view. */
 typedef struct solaris_dns_policy_rule {
     uint32_t kind;
     const char *name;
@@ -48,10 +48,10 @@ typedef struct solaris_dns_policy_rule {
 #define SOLARIS_DNS_FAILOVER_SERVFAIL (1u << 2)
 #define SOLARIS_DNS_FAILOVER_NOTIMP (1u << 4)
 #define SOLARIS_DNS_FAILOVER_REFUSED (1u << 5)
-/* Fake-IP name filter entry: exact name, or (suffix=1) the name and its
- * label-aligned subdomains. Names are normalized like policy names. */
+/* Fake-IP name filter entry: SOLARIS_DOMAIN_EXACT or SOLARIS_DOMAIN_SUFFIX
+ * with a normalized name, matched like policy rules. */
 typedef struct solaris_dns_name_filter {
-    uint32_t suffix;
+    uint32_t kind;
     const char *name;
 } solaris_dns_name_filter_t;
 /* Engine-level synthetic address provider (Fake-IP pool). Service-owner only;

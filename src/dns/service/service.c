@@ -437,14 +437,8 @@ static solaris_status_t hosts(solaris_dns_request_t *r, solaris_dns_wire_t **res
  * upstream or the DNS cache; every answer extends the address visibility. */
 static int fakeip_filtered(const solaris_dns_resolver_view_options_t *v, const char *name)
 {
-    size_t length = strlen(name);
-    for (size_t i = 0; i < v->fakeip_filter_count; i++) {
-        const solaris_dns_name_filter_t *f = &v->fakeip_filter[i];
-        size_t size = strlen(f->name);
-        if (size == length && !strcmp(name, f->name)) return 1;
-        if (f->suffix && length > size && name[length - size - 1u] == '.' && !strcmp(name + length - size, f->name))
-            return 1;
-    }
+    for (size_t i = 0; i < v->fakeip_filter_count; i++)
+        if (solaris_domain_match(v->fakeip_filter[i].kind, v->fakeip_filter[i].name, name)) return 1;
     return 0;
 }
 static solaris_status_t fakeip(solaris_dns_request_t *r, solaris_dns_wire_t **response, int *handled)
@@ -454,9 +448,7 @@ static solaris_status_t fakeip(solaris_dns_request_t *r, solaris_dns_wire_t **re
     const solaris_dns_question_t *q = solaris_dns_wire_question(r->query);
     if (!v->fakeip.synthesize || r->alias || r->options.view.role != SOLARIS_DNS_CLIENT_QUERY ||
         q->class_code != SOLARIS_DNS_IN || (q->type != SOLARIS_DNS_A && q->type != SOLARIS_DNS_AAAA)) return SOLARIS_OK;
-    char name[254]; if (!text_name(&q->name, name)) return SOLARIS_OK;
-    for (char *p = name; *p; p++) if (*p >= 'A' && *p <= 'Z') *p = (char)(*p - 'A' + 'a');
-    if (fakeip_filtered(v, name)) return SOLARIS_OK;
+    char name[256]; if (!solaris_dns_name_normalized(&q->name, name) || fakeip_filtered(v, name)) return SOLARIS_OK;
     solaris_address_t address;
     uint32_t family = q->type == SOLARIS_DNS_A ? SOLARIS_ADDRESS_IPV4 : SOLARIS_ADDRESS_IPV6;
     solaris_status_t rc = v->fakeip.synthesize(v->fakeip.context, r->binding->service->options.owner, name, family,
