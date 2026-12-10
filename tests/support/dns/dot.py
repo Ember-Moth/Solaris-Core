@@ -18,18 +18,32 @@ class TLSPeer(Peer):
         self.context = context
         self.handshake_delay, self.response_delay = handshake_delay, response_delay
         self.negotiated = []
+        self.handshake_failures = 0
+
+    def delay_for(self, connection):
+        """Handshake delay of the accepted connection; subclasses may vary it."""
+        return self.handshake_delay
+
+    def serve(self, connection):
+        """Speaks DNS over the established TLS session; the default is one query."""
+        super().handle_tcp(connection)
 
     def handle_tcp(self, connection):
         secured = None
         try:
             connection.settimeout(3)
-            if self.handshake_delay:
-                self.stop.wait(self.handshake_delay)
-            secured = self.context.wrap_socket(connection, server_side=True)
+            delay = self.delay_for(connection)
+            if delay:
+                self.stop.wait(delay)
+            try:
+                secured = self.context.wrap_socket(connection, server_side=True)
+            except OSError:
+                self.handshake_failures += 1
+                raise
             self.negotiated.append(secured.selected_alpn_protocol())
             if self.response_delay:
                 self.stop.wait(self.response_delay)
-            super().handle_tcp(secured)
+            self.serve(secured)
         except OSError:
             pass  # expected chain/name failures, cancellation and injected OOM
         finally:
@@ -38,19 +52,21 @@ class TLSPeer(Peer):
             connection.close()
 
 
-def certificates(directory):
+def issue(directory, name, alt_names='DNS:localhost,IP:127.0.0.1,IP:::1'):
+    """Create one self-signed leaf-and-root certificate with the given SAN list."""
     openssl = shutil.which('openssl')
     if not openssl:
         raise RuntimeError('OpenSSL CLI is required for ephemeral DNS TLS fixtures')
-    output = []
-    for name in ('trusted', 'other'):
-        cert, key = directory / (name + '.pem'), directory / (name + '.key')
-        subprocess.run([openssl, 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
-                        '-keyout', str(key), '-out', str(cert), '-days', '1', '-subj', '/CN=localhost',
-                        '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1'],
-                       check=True, capture_output=True, timeout=20)
-        output.append((cert, key))
-    return output
+    cert, key = directory / (name + '.pem'), directory / (name + '.key')
+    subprocess.run([openssl, 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+                    '-keyout', str(key), '-out', str(cert), '-days', '1', '-subj', '/CN=localhost',
+                    '-addext', 'subjectAltName=' + alt_names],
+                   check=True, capture_output=True, timeout=20)
+    return cert, key
+
+
+def certificates(directory):
+    return [issue(directory, name) for name in ('trusted', 'other')]
 
 
 def server_context(cert, key, protocols):
