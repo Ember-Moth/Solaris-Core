@@ -95,6 +95,7 @@ void solaris_config_release(solaris_config_t *c)
 {
     if (c && atomic_fetch_sub_explicit(&c->references, 1, memory_order_acq_rel) == 1) {
         if (c->dns) solaris_hosts_release(c->dns->validated_hosts);
+        solaris_route_table_destroy(c->route_table);
         for (size_t i = 0; i < c->snapshot.node_count; ++i)
             solaris_module_config_release(c->nodes[i].module);
         cfg_arena_clear(&c->arena);
@@ -153,11 +154,9 @@ const solaris_config_group_t *solaris_config_groups(const solaris_config_t *c, s
         *count = c ? c->snapshot.group_count : 0;
     return c ? c->groups : NULL;
 }
-const solaris_route_rule_t *solaris_config_rules(const solaris_config_t *c, size_t *count)
+const solaris_route_table_t *solaris_config_route_table(const solaris_config_t *c)
 {
-    if (count)
-        *count = c ? c->snapshot.rule_count : 0;
-    return c ? c->rules : NULL;
+    return c ? c->route_table : NULL;
 }
 const solaris_config_listener_t *solaris_config_listeners(const solaris_config_t *c, size_t *count)
 {

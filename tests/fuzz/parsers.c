@@ -9,6 +9,7 @@
 #endif
 #include "observe/probe/http_codec.h"
 #include "contracts/module/module.h"
+#include "contracts/policy/route.h"
 #if SOLARIS_HAS_TLS
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -331,10 +332,42 @@ static void http_proxy_fuzz(solaris_budget_t *budget, const uint8_t *data, size_
     solaris_http_request_destroy(request);
 }
 #endif
+static void rule_fuzz(solaris_budget_t *budget, const uint8_t *data, size_t size, unsigned int mode)
+{
+    static const char *const kinds[] = {
+        "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "IP-CIDR", "IP-CIDR6",
+        "SRC-IP-CIDR", "SRC-PORT", "DST-PORT", "NETWORK", "RULE-SET"
+    };
+    solaris_rule_resource_t res = {.name = "fuzz", .data = data, .length = size};
+    solaris_route_builder_options_t bopts = {
+        .budget = budget, .resources = &res, .resource_count = 1u,
+        .resource_limit_bytes = 65536u, .line_limit_bytes = 4096u, .entry_limit = 256u
+    };
+    solaris_rule_builder_t *builder = NULL;
+    if (solaris_rule_builder_create(&bopts, &builder) != SOLARIS_OK) return;
+    unsigned int k = mode % 10u;
+    int no_resolve = (mode & 16u) != 0;
+    unsigned int reports = 0u;
+    solaris_config_sink_t sink = {&reports, config_sink};
+    if (k == 9u) {
+        (void)solaris_rule_builder_add(builder, "RULE-SET", "fuzz", no_resolve, 1u, &sink);
+    } else {
+        char val[1025];
+        size_t n = size < sizeof(val) - 1u ? size : sizeof(val) - 1u;
+        memcpy(val, data, n);
+        val[n] = '\0';
+        (void)solaris_rule_builder_add(builder, kinds[k], val, no_resolve, 1u, &sink);
+    }
+    (void)solaris_rule_builder_add_final(builder, 2u);
+    solaris_route_table_t *table = NULL;
+    if (solaris_rule_builder_finish(&builder, &table) == SOLARIS_OK)
+        solaris_route_table_destroy(table);
+    solaris_rule_builder_destroy(builder);
+}
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     if (size < 3u || size > 196608u) return 0;
-    unsigned int parser = data[0] % 23u, mode = data[1]; fuzz_environment_t environment = {.failure = data[2] & 63u, .random = 1u};
+    unsigned int parser = data[0] % 24u, mode = data[1]; fuzz_environment_t environment = {.failure = data[2] & 63u, .random = 1u};
     data += 3u; size -= 3u;
     solaris_runtime_services_t services; solaris_runtime_services_init(&services); services.context = &environment; services.allocate = allocate;
     solaris_budget_t *budget = NULL; if (solaris_budget_create(8u * 1024u * 1024u, &services, &budget) != SOLARIS_OK) return 0;
@@ -404,6 +437,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     }
     case 15: { uint16_t status; (void)solaris_http_probe_response(data, size, &status); break; }
     case 16: config_fuzz(budget, data, size, mode); break;
+    case 23: rule_fuzz(budget, data, size, mode); break;
 #if SOLARIS_HAS_SOCKS5
     case 17: socks5_fuzz(budget, data, size, mode); break;
     case 18: {

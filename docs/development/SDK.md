@@ -95,10 +95,11 @@ int inspect_config(const char *path) {
 }
 ```
 
-输入 bytes、options 字符串和 parser 生命周期均不被 image 借用。config/diagnostics 的 retain/release 可跨线程使用；
+输入 bytes、options 字符串、`resources` 数组及其字节块、parser 生命周期均不被 image 借用。config/diagnostics 的 retain/release 可跨线程使用；
 `get_snapshot`、`get_node`、`diagnostics_get` 返回调用者持有的纯值拷贝，公开节点信息不含密码。
 `fingerprint` 是不包含凭据的非加密结构摘要，不能用于判断完整配置相等、跳过认证更新或安全校验。
-`source_name` 用于诊断，`base_directory` 用于资源引用；file 入口默认使用 Solaris Conf 所在目录。
+`source_name` 用于诊断，`base_directory` 仅作为来源元数据保留；file 入口默认使用 Solaris Conf 所在目录。
+`RULE-SET` 使用的内容必须由宿主经 `solaris_config_options_t.resources` / `resource_count` 显式传入内存字节块（受 `resource_limit_bytes` 约束，缺省 4 MiB、上限 64 MiB）；内核不读取本地规则集文件或网络，更新规则集通过提供新资源重新编译并走 `prepare → commit` 完成。
 编译不读取证书或客户端密钥。TLS 的宿主 trust 在 prepare 中注入，不能把 mihomo 的客户端 `certificate/private-key` 当作 CA。
 
 输入字节、总分配预算、单 token、行长、节点、声明条目和诊断条数分别有上限，使用 options 初始化函数取得默认值。

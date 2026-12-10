@@ -212,8 +212,7 @@ static void release_route_context(association_t *entry)
     entry->route_options.context = NULL;
     entry->route_options.retain = NULL;
     entry->route_options.release = NULL;
-    entry->route_options.rules = NULL;
-    entry->route_options.rule_count = 0;
+    entry->route_options.table = NULL;
     memset(&entry->route_options.dial_lookup, 0, sizeof(entry->route_options.dial_lookup));
     memset(&entry->route_options.dial_lookup_view, 0, sizeof(entry->route_options.dial_lookup_view));
     entry->route_options.synthetic = NULL;

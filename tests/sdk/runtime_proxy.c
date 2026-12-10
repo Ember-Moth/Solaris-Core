@@ -157,6 +157,8 @@ int main(void)
     solaris_prepared_config_t *handles[16] = {0};
     void *trust = NULL;
     size_t trust_length = 0;
+    struct { char *name; void *data; size_t length; } host_res[16] = {0};
+    size_t host_res_count = 0;
     solaris_engine_options_t options;
     solaris_engine_options_init(&options);
     options.io_workers = 2;
@@ -197,8 +199,20 @@ int main(void)
             solaris_config_options_t compile;
             solaris_config_options_init(&compile);
             compile.source_name = "runtime-integration.conf";
+            solaris_config_resource_t compiled_res[16] = {0};
+            for (size_t i = 0; i < host_res_count; ++i)
+                compiled_res[i] = (solaris_config_resource_t){host_res[i].name, host_res[i].data, host_res[i].length};
+            if (host_res_count)
+            {
+                compile.resources = compiled_res;
+                compile.resource_count = host_res_count;
+            }
             status =
                 solaris_config_compile_bytes(payload + 2, length - 2, &compile, &image, &diagnostics, NULL);
+            solaris_config_diagnostic_t first_diag = {0};
+            int has_diag = 0;
+            if (status != SOLARIS_OK && solaris_diagnostics_count(diagnostics))
+                has_diag = solaris_diagnostics_get(diagnostics, 0, &first_diag) == SOLARIS_OK;
             solaris_diagnostics_release(diagnostics);
             completion_t completion = {0};
             atomic_init(&completion.done, 0);
@@ -249,7 +263,13 @@ int main(void)
                     handles[slot] = completion.prepared;
                 }
             }
-            printf("{\"status\":%d,\"listeners\":[", status);
+            printf("{\"status\":%d", status);
+            if (has_diag)
+            {
+                printf(",\"diag_line\":%u,\"diag_path\":", first_diag.line);
+                quote(first_diag.path);
+            }
+            printf(",\"listeners\":[");
             solaris_prepared_config_snapshot_t snapshot = {0};
             if (handles[slot])
             {
@@ -547,6 +567,45 @@ int main(void)
             payload = NULL;
             printf("{\"status\":0}\n");
         }
+        else if (header[0] == 'r')
+        {
+            if (!length)
+            {
+                for (size_t i = 0; i < host_res_count; ++i)
+                {
+                    free(host_res[i].name);
+                    free(host_res[i].data);
+                }
+                host_res_count = 0;
+            }
+            else
+            {
+                unsigned nlen = payload[0];
+                CHECK(nlen >= 1u && nlen <= 127u && 1u + nlen <= length);
+                size_t idx = host_res_count;
+                for (size_t i = 0; i < host_res_count; ++i)
+                    if (strlen(host_res[i].name) == nlen && !memcmp(host_res[i].name, payload + 1, nlen))
+                    {
+                        idx = i;
+                        free(host_res[i].name);
+                        free(host_res[i].data);
+                        break;
+                    }
+                CHECK(idx < 16u);
+                if (idx == host_res_count)
+                    host_res_count++;
+                host_res[idx].name = calloc(nlen + 1u, 1);
+                CHECK(host_res[idx].name);
+                memcpy(host_res[idx].name, payload + 1, nlen);
+                size_t blen = length - 1u - nlen;
+                host_res[idx].data = malloc(blen ? blen : 1u);
+                CHECK(host_res[idx].data);
+                if (blen)
+                    memcpy(host_res[idx].data, payload + 1u + nlen, blen);
+                host_res[idx].length = blen;
+            }
+            printf("{\"status\":0,\"resources\":%zu}\n", host_res_count);
+        }
         else if (header[0] == 'S' || header[0] == 'N')
         {
             status = header[0] == 'S' ? solaris_engine_stop(engine, &id, NULL)
@@ -601,6 +660,11 @@ int main(void)
     solaris_control_snapshot_release(held_control);
     solaris_connection_list_release(held_connections);
     solaris_log_snapshot_release(held_logs);
+    for (size_t i = 0; i < host_res_count; ++i)
+    {
+        free(host_res[i].name);
+        free(host_res[i].data);
+    }
     free(trust);
     return 0;
 }

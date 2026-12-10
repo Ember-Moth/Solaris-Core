@@ -2,21 +2,39 @@
 #define SOLARIS_ROUTE_H
 #include <solaris/config.h>
 #include "contracts/flow/plan.h"
+#include "contracts/policy/rule.h"
 #include "dns/system/resolver.h"
 #include "contracts/dns/lookup.h"
 
-enum { SOLARIS_ROUTE_DOMAIN = 1, SOLARIS_ROUTE_DOMAIN_SUFFIX, SOLARIS_ROUTE_DOMAIN_KEYWORD,
-       SOLARIS_ROUTE_IP_CIDR, SOLARIS_ROUTE_IP_CIDR6, SOLARIS_ROUTE_SRC_IP_CIDR,
-       SOLARIS_ROUTE_SRC_PORT, SOLARIS_ROUTE_DST_PORT, SOLARIS_ROUTE_NETWORK, SOLARIS_ROUTE_FINAL };
-enum { SOLARIS_NETWORK_TCP = 6, SOLARIS_NETWORK_UDP = 17 };
-typedef struct solaris_route_rule {
-    uint32_t kind, no_resolve, network, prefix_length;
-    uint16_t port_first, port_last;
-    uint64_t target_id;
-    char domain[256];
-    solaris_address_t address;
-    uint32_t line, column;
-} solaris_route_rule_t;
+/* Immutable compiled routing table owned by a configuration image (or test).
+ * Holds merged domain hash table, destination/source CIDR tries, sorted
+ * residual matcher list, and per-rule targets/flags. */
+typedef struct solaris_route_table solaris_route_table_t;
+
+typedef struct solaris_route_builder_options {
+    solaris_budget_t *budget;
+    const solaris_rule_resource_t *resources;
+    size_t resource_count;
+    size_t resource_limit_bytes;
+    uint32_t line_limit_bytes;
+    uint32_t entry_limit;
+} solaris_route_builder_options_t;
+
+solaris_status_t solaris_rule_builder_create(const solaris_route_builder_options_t *options,
+                                             solaris_rule_builder_t **out);
+solaris_status_t solaris_rule_builder_add(solaris_rule_builder_t *builder, const char *kind,
+                                          const char *value, int no_resolve, uint64_t target_id,
+                                          const solaris_config_sink_t *diag);
+solaris_status_t solaris_rule_builder_add_final(solaris_rule_builder_t *builder, uint64_t target_id);
+/* Freezes the table and always consumes/destroys *builder (*builder = NULL). */
+solaris_status_t solaris_rule_builder_finish(solaris_rule_builder_t **builder,
+                                             solaris_route_table_t **out);
+void solaris_rule_builder_destroy(solaris_rule_builder_t *builder);
+void solaris_route_table_destroy(solaris_route_table_t *table);
+size_t solaris_route_table_rule_count(const solaris_route_table_t *table);
+uint64_t solaris_route_table_rule_target(const solaris_route_table_t *table, size_t index);
+uint64_t solaris_route_table_fingerprint(const solaris_route_table_t *table);
+
 typedef struct solaris_flow_metadata {
     solaris_address_t source, destination, resolved;
     uint32_t network, resolved_valid;
@@ -55,8 +73,9 @@ typedef struct solaris_route_options {
     solaris_executor_t *owner;
     solaris_flow_metadata_t metadata;
     solaris_mode_t mode;
-    const solaris_route_rule_t *rules;
-    size_t rule_count;
+    /* Borrowed immutable route table pinned by context for the full job.
+     * NULL is valid and means zero rules (DIRECT fallback in rule mode). */
+    const solaris_route_table_t *table;
     uint64_t direct_target, global_target, timeout_ms;
     void *context;
     /* Context pins immutable config AND control views for the full job. These
@@ -95,10 +114,6 @@ typedef struct solaris_route_options {
     void (*done)(void *user, solaris_status_t status, solaris_route_result_t *result);
     void *user;
 } solaris_route_options_t;
-/* Pure matcher compiler. target is resolved by the configuration name graph.
- * kind/value/no_resolve never contain the policy target field. */
-solaris_status_t solaris_route_rule_compile(const char *kind, const char *value, int no_resolve,
-    uint64_t target, solaris_route_rule_t *out, solaris_error_t *error);
 /* Job creation, cancellation and result transfer run on options.owner. */
 solaris_status_t solaris_route_start(const solaris_route_options_t *options, solaris_route_job_t **out);
 void solaris_route_cancel(solaris_route_job_t *job);

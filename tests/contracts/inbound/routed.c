@@ -26,7 +26,7 @@ typedef struct view {
     uint32_t revision, auth_revision;
     atomic_uint refs;
     int udp;
-    solaris_route_rule_t rules[2];
+    solaris_route_table_t *table;
 } view_t;
 typedef struct plan_lease {
     solaris_dial_plan_t inner;
@@ -231,8 +231,7 @@ static solaris_status_t route(void *context, solaris_executor_t *owner, const so
     }
     retain(v);
     *out = (solaris_route_options_t){.mode = SOLARIS_MODE_RULE,
-                                     .rules = v->rules,
-                                     .rule_count = 2,
+                                     .table = v->table,
                                      .direct_target = 1,
                                      .global_target = 1,
                                      .timeout_ms = 5000,
@@ -268,8 +267,12 @@ static solaris_status_t create_view(fixture_t *f, uint32_t revision, uint32_t au
     v->auth_revision = auth_revision;
     v->udp = udp;
     atomic_init(&v->refs, 0);
-    CHECK(solaris_route_rule_compile("IP-CIDR", "127.0.0.0/8", 0, 1, &v->rules[0], NULL) == SOLARIS_OK);
-    CHECK(solaris_route_rule_compile("FINAL", NULL, 0, 2, &v->rules[1], NULL) == SOLARIS_OK);
+    solaris_route_builder_options_t bopts = {.budget = solaris_executor_budget(f->owner)};
+    solaris_rule_builder_t *b = NULL;
+    CHECK(solaris_rule_builder_create(&bopts, &b) == SOLARIS_OK);
+    CHECK(solaris_rule_builder_add(b, "IP-CIDR", "127.0.0.0/8", 0, 1, NULL) == SOLARIS_OK);
+    CHECK(solaris_rule_builder_add_final(b, 2) == SOLARIS_OK);
+    CHECK(solaris_rule_builder_finish(&b, &v->table) == SOLARIS_OK);
     solaris_proxy_inbound_options_t options = f->base;
     options.owner = f->owner;
     options.parent_scope = &f->service;
@@ -317,8 +320,11 @@ static void service_done(void *context)
 {
     fixture_t *f = context;
     CHECK(!f->listener && !f->dns);
-    for (size_t i = 1; i < 16; ++i)
+    for (size_t i = 1; i < 16; ++i) {
         CHECK(!f->views[i].inbound && !atomic_load(&f->views[i].refs));
+        solaris_route_table_destroy(f->views[i].table);
+        f->views[i].table = NULL;
+    }
     f->service_open = 0;
     number(f, 'S', 0);
 }

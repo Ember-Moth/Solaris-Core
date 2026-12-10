@@ -15,6 +15,39 @@ void solaris_config_options_init(solaris_config_options_t *o) {
     o->node_limit = 65536;
     o->entry_limit = 16384;
     o->diagnostic_limit = 64;
+    o->resource_limit_bytes = 4194304;
+}
+static int valid_resource_name(const char *s) {
+    if (!s || !*s)
+        return 0;
+    size_t len = 0;
+    while (s[len]) {
+        if (++len > 127)
+            return 0;
+    }
+    for (size_t i = 0; i < len;) {
+        unsigned ch = (unsigned char)s[i];
+        if (ch < 128u) {
+            if (ch < 32u || ch == 127u)
+                return 0;
+            ++i;
+            continue;
+        }
+        size_t cnt = ch >= 0xc2u && ch <= 0xdfu ? 2u : ch >= 0xe0u && ch <= 0xefu ? 3u :
+                     ch >= 0xf0u && ch <= 0xf4u ? 4u : 0u;
+        unsigned cp = cnt ? ch & ((1u << (7u - (unsigned)cnt)) - 1u) : 0u;
+        int ok = cnt && cnt <= len - i;
+        for (size_t j = 1u; ok && j < cnt; ++j) {
+            unsigned b = (unsigned char)s[i + j];
+            ok = (b & 0xc0u) == 0x80u;
+            cp = (cp << 6u) | (b & 63u);
+        }
+        if (!ok || cp < (cnt == 2u ? 0x80u : cnt == 3u ? 0x800u : 0x10000u) ||
+            cp > 0x10ffffu || (cp >= 0xd800u && cp <= 0xdfffu) || cp == 0xfeffu)
+            return 0;
+        i += cnt;
+    }
+    return 1;
 }
 static solaris_status_t initialize(cfg_context_t *c, const solaris_config_options_t *input,
                                    const solaris_runtime_services_t *services, solaris_error_t *error) {
@@ -23,6 +56,8 @@ static solaris_status_t initialize(cfg_context_t *c, const solaris_config_option
     if (input) {
         c->options.base_directory = input->base_directory;
         c->options.source_name = input->source_name;
+        c->options.resources = input->resources;
+        c->options.resource_count = input->resource_count;
 #define OPTION(field)                                                                                                  \
     if (input->field)                                                                                                  \
     c->options.field = input->field
@@ -33,13 +68,24 @@ static solaris_status_t initialize(cfg_context_t *c, const solaris_config_option
         OPTION(node_limit);
         OPTION(entry_limit);
         OPTION(diagnostic_limit);
+        OPTION(resource_limit_bytes);
 #undef OPTION
     }
     if (c->options.input_limit_bytes > 67108864 || c->options.string_limit_bytes > 67108864 ||
         c->options.line_limit_bytes > 67108864 || c->options.node_limit > 1048576 || c->options.entry_limit > 1048576 ||
-        c->options.diagnostic_limit > 1024 || (c->options.source_name && strlen(c->options.source_name) > 511) ||
+        c->options.diagnostic_limit > 1024 || c->options.resource_limit_bytes > 67108864 ||
+        c->options.resource_count > 1024 || (c->options.resource_count && !c->options.resources) ||
+        (c->options.source_name && strlen(c->options.source_name) > 511) ||
         (c->options.base_directory && strlen(c->options.base_directory) > 4095))
         return solaris_error_set(error, SOLARIS_EINVAL, 0, "configuration limits or source metadata are invalid");
+    for (size_t i = 0; i < c->options.resource_count; ++i) {
+        const solaris_config_resource_t *r = &c->options.resources[i];
+        if (!valid_resource_name(r->name) || (!r->data && r->length))
+            return solaris_error_set(error, SOLARIS_EINVAL, 0, "configuration resource descriptor is invalid");
+        for (size_t j = 0; j < i; ++j)
+            if (!strcmp(c->options.resources[j].name, r->name))
+                return solaris_error_set(error, SOLARIS_EINVAL, 0, "duplicate configuration resource name");
+    }
     solaris_status_t rc = solaris_budget_create(c->options.memory_limit_bytes, services, &c->budget);
     if (rc != SOLARIS_OK)
         return solaris_error_set(error, rc, 0, NULL);
@@ -83,6 +129,14 @@ static solaris_status_t compile(cfg_context_t *c, const void *bytes, size_t leng
     cfg_node_t *root = cfg_conf_parse(c, bytes ? bytes : "", length);
     if (root && !c->errors)
         cfg_image_compile(c, root);
+    if (!c->errors) {
+        for (size_t i = 0; i < c->options.resource_count; ++i)
+            if (c->options.resources[i].length > c->options.resource_limit_bytes) {
+                char path[256];
+                (void)snprintf(path, sizeof(path), "Resource.%s", c->options.resources[i].name);
+                cfg_fail(c, NULL, path, SOLARIS_EOVERFLOW, "rule-set resource limit exceeded");
+            }
+    }
     if (!root && !c->errors)
         cfg_fail(c, NULL, "$", SOLARIS_EINVAL, "invalid Solaris Conf configuration");
     return c->errors ? c->status : SOLARIS_OK;

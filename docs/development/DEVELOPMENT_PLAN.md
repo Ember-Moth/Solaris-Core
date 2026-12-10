@@ -23,6 +23,7 @@ Solaris Conf v1 与 M3 基础组件已合入 main。M3-01 当前验证安装宿�
 | M2 | 按原阶段范围完成实现与本机功能验收 | SDK、控制/观测与配置事务保留；YAML 差分记录见 5.11；原生 `.conf` 单列 CFG 任务 |
 | CFG 原生配置迁移 | CFG-01–04 已完成实现与本机验收 | 原生编译、统一模型、SDK/宿主、29 个模型/路由样本；旧 parser/libyaml 移除、参考工具归档 |
 | CFG-05 出站字段归属模块 | 已实现并完成本机验收，记录见 2.1 之后的 CFG-05 小节 | 模块 compile 成为 `[Proxy]` 字段唯一来源并只在离线编译运行一次；prepare 只建一个共享 TLS 信任对象 |
+| CFG-06 模块化索引路由与 RULE-SET | 已实现并完成本机验收，记录见 2.1 之后的 CFG-06 小节 | 5 成员规则模块描述符 + 核心合并索引（域名哈希表、目的/源前缀 trie、剪枝 residual）+ 5 个可裁剪规则模块 + 宿主命名资源 `RULE-SET` |
 | M3 | DNS/Fake-IP/bridge/platform 基础已合入；域名策略、DNS 出口与依赖环、DoT、DoH（h2）、Fake-IP 答复与代理入站恢复已经安装宿主验证 | 原生配置与本批宿主验收见 6.11；Fake-IP 公开检查点、DoH HTTP/1.1、strict TUN、DNS 劫持与平台验收仍在后续工作包 |
 | M4–M6 | 未开始，按需求排期 | 策略/资源管理、协议/平台、性能；不以补齐第三方功能清单为目标 |
 | 新 SDK/生命周期/安装消费验收 | macOS arm64 原生配置验收通过 | 本次共享 99 项、静态安装/配置 6 项、裁剪 47 项、相关 ASan/UBSan 21 项；更早记录保留在对应阶段 |
@@ -72,6 +73,7 @@ flowchart LR
 | CFG-03 SDK与宿主切换 | 明确选择新格式的 C API/调用约定，迁移安装样例、测试宿主和有效配置查询，接已有事务/控制 API | 安装后的 `.conf` 宿主完成已声明代理组合、切组、测速、观测、失败/成功 reload、stop/destroy |
 | CFG-04 原生验收与旧入口隔离 | 用规范样本、内部模型一致性及真实行为接替原生配置门禁；评估旧 YAML/parser/oracle/libyaml 的实际引用后移出默认入口与默认门禁 | `.conf` 成为默认配置；无解析失败后隐式回退；剩余旧工具位置、用途与构建依赖明确，完整测试能力不缩水 |
 | CFG-05 出站字段归属模块 | 描述符名即 `.conf` 协议词并声明位置参数/UDP 缺省/保留节点；模块 compile 经诊断接收器报错；解析器与 `src/config` 不含协议名；image 持有编译好的模块配置；prepare 只校验信任并共享一个 TLS 信任对象 | 新增协议只改自身目录与 `builtin.json`；每节点只编译一次；除缺少信任证书外的节点错误都在离线编译时带行列号报出；共享/静态/裁剪/ASan/fuzz 通过 |
+| CFG-06 模块化索引路由与 RULE-SET | 5 成员 `solaris_rule_module_t` 与 `builtin.json` 静态注册；核心合并开放寻址域名表、目的/源前缀 trie 与剪枝 residual 列表；拆出 domain/cidr/port/network/ruleset 5 个独立可裁剪模块；`solaris_config_options_t` 增加宿主命名编译资源；`job.c` 与 `compile.c` 无按类型分支 | 固定种子随机差分（默认与大规模）与线性参考实现零分歧；每规则模块契约与 `RULE-SET` 缺失/超限/错误行号/no-resolve/端到端代理流量通过；共享/静态/单裁与全裁（FINAL-only）/ASan/fuzz 通过 |
 
 实施顺序为 **CFG-00 → CFG-01 → CFG-02/03 → CFG-04 与 M3 联调**。不重新编号或重新打开已完成的 M2；迁移有自己的验收状态。
 原生模型已冻结，DNS wire、hosts/cache、Fake-IP lease、stream bridge、socket policy 等已有组件继续保留。
@@ -133,6 +135,30 @@ M3 可在该模型上继续集成；加密 DNS URI、Fake-IP 答复、TUN/设备
 
 新增覆盖：各模块诊断的状态码、行列号、路径与不回显凭据；同一记录多条错误；十进制/布尔解析；每次 prepare 只创建一个信任对象且不重新编译；AnyTLS 默认值。
 未验证：Linux/Windows 与远端 CI；parser fuzz 未使用 `seeds.py` 生成的协议语料（需要参考工具）；`runtime_advanced_contract` 在 `-j8` 下偶发失败，改动前的基线同样出现，单独运行通过。
+
+### CFG-06 模块化索引路由与 RULE-SET（2026-12-10）
+
+将路由规则从封闭枚举与线性扫描重写为 5 成员规则模块契约 + 核心静态合并索引，并新增宿主命名资源的 `RULE-SET` 规则类型。
+
+- 模块契约：`src/contracts/policy/rule.h` 定义 5 成员 `solaris_rule_module_t`（`name`、`needs`、`compile`、`match`、`free`），经 `modules/builtin.json` 的 `rule_descriptors` 静态注册与 `cmake/SolarisModules.cmake` 生成查找表；`scripts/verify/modules.py` 同步审计规则描述符符号。
+- 5 个独立可裁剪规则模块：`rule_domain`（`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`，复用 `src/core/domain/`）、`rule_cidr`（`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`）、`rule_port`（`SRC-PORT`、`DST-PORT`）、`rule_network`（`NETWORK`）和 `rule_set`（`RULE-SET`）。`FINAL` 为结构终止动作，保留在 `src/config/image/compile.c`；`job.c` 与 `compile.c` 均无按规则类型分支。
+- 核心合并索引（`src/policy/route/index.c` + `job.c`）：离线编译一次性构建不可变 `solaris_route_table_t`（开放寻址域名表负载 ≤ 0.75 + 反向 FNV-1a 无分配滚动查询、目的/源两棵扁平逐位前缀 trie、按规则序号排序并剪枝的 residual 列表；同键多规则通过溢出链保留后续序号以保持 UDP 能力过滤与 `no-resolve` 语义等价）。
+- `RULE-SET` 与宿主资源：`include/solaris/config.h` 在 `solaris_config_options_t` 新增 `resources`、`resource_count` 与 `resource_limit_bytes`（缺省 4 MiB、上限 64 MiB）；内核不读文件或网络；资源内无目标行展开到同一 builder 或合并为单个“任一命中”residual；错误携带资源名与资源内 1-based 行号；更新规则集经重新编译与 `prepare → commit` 完成。
+
+本机验证：macOS arm64、AppleClang 21.0.0（主矩阵）与 Homebrew Clang 23.1.6（libFuzzer），分支 `pi-delegate/pi-8f99bh`。
+
+| 构建/检查 | 结果 |
+| --- | --- |
+| 共享库完整构建（Debug） | 110/110（含 `rule_modules_contract`、`route_differential_contract`、`ruleset_acceptance_contract`、`installed_consumer`） |
+| 静态库完整构建（Debug） | 110/110（并行下 `socket_policy_io_contract` 与 `runtime_advanced_contract` 偶发失败，单独复测 2/2 通过；含 `module_symbols`、`installed_consumer`） |
+| `SOLARIS_SANITIZER=address`，`sdk_smoke` 与全部 `*_contract` | 102/102（并行下 `dns_dot_contract` 偶发失败，单独复测 1/1 通过；无 ASan/UBSan 报告） |
+| 随机差分测试（`route_differential_contract` + 线性参考 `tests/support/policy/naive.c`） | CTest 默认规模 9,600 次 / 120 配置零分歧；手动大规模 `SOLARIS_ROUTE_DIFF_SCALE=105` 运行 1,008,000 次决策 / 12,600 配置零分歧 |
+| 静态裁剪矩阵：逐个关闭 5 个规则模块 + 全部 5 个规则模块关闭（FINAL-only）+ CI 全出站关闭 | 62/62、63/63、68/68、68/68、70/70、60/60（FINAL-only 经 `config_sdk_contract`、`route_contract`、`rule_modules_contract`、`runtime_control_contract` 与 `installed_consumer` 通过）、45/45 |
+| `solaris_config_fuzz`（ASan+UBSan+libFuzzer，含 `RULE-SET` 资源分割种子） | 30 秒 5,727 次执行，无崩溃或产物 |
+| `solaris_parser_fuzz`（ASan+UBSan+libFuzzer，含 `case 23` 全规则模块与分配失败注入） | 两次 30 秒运行（3,684 次无种子 + 8,264 次规则种子），无崩溃或产物 |
+| 微基准 `solaris_route_bench`（`-O2`，非 CTest） | 10→100,000 规则未命中延迟保持 O(1)：域名 ~52–170 ns/op（N=100k 为 154.1 ns/op），CIDR ~3.1–11.9 ns/op（N=100k 为 3.5 ns/op） |
+
+未验证：Linux/Windows 与远端 CI；TSan 未重跑。
 
 ### 2.2 独立行为契约与验收来源
 

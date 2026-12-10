@@ -1,5 +1,6 @@
 #include "contracts/policy/route.h"
 #include "runtime/engine/internal.h"
+#include "solaris_builtin_modules.h"
 #include "support/runtime/event.h"
 #include <stdatomic.h>
 #include <stdio.h>
@@ -18,7 +19,9 @@ struct scenario {
     solaris_executor_t *owner;
     solaris_route_job_t *job;
     solaris_route_options_t options;
-    solaris_route_rule_t rules[160];
+    solaris_budget_t *rule_budget;
+    solaris_rule_builder_t *builder;
+    solaris_route_table_t *table;
     node_t nodes[3];
     solaris_test_event_t started, ready, gate, released;
     solaris_deferred_t response, action;
@@ -148,7 +151,7 @@ static void done(void *context, solaris_status_t status, solaris_route_result_t 
     CHECK(solaris_address_equal(&result->metadata.destination, &s->options.metadata.destination));
     if (status == SOLARIS_OK) {
         CHECK(result->plan.node_id == s->expected_node);
-        CHECK(s->any_rule ? result->rule_index < s->options.rule_count : result->rule_index == s->expected_rule);
+        CHECK(s->any_rule ? result->rule_index < solaris_route_table_rule_count(s->table) : result->rule_index == s->expected_rule);
         CHECK(result->plan.selection_revision == s->selection_revision);
         if (s->local) CHECK(result->metadata.resolved_valid && result->dial_target.family != SOLARIS_ADDRESS_DOMAIN &&
             result->dial_target.port == s->options.metadata.destination.port &&
@@ -186,11 +189,16 @@ static void start(void *context, solaris_status_t status)
 }
 static void cancel(void *context, solaris_status_t status)
 { scenario_t *s = context; CHECK(status == SOLARIS_OK); solaris_route_cancel(s->job); }
+#if SOLARIS_HAS_RULE_CIDR
 static void deliver(void *context, solaris_status_t status)
 { scenario_t *s = context; CHECK(status == SOLARIS_OK); queue_response(s); }
+#endif
 static void initialize(scenario_t *s, fixture_t *f, unsigned owner)
 {
     memset(s, 0, sizeof(*s)); s->fixture = f; s->owner = f->owners[owner];
+    CHECK(solaris_budget_create(1024 * 1024, NULL, &s->rule_budget) == SOLARIS_OK);
+    solaris_route_builder_options_t bopts = {.budget = s->rule_budget};
+    CHECK(solaris_rule_builder_create(&bopts, &s->builder) == SOLARIS_OK);
     CHECK(!solaris_test_event_init(&s->started, 0) && !solaris_test_event_init(&s->ready, 0) &&
         !solaris_test_event_init(&s->gate, 0) && !solaris_test_event_init(&s->released, 0));
     s->fail_after = -1; s->take = 1; s->expected_node = 2; s->chosen_target = 2;
@@ -201,13 +209,22 @@ static void initialize(scenario_t *s, fixture_t *f, unsigned owner)
         s->nodes[i] = (node_t){.outbound = {&operations, &s->nodes[i], s->owner}, .scenario = s, .id = i + 1,
             .caps = SOLARIS_OUTBOUND_STREAM | SOLARIS_OUTBOUND_DATAGRAM | SOLARIS_OUTBOUND_STREAM_DOMAIN | SOLARIS_OUTBOUND_DATAGRAM_DOMAIN};
     }
-    s->options = (solaris_route_options_t){.owner = s->owner, .mode = SOLARIS_MODE_RULE, .rules = s->rules,
+    s->options = (solaris_route_options_t){.owner = s->owner, .mode = SOLARIS_MODE_RULE,
         .direct_target = 1, .global_target = 3, .timeout_ms = 1000, .context = s, .retain = retain, .release = release,
         .acquire = acquire, .resolve = resolve, .cancel_resolve = cancel_resolve, .done = done, .user = s};
     s->options.metadata.network = SOLARIS_NETWORK_TCP;
     CHECK(solaris_address_parse("Example.COM.", 443, &s->options.metadata.destination) == SOLARIS_OK);
     CHECK(solaris_address_parse("192.168.1.19", 50000, &s->options.metadata.source) == SOLARIS_OK);
     CHECK(solaris_address_parse("10.1.2.3", 0, &s->answers[0]) == SOLARIS_OK); s->answer_count = 1;
+}
+static void scenario_cleanup(scenario_t *s)
+{
+    solaris_rule_builder_destroy(s->builder); s->builder = NULL;
+    solaris_route_table_destroy(s->table); s->table = NULL;
+    CHECK(solaris_budget_used(s->rule_budget) == 0);
+    solaris_budget_release(s->rule_budget); s->rule_budget = NULL;
+    solaris_test_event_destroy(&s->started); solaris_test_event_destroy(&s->ready);
+    solaris_test_event_destroy(&s->gate); solaris_test_event_destroy(&s->released);
 }
 static int synthetic(void *context, const solaris_address_t *address)
 {
@@ -265,11 +282,21 @@ static void restore_scenario(scenario_t *s, fixture_t *f, unsigned owner, const 
 }
 static void rule(scenario_t *s, const char *kind, const char *value, int no_resolve, uint64_t target)
 {
-    CHECK(s->options.rule_count < sizeof(s->rules) / sizeof(*s->rules));
-    CHECK(solaris_route_rule_compile(kind, value, no_resolve, target, &s->rules[s->options.rule_count++], NULL) == SOLARIS_OK);
+    if (!strcmp(kind, "FINAL"))
+        CHECK(solaris_rule_builder_add_final(s->builder, target) == SOLARIS_OK);
+    else
+        CHECK(solaris_rule_builder_add(s->builder, kind, value, no_resolve, target, NULL) == SOLARIS_OK);
+}
+static void freeze(scenario_t *s)
+{
+    if (s->builder) {
+        CHECK(solaris_rule_builder_finish(&s->builder, &s->table) == SOLARIS_OK);
+        s->options.table = s->table;
+    }
 }
 static void begin(scenario_t *s)
 {
+    freeze(s);
     CHECK(solaris_executor_post(s->owner, start, s) == SOLARIS_OK); solaris_test_event_wait(&s->started);
     CHECK(s->start_status == SOLARIS_OK);
 }
@@ -277,8 +304,7 @@ static void finish(scenario_t *s)
 {
     solaris_test_event_wait(&s->released);
     CHECK(s->callbacks == 1 && s->retains == 1 && s->releases == 1 && s->lease_releases == s->leases && !s->job);
-    solaris_test_event_destroy(&s->started); solaris_test_event_destroy(&s->ready);
-    solaris_test_event_destroy(&s->gate); solaris_test_event_destroy(&s->released);
+    scenario_cleanup(s);
 }
 static void execute(scenario_t *s) { begin(s); finish(s); }
 static void fixture_start(fixture_t *f, unsigned resources)
@@ -299,48 +325,112 @@ static void fixture_stop(fixture_t *f)
     solaris_engine_snapshot_t snapshot; CHECK(solaris_engine_get_snapshot(f->engine, &snapshot, NULL) == SOLARIS_OK && !snapshot.io_buffer_bytes);
     CHECK(solaris_engine_destroy(f->engine, NULL) == SOLARIS_OK);
 }
+static void count_report(void *ctx, uint32_t line, uint32_t col, const char *field, solaris_status_t status, const char *msg)
+{ (void)line; (void)col; (void)field; CHECK(status != SOLARIS_OK && msg && msg[0]); ++*(unsigned *)ctx; }
 static void compile_rules(void)
 {
-    solaris_route_rule_t r; solaris_error_t error;
-    CHECK(solaris_route_rule_compile("DOMAIN", " Example.COM. ", 0, 9, &r, &error) == SOLARIS_OK && !strcmp(r.domain, "example.com"));
-    CHECK(solaris_route_rule_compile("DOMAIN-SUFFIX", ".Example.COM.", 0, 9, &r, &error) == SOLARIS_OK && !strcmp(r.domain, "example.com"));
-    CHECK(solaris_route_rule_compile("IP-CIDR", "10.11.12.13/9", 1, 9, &r, &error) == SOLARIS_OK && r.address.ip[0] == 10 && !r.address.ip[1] && r.prefix_length == 9);
-    CHECK(solaris_route_rule_compile("IP-CIDR6", "2001:db8::ffff/64", 0, 9, &r, &error) == SOLARIS_OK && !r.address.ip[15]);
-    const char *bad[][3] = {{"NOT-A-RULE", "x", "0"}, {"DOMAIN", "", "0"}, {"DOMAIN", "a..b", "0"},
-        {"DOMAIN", "a/b", "0"}, {"DOMAIN", "a", "1"}, {"IP-CIDR", "::1/128", "0"},
-        {"IP-CIDR6", "127.0.0.1/8", "0"}, {"IP-CIDR", "10.0.0.1/33", "0"}, {"IP-CIDR", "10.0.0.1/-1", "0"},
-        {"IP-CIDR", "10.0.0.1/1/2", "0"}, {"SRC-PORT", "65536", "0"}, {"DST-PORT", "100-99", "0"},
-        {"DST-PORT", "1-2-3", "0"}, {"DST-PORT", "-1", "0"}, {"NETWORK", "sctp", "0"}, {"FINAL", "extra", "0"}};
+    solaris_budget_t *budget; CHECK(solaris_budget_create(1024 * 1024, NULL, &budget) == SOLARIS_OK);
+    solaris_route_builder_options_t bopts = {.budget = budget};
+    solaris_rule_builder_t *b = NULL;
+    CHECK(solaris_rule_builder_create(&bopts, &b) == SOLARIS_OK);
+    CHECK(solaris_rule_builder_add(b, "NOT-A-RULE", "x", 0, 9, NULL) == SOLARIS_ENOTSUP);
+#if SOLARIS_HAS_RULE_DOMAIN
+    CHECK(solaris_rule_builder_add(b, "DOMAIN", " Example.COM. ", 0, 9, NULL) == SOLARIS_OK);
+    CHECK(solaris_rule_builder_add(b, "DOMAIN-SUFFIX", ".Example.COM.", 0, 9, NULL) == SOLARIS_OK);
+    CHECK(solaris_rule_builder_add(b, "DOMAIN-KEYWORD", "Example", 0, 9, NULL) == SOLARIS_OK);
+#else
+    CHECK(solaris_rule_builder_add(b, "DOMAIN", "example.com", 0, 9, NULL) == SOLARIS_ENOTSUP);
+#endif
+#if SOLARIS_HAS_RULE_CIDR
+    CHECK(solaris_rule_builder_add(b, "IP-CIDR", "10.11.12.13/9", 1, 9, NULL) == SOLARIS_OK);
+    CHECK(solaris_rule_builder_add(b, "IP-CIDR6", "2001:db8::ffff/64", 0, 9, NULL) == SOLARIS_OK);
+    CHECK(solaris_rule_builder_add(b, "SRC-IP-CIDR", "10.0.0.0/8", 0, 9, NULL) == SOLARIS_OK);
+    CHECK(solaris_rule_builder_add(b, "SRC-IP-CIDR", "10.0.0.0/8", 1, 9, NULL) == SOLARIS_EINVAL);
+#else
+    CHECK(solaris_rule_builder_add(b, "IP-CIDR", "10.0.0.0/8", 0, 9, NULL) == SOLARIS_ENOTSUP);
+#endif
+#if SOLARIS_HAS_RULE_PORT
+    CHECK(solaris_rule_builder_add(b, "SRC-PORT", "100-200", 0, 9, NULL) == SOLARIS_OK);
+    CHECK(solaris_rule_builder_add(b, "DST-PORT", "443", 0, 9, NULL) == SOLARIS_OK);
+#else
+    CHECK(solaris_rule_builder_add(b, "DST-PORT", "443", 0, 9, NULL) == SOLARIS_ENOTSUP);
+#endif
+#if SOLARIS_HAS_RULE_NETWORK
+    CHECK(solaris_rule_builder_add(b, "NETWORK", "TCP", 0, 9, NULL) == SOLARIS_OK);
+#else
+    CHECK(solaris_rule_builder_add(b, "NETWORK", "tcp", 0, 9, NULL) == SOLARIS_ENOTSUP);
+#endif
+    const char *bad[][3] = {
+#if SOLARIS_HAS_RULE_DOMAIN
+        {"DOMAIN", "", "0"}, {"DOMAIN", "a..b", "0"}, {"DOMAIN", "a/b", "0"}, {"DOMAIN", "a", "1"},
+#endif
+#if SOLARIS_HAS_RULE_CIDR
+        {"IP-CIDR", "::1/128", "0"}, {"IP-CIDR6", "127.0.0.1/8", "0"}, {"IP-CIDR", "10.0.0.1/33", "0"},
+        {"IP-CIDR", "10.0.0.1/-1", "0"}, {"IP-CIDR", "10.0.0.1/1/2", "0"},
+#endif
+#if SOLARIS_HAS_RULE_PORT
+        {"SRC-PORT", "65536", "0"}, {"DST-PORT", "100-99", "0"}, {"DST-PORT", "1-2-3", "0"}, {"DST-PORT", "-1", "0"},
+#endif
+#if SOLARIS_HAS_RULE_NETWORK
+        {"NETWORK", "sctp", "0"},
+#endif
+        {"NOT-A-RULE", "x", "0"}
+    };
     for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
-        memset(&r, 255, sizeof(r));
-        CHECK(solaris_route_rule_compile(bad[i][0], bad[i][1], atoi(bad[i][2]), 9, &r, &error) != SOLARIS_OK);
-        CHECK(!r.kind && error.code != SOLARIS_OK && error.message[0]);
+        unsigned reports = 0;
+        solaris_config_sink_t sink = {&reports, count_report};
+        CHECK(solaris_rule_builder_add(b, bad[i][0], bad[i][1], atoi(bad[i][2]), 9, &sink) != SOLARIS_OK);
+        CHECK(reports == 1u);
     }
-    CHECK(solaris_route_rule_compile("FINAL", NULL, 0, 1, &r, NULL) == SOLARIS_OK);
+    CHECK(solaris_rule_builder_add_final(b, 1) == SOLARIS_OK);
+    solaris_route_table_t *t = NULL;
+    CHECK(solaris_rule_builder_finish(&b, &t) == SOLARIS_OK && !b && t);
+    solaris_route_table_destroy(t);
+    CHECK(solaris_budget_used(budget) == 0);
+    solaris_budget_release(budget);
 }
 static void matching(fixture_t *f)
 {
-    const char *kinds[] = {"DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "IP-CIDR", "IP-CIDR6", "SRC-IP-CIDR", "SRC-PORT", "DST-PORT", "NETWORK", "FINAL"};
-    const char *values[] = {"example.com", "example.com", "ample", "10.0.0.0/8", "2001:db8::/32", "192.168.0.0/16", "49999-50001", "443", "tcp", ""};
-    for (unsigned i = 0; i < 10; ++i) {
-        scenario_t s; initialize(&s, f, i % 2); rule(&s, kinds[i], values[i], 0, 2);
+    const struct { const char *kind, *value; int enabled, resolves; } cases[] = {
+        {"DOMAIN", "example.com", SOLARIS_HAS_RULE_DOMAIN, 0},
+        {"DOMAIN-SUFFIX", "example.com", SOLARIS_HAS_RULE_DOMAIN, 0},
+        {"DOMAIN-KEYWORD", "ample", SOLARIS_HAS_RULE_DOMAIN, 0},
+        {"IP-CIDR", "10.0.0.0/8", SOLARIS_HAS_RULE_CIDR, 1},
+        {"IP-CIDR6", "2001:db8::/32", SOLARIS_HAS_RULE_CIDR, 1},
+        {"SRC-IP-CIDR", "192.168.0.0/16", SOLARIS_HAS_RULE_CIDR, 0},
+        {"SRC-PORT", "49999-50001", SOLARIS_HAS_RULE_PORT, 0},
+        {"DST-PORT", "443", SOLARIS_HAS_RULE_PORT, 0},
+        {"NETWORK", "tcp", SOLARIS_HAS_RULE_NETWORK, 0},
+        {"FINAL", "", 1, 0}
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        if (!cases[i].enabled) continue;
+        scenario_t s; initialize(&s, f, i % 2); rule(&s, cases[i].kind, cases[i].value, 0, 2);
         if (i == 4) CHECK(solaris_address_parse("2001:db8::9", 0, &s.answers[0]) == SOLARIS_OK);
-        execute(&s); CHECK(s.resolves == (i == 3 || i == 4 ? 1u : 0u));
+        execute(&s); CHECK(s.resolves == (unsigned)cases[i].resolves);
     }
+#if SOLARIS_HAS_RULE_DOMAIN
     scenario_t s; initialize(&s, f, 0); rule(&s, "DOMAIN-SUFFIX", "example.com", 0, 2);
     CHECK(solaris_address_parse("badexample.com", 443, &s.options.metadata.destination) == SOLARIS_OK);
     s.expected_node = 1; s.expected_rule = UINT64_MAX; execute(&s); CHECK(!s.resolves);
     initialize(&s, f, 1); rule(&s, "DOMAIN-SUFFIX", "example.com", 0, 2);
     CHECK(solaris_address_parse("a.example.com", 443, &s.options.metadata.destination) == SOLARIS_OK); execute(&s);
-    initialize(&s, f, 0); rule(&s, "IP-CIDR", "10.0.0.0/8", 0, 2);
-    CHECK(solaris_address_parse("::ffff:10.1.2.3", 443, &s.options.metadata.destination) == SOLARIS_OK); execute(&s); CHECK(!s.resolves);
     initialize(&s, f, 1); for (unsigned i = 0; i < 140; ++i) rule(&s, "DOMAIN", "miss.example", 0, 3);
     rule(&s, "FINAL", "", 0, 2); s.expected_rule = 140; execute(&s);
+#endif
+#if SOLARIS_HAS_RULE_CIDR
+    scenario_t c; initialize(&c, f, 0); rule(&c, "IP-CIDR", "10.0.0.0/8", 0, 2);
+    CHECK(solaris_address_parse("::ffff:10.1.2.3", 443, &c.options.metadata.destination) == SOLARIS_OK); execute(&c); CHECK(!c.resolves);
+#endif
 }
 static void resolution(fixture_t *f)
 {
-    scenario_t s; initialize(&s, f, 0); rule(&s, "DOMAIN", "example.com", 0, 2); rule(&s, "IP-CIDR", "0.0.0.0/0", 0, 3);
+#if SOLARIS_HAS_RULE_CIDR
+    scenario_t s;
+#if SOLARIS_HAS_RULE_DOMAIN
+    initialize(&s, f, 0); rule(&s, "DOMAIN", "example.com", 0, 2); rule(&s, "IP-CIDR", "0.0.0.0/0", 0, 3);
     execute(&s); CHECK(!s.resolves);
+#endif
     initialize(&s, f, 1); rule(&s, "IP-CIDR", "10.0.0.0/8", 1, 3); rule(&s, "FINAL", "", 0, 2);
     s.expected_rule = 1; execute(&s); CHECK(!s.resolves);
     initialize(&s, f, 0); rule(&s, "IP-CIDR", "10.0.0.0/8", 1, 2); s.options.metadata.resolved = s.answers[0]; s.options.metadata.resolved_valid = 1;
@@ -362,10 +452,13 @@ static void resolution(fixture_t *f)
     CHECK(solaris_address_parse("localhost", 443, &s.options.metadata.destination) == SOLARIS_OK);
     s.any_rule = 1; s.local = 1; s.nodes[1].caps |= SOLARIS_OUTBOUND_LOCAL_RESOLUTION;
     execute(&s); CHECK(s.resolves == 0);
-
+#else
+    (void)f;
+#endif
 }
 static void terminal_resolution(fixture_t *f)
 {
+#if SOLARIS_HAS_RULE_CIDR
     const solaris_status_t statuses[] = {SOLARIS_ECANCELLED, SOLARIS_ECLOSED,
         SOLARIS_EACCESS, SOLARIS_ENETWORK_CHANGED};
     for (size_t i = 0; i < sizeof(statuses) / sizeof(*statuses); ++i) {
@@ -381,6 +474,9 @@ static void terminal_resolution(fixture_t *f)
             CHECK(s.resolves == 1 && !s.acquisitions && !s.opens);
         }
     }
+#else
+    (void)f;
+#endif
 }
 static void modes(fixture_t *f)
 {
@@ -390,9 +486,11 @@ static void modes(fixture_t *f)
         s.expected_rule = mode == SOLARIS_MODE_RULE ? 0 : UINT64_MAX; execute(&s); CHECK(!s.resolves);
     }
     scenario_t s; initialize(&s, f, 1); s.expected_node = 1; s.expected_rule = UINT64_MAX; s.take = 0; execute(&s);
+#if SOLARIS_HAS_RULE_NETWORK
     initialize(&s, f, 0); s.options.metadata.network = SOLARIS_NETWORK_UDP;
     rule(&s, "NETWORK", "udp", 0, 3); rule(&s, "FINAL", "", 0, 2); s.nodes[2].caps &= ~SOLARIS_OUTBOUND_DATAGRAM;
     s.expected_rule = 1; execute(&s); CHECK(s.acquisitions == 2 && s.lease_releases == 2 && s.opens == 1);
+#endif
     initialize(&s, f, 1); s.options.mode = SOLARIS_MODE_GLOBAL; s.options.metadata.network = SOLARIS_NETWORK_UDP;
     s.nodes[2].caps &= ~SOLARIS_OUTBOUND_DATAGRAM; s.expected = SOLARIS_ENOTSUP; execute(&s); CHECK(s.acquisitions == 1);
     initialize(&s, f, 0); rule(&s, "FINAL", "", 0, 2); s.nodes[1].caps &= ~SOLARIS_OUTBOUND_STREAM; s.expected = SOLARIS_ENOTSUP; execute(&s);
@@ -405,6 +503,7 @@ static void cancellations(fixture_t *f)
         scenario_t s; initialize(&s, f, 0); rule(&s, "FINAL", "", 0, 2);
         s.action_mode = mode; s.expected = SOLARIS_ECANCELLED; execute(&s); CHECK(!s.opens);
     }
+#if SOLARIS_HAS_RULE_CIDR
     for (unsigned timeout = 0; timeout < 2; ++timeout) {
         scenario_t s; initialize(&s, f, 1); rule(&s, "IP-CIDR", "10.0.0.0/8", 0, 2);
         s.hold_dns = 1; s.options.timeout_ms = timeout ? 30 : 1000;
@@ -413,15 +512,18 @@ static void cancellations(fixture_t *f)
         if (!timeout) CHECK(solaris_executor_post(s.owner, cancel, &s) == SOLARIS_OK);
         finish(&s); CHECK(s.resolves == 1 && s.cancels == 1 && !s.acquisitions && !s.opens);
     }
+#endif
 }
 static void restoration(fixture_t *f)
 {
+#if SOLARIS_HAS_RULE_DOMAIN
     for (unsigned take = 0; take < 2; ++take) {
         scenario_t s; restore_scenario(&s, f, take, "198.18.0.7");
         rule(&s, "DOMAIN", "restored.example", 0, 3); rule(&s, "FINAL", "", 0, 2);
         s.expected_node = 3; s.take_lease = (int)take; execute(&s);
         CHECK(s.restores == 1 && s.restore_released == 1 && !s.resolves);
     }
+#endif
     scenario_t s; restore_scenario(&s, f, 0, "198.18.0.9");
     rule(&s, "FINAL", "", 0, 2); s.restore_status = SOLARIS_EACCESS; s.expected = SOLARIS_EACCESS;
     execute(&s); CHECK(s.restores == 1 && !s.restore_released && !s.acquisitions);
@@ -435,13 +537,14 @@ static void restoration(fixture_t *f)
     rule(&s, "FINAL", "", 0, 2); execute(&s); CHECK(!s.restores);
     /* Hooks are all-or-none. */
     initialize(&s, f, 1); s.options.restore = restore; s.options.cancel_restore = cancel_restore;
+    freeze(&s);
     CHECK(solaris_executor_post(s.owner, start, &s) == SOLARIS_OK); solaris_test_event_wait(&s.started);
     CHECK(s.start_status == SOLARIS_EINVAL && !s.job);
-    solaris_test_event_destroy(&s.started); solaris_test_event_destroy(&s.ready);
-    solaris_test_event_destroy(&s.gate); solaris_test_event_destroy(&s.released);
+    scenario_cleanup(&s);
 }
 static void revisions(fixture_t *f)
 {
+#if SOLARIS_HAS_RULE_CIDR
     scenario_t old, fresh; initialize(&old, f, 0); initialize(&fresh, f, 1);
     rule(&old, "IP-CIDR", "10.0.0.0/8", 0, 4); old.hold_dns = 1;
     rule(&fresh, "FINAL", "", 0, 4); fresh.config_revision = 8; fresh.selection_revision = 12;
@@ -450,27 +553,34 @@ static void revisions(fixture_t *f)
     execute(&fresh);
     CHECK(solaris_executor_post(old.owner, deliver, &old) == SOLARIS_OK); finish(&old);
     CHECK(old.resolves == 1 && old.opens == 1 && fresh.opens == 1);
+#else
+    (void)f;
+#endif
 }
 static void rejected_starts(fixture_t *f)
 {
     for (int failure = 0; failure < 2; ++failure) {
-        scenario_t s; initialize(&s, f, 0); rule(&s, "FINAL", "", 0, 2); s.fail_after = failure;
+        scenario_t s; initialize(&s, f, 0); rule(&s, "FINAL", "", 0, 2); freeze(&s); s.fail_after = failure;
         CHECK(solaris_executor_post(s.owner, start, &s) == SOLARIS_OK); solaris_test_event_wait(&s.started);
         CHECK(s.start_status == SOLARIS_ENOMEM && !s.callbacks && !s.retains && !s.job);
-        solaris_test_event_destroy(&s.started); solaris_test_event_destroy(&s.ready);
-        solaris_test_event_destroy(&s.gate); solaris_test_event_destroy(&s.released);
+        scenario_cleanup(&s);
     }
-    scenario_t s; initialize(&s, f, 0);
+    scenario_t s; initialize(&s, f, 0); freeze(&s);
     CHECK(solaris_route_start(&s.options, &s.job) == SOLARIS_ETHREAD && !s.job);
-    solaris_test_event_destroy(&s.started); solaris_test_event_destroy(&s.ready);
-    solaris_test_event_destroy(&s.gate); solaris_test_event_destroy(&s.released);
+    scenario_cleanup(&s);
 }
 static void stopped(unsigned action)
 {
+#if !SOLARIS_HAS_RULE_CIDR
+    if (action == STOP_DNS) return;
+#endif
     fixture_t f; fixture_start(&f, 64); scenario_t s; initialize(&s, &f, 0);
     s.action_mode = action; s.expected = SOLARIS_ECANCELLED;
+#if SOLARIS_HAS_RULE_CIDR
     if (action == STOP_DNS) { s.hold_dns = 1; rule(&s, "IP-CIDR", "10.0.0.0/8", 0, 2); }
-    else rule(&s, "FINAL", "", 0, 2);
+    else
+#endif
+    rule(&s, "FINAL", "", 0, 2);
     begin(&s); solaris_test_event_wait(&s.ready);
     uint64_t operation; CHECK(solaris_engine_stop(f.engine, &operation, NULL) == SOLARIS_OK);
     if (action == STOP_SETTLED) {
@@ -484,11 +594,10 @@ static void stopped(unsigned action)
 }
 static void resource_limit(void)
 {
-    fixture_t f; fixture_start(&f, 1); scenario_t s; initialize(&s, &f, 0);
+    fixture_t f; fixture_start(&f, 1); scenario_t s; initialize(&s, &f, 0); freeze(&s);
     CHECK(solaris_executor_post(s.owner, start, &s) == SOLARIS_OK); solaris_test_event_wait(&s.started);
     CHECK(s.start_status == SOLARIS_EAGAIN && !s.callbacks && !s.retains && !s.job);
-    solaris_test_event_destroy(&s.started); solaris_test_event_destroy(&s.ready);
-    solaris_test_event_destroy(&s.gate); solaris_test_event_destroy(&s.released);
+    scenario_cleanup(&s);
     fixture_stop(&f);
 }
 int main(void)

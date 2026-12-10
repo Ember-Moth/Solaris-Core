@@ -125,16 +125,23 @@ def main():
             run([sys.executable, str(Path(args.source).resolve().parent / "support/config/dns_listener.py"),
                  str(executable)], env=environment)
         if args.runtime_proxy:
-            run([sys.executable, str(Path(args.source).resolve().parent / "support/config/runtime_proxy.py"),
-                 str(executable)], env=environment)
+            modules = configured_modules(build)
+            if modules.get("RULE_CIDR"):
+                run([sys.executable, str(Path(args.source).resolve().parent / "support/config/runtime_proxy.py"),
+                     str(executable)], env=environment)
             run([sys.executable, str(Path(args.source).resolve().parent / "support/config/runtime_control.py"),
                  str(executable)], env=environment)
-            acceptance = [sys.executable,
-                          str(Path(args.source).resolve().parent / "support/config/runtime_acceptance.py"),
-                          str(executable)]
-            if not configured_modules(build)["SOCKS5"]:
-                acceptance.append("--without-socks")
-            run(acceptance, env=environment)
+            if modules.get("RULE_DOMAIN") and modules.get("RULE_PORT") and modules.get("RULE_NETWORK"):
+                acceptance = [sys.executable,
+                              str(Path(args.source).resolve().parent / "support/config/runtime_acceptance.py"),
+                              str(executable)]
+                if not modules["SOCKS5"]:
+                    acceptance.append("--without-socks")
+                run(acceptance, env=environment)
+            if (modules.get("RULE_SET") and modules.get("RULE_DOMAIN") and
+                    modules.get("RULE_CIDR") and modules.get("RULE_PORT")):
+                run([sys.executable, str(Path(args.source).resolve().parent / "support/config/ruleset_acceptance.py"),
+                     str(executable)], env=environment)
             if args.runtime_protocols:
                 run([sys.executable, str(Path(args.source).resolve().parent / "support/config/runtime_protocol.py"),
                      str(executable), "--peer", args.peer, "--version", args.peer_version], env=environment)
@@ -159,25 +166,27 @@ def main():
         run(example_command)
         run([args.cmake, "--build", str(example_build), "--config", args.config])
         if args.runtime_proxy:
-            run([sys.executable, str(Path(args.source).resolve().parent / "support/config/config_host.py"),
-                 str(executable_path(example_build, args.config, "solaris_config_host")),
-                 str(example_source / "config_host.conf"),
-                 str(example_source / "config_host_reload.conf")], env=environment)
-            dns_roles = [sys.executable, str(Path(args.source).resolve().parent / "support/config/dns_roles.py"),
-                         str(executable_path(example_build, args.config, "solaris_config_host"))]
-            if configured_modules(build)["SOCKS5"]:
-                dns_roles.append("--socks5-outbound")
-            run(dns_roles, env=environment)
-            run([sys.executable, str(Path(args.source).resolve().parent / "support/config/dns_fakeip.py"),
-                 str(executable_path(example_build, args.config, "solaris_config_host"))], env=environment)
             modules = configured_modules(build)
-            if modules.get("DNS_DOT") and modules.get("SOCKS5"):
-                encrypted = [sys.executable, str(Path(args.source).resolve().parent / "support/config/dns_encrypted.py"),
-                             str(executable_path(example_build, args.config, "solaris_config_host"))]
-                doh_peer = build / "reference-tools" / ("doh-peer" + (".exe" if os.name == "nt" else ""))
-                if modules.get("DNS_DOH") and doh_peer.exists():
-                    encrypted += ["--doh-peer", str(doh_peer)]
-                run(encrypted, env=environment)
+            if modules.get("RULE_DOMAIN"):
+                run([sys.executable, str(Path(args.source).resolve().parent / "support/config/config_host.py"),
+                     str(executable_path(example_build, args.config, "solaris_config_host")),
+                     str(example_source / "config_host.conf"),
+                     str(example_source / "config_host_reload.conf")], env=environment)
+                if modules.get("RULE_CIDR"):
+                    dns_roles = [sys.executable, str(Path(args.source).resolve().parent / "support/config/dns_roles.py"),
+                                 str(executable_path(example_build, args.config, "solaris_config_host"))]
+                    if modules["SOCKS5"]:
+                        dns_roles.append("--socks5-outbound")
+                    run(dns_roles, env=environment)
+                run([sys.executable, str(Path(args.source).resolve().parent / "support/config/dns_fakeip.py"),
+                     str(executable_path(example_build, args.config, "solaris_config_host"))], env=environment)
+                if modules.get("DNS_DOT") and modules.get("SOCKS5"):
+                    encrypted = [sys.executable, str(Path(args.source).resolve().parent / "support/config/dns_encrypted.py"),
+                                 str(executable_path(example_build, args.config, "solaris_config_host"))]
+                    doh_peer = build / "reference-tools" / ("doh-peer" + (".exe" if os.name == "nt" else ""))
+                    if modules.get("DNS_DOH") and doh_peer.exists():
+                        encrypted += ["--doh-peer", str(doh_peer)]
+                    run(encrypted, env=environment)
         c_only = work / "c-only-build"
         c_command = [args.cmake, "-S", str(source), "-B", str(c_only),
                      f"-DCMAKE_PREFIX_PATH={relocated}", f"-DCMAKE_BUILD_TYPE={args.config}",

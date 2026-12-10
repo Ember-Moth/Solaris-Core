@@ -96,7 +96,7 @@ static void begin_route(worker_t *worker)
         worker->scenario == 4 ? SOLARIS_MODE_GLOBAL : SOLARIS_MODE_RULE;
     options.direct_target = solaris_config_direct_target(worker->config);
     options.global_target = worker->group;
-    options.rules = solaris_config_rules(worker->config, &options.rule_count);
+    options.table = solaris_config_route_table(worker->config);
     options.metadata.network = worker->scenario == 1 || worker->scenario == 4 ? SOLARIS_NETWORK_UDP : SOLARIS_NETWORK_TCP;
     options.metadata.config_revision = 41;
     options.metadata.selection_revision = 7;

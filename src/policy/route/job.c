@@ -11,7 +11,8 @@ struct solaris_route_job {
     solaris_deadline_t *deadline;
     void *resolver, *restorer;
     uint64_t due_ns;
-    size_t index;
+    uint32_t floor, dns_min_rule;
+    solaris_address_t source_ip;
     char domain[256];
     solaris_status_t status;
     int accepted, retained, settled, attempted, resolving, restoring, restored, delivering;
@@ -125,7 +126,7 @@ static void restored(void *user, solaris_status_t status, const char *name, sola
             job->result.synthetic = original; job->result.synthetic_valid = 1; job->result.lease = lease;
             memset(&lease, 0, sizeof(lease));
             job->result.metadata.destination = target; job->result.dial_target = target;
-            job->attempted = job->result.metadata.resolved_valid = 0;
+            job->attempted = job->result.metadata.resolved_valid = 0; job->dns_min_rule = 0;
         }
     }
     solaris_route_lease_release(&lease);
@@ -165,47 +166,6 @@ static void resolve_target(solaris_route_job_t *job)
         }
     } else if (job->settled && job->resolver) job->options.cancel_resolve(job->options.context, job->resolver);
 }
-static int cidr_match(const solaris_route_rule_t *rule, const solaris_address_t *address)
-{
-    solaris_address_t normalized = unmap(address);
-    if (normalized.family != rule->address.family) return 0;
-    unsigned bytes = rule->prefix_length / 8, bits = rule->prefix_length % 8;
-    if (bytes && memcmp(normalized.ip, rule->address.ip, bytes)) return 0;
-    return !bits || !((normalized.ip[bytes] ^ rule->address.ip[bytes]) & (255u << (8 - bits)));
-}
-static int valid_rule(const solaris_route_rule_t *rule)
-{
-    if (!rule->target_id || rule->no_resolve > 1 || rule->kind < SOLARIS_ROUTE_DOMAIN || rule->kind > SOLARIS_ROUTE_FINAL)
-        return 0;
-    if (rule->kind <= SOLARIS_ROUTE_DOMAIN_KEYWORD)
-        return !rule->no_resolve && rule->domain[0] && memchr(rule->domain, 0, sizeof(rule->domain));
-    if (rule->kind <= SOLARIS_ROUTE_SRC_IP_CIDR) {
-        if (!numeric(&rule->address) || rule->prefix_length > (rule->address.family == SOLARIS_ADDRESS_IPV4 ? 32u : 128u)) return 0;
-        return (rule->kind != SOLARIS_ROUTE_IP_CIDR || rule->address.family == SOLARIS_ADDRESS_IPV4) &&
-               (rule->kind != SOLARIS_ROUTE_IP_CIDR6 || rule->address.family == SOLARIS_ADDRESS_IPV6);
-    }
-    if (rule->no_resolve) return 0;
-    if (rule->kind == SOLARIS_ROUTE_NETWORK) return rule->network == SOLARIS_NETWORK_TCP || rule->network == SOLARIS_NETWORK_UDP;
-    if (rule->kind == SOLARIS_ROUTE_SRC_PORT || rule->kind == SOLARIS_ROUTE_DST_PORT) return rule->port_first <= rule->port_last;
-    return 1;
-}
-static int matches(const solaris_route_job_t *job, const solaris_route_rule_t *rule)
-{
-    const solaris_flow_metadata_t *metadata = &job->result.metadata;
-    switch (rule->kind) {
-    case SOLARIS_ROUTE_DOMAIN: case SOLARIS_ROUTE_DOMAIN_SUFFIX: case SOLARIS_ROUTE_DOMAIN_KEYWORD:
-        return solaris_domain_match(solaris_route_domain_kind(rule->kind), rule->domain, job->domain);
-    case SOLARIS_ROUTE_IP_CIDR: case SOLARIS_ROUTE_IP_CIDR6:
-        if (numeric(&metadata->destination)) return cidr_match(rule, &metadata->destination);
-        return metadata->resolved_valid && cidr_match(rule, &metadata->resolved);
-    case SOLARIS_ROUTE_SRC_IP_CIDR: return cidr_match(rule, &metadata->source);
-    case SOLARIS_ROUTE_SRC_PORT: return metadata->source.port >= rule->port_first && metadata->source.port <= rule->port_last;
-    case SOLARIS_ROUTE_DST_PORT: return metadata->destination.port >= rule->port_first && metadata->destination.port <= rule->port_last;
-    case SOLARIS_ROUTE_NETWORK: return metadata->network == rule->network;
-    case SOLARIS_ROUTE_FINAL: return 1;
-    default: return 0;
-    }
-}
 static solaris_status_t acquire(solaris_route_job_t *job, uint64_t target, uint64_t rule_index, int *skip_udp)
 {
     solaris_dial_plan_t plan = {0}; uint32_t capabilities = 0;
@@ -227,6 +187,45 @@ static solaris_status_t acquire(solaris_route_job_t *job, uint64_t target, uint6
         job->result.dial_target = job->result.metadata.resolved;
     settle(job, SOLARIS_OK); return SOLARIS_OK;
 }
+/* Generic multi-dimension evaluation: domain table -> pruned residuals ->
+ * source trie -> destination trie (when numeric/resolved); returns 1 when
+ * lazy DNS must run before deciding. No per-kind branches. */
+static int evaluate(solaris_route_job_t *job, uint32_t *out_rule)
+{
+    const solaris_route_table_t *table = job->options.table;
+    if (!table || !table->rule_count) { *out_rule = 0; return 0; }
+    uint32_t floor = job->floor;
+    uint32_t best = (table->final_index >= floor && table->final_index < table->rule_count)
+                        ? table->final_index : (uint32_t)table->rule_count;
+    solaris_rule_flow_t flow = {.domain = job->domain, .source = job->source_ip,
+                                .destination = job->result.metadata.destination,
+                                .network = job->result.metadata.network};
+    int have_dst_ip = 0;
+    uint32_t dst_min = floor;
+    if (numeric(&job->result.metadata.destination)) {
+        flow.destination_ip = unmap(&job->result.metadata.destination);
+        have_dst_ip = 1;
+    } else if (job->result.metadata.resolved_valid) {
+        flow.destination_ip = job->result.metadata.resolved;
+        have_dst_ip = 1;
+        if (job->dns_min_rule > dst_min) dst_min = job->dns_min_rule;
+    }
+    flow.destination_ip_valid = (uint32_t)have_dst_ip;
+    if (job->domain[0] && best > floor)
+        best = solaris_route_domain_lookup(table, job->domain, floor, best);
+    if (best > floor)
+        best = solaris_route_residual_lookup(table, &flow, floor, best, have_dst_ip, dst_min);
+    if (best > floor && numeric(&flow.source))
+        best = solaris_route_cidr_lookup(&table->src_cidr, &flow.source, floor, best);
+    if (best > floor && have_dst_ip && dst_min < best)
+        best = solaris_route_cidr_lookup(&table->dst_cidr, &flow.destination_ip, dst_min, best);
+    if (!have_dst_ip && !job->attempted && job->result.metadata.destination.family == SOLARIS_ADDRESS_DOMAIN) {
+        uint32_t next_resolve = solaris_route_next_resolve(table, floor, best);
+        if (next_resolve < best) { job->dns_min_rule = next_resolve; return 1; }
+    }
+    *out_rule = best;
+    return 0;
+}
 static void run(void *context)
 {
     solaris_route_job_t *job = context;
@@ -245,23 +244,21 @@ static void run(void *context)
         goto done;
     }
     for (unsigned work = 0; work < 64 && !job->settled && !job->resolving; ++work) {
-        if (job->index == job->options.rule_count) {
+        uint32_t matched = 0;
+        if (evaluate(job, &matched)) { resolve_target(job); break; }
+        const solaris_route_table_t *table = job->options.table;
+        if (!table || matched >= table->rule_count) {
             solaris_status_t rc = acquire(job, job->options.direct_target, UINT64_MAX, NULL);
             if (rc != SOLARIS_OK && !job->settled) settle(job, rc);
             break;
         }
-        const solaris_route_rule_t *rule = &job->options.rules[job->index];
-        if (!valid_rule(rule)) { settle(job, SOLARIS_EINVAL); break; }
-        if ((rule->kind == SOLARIS_ROUTE_IP_CIDR || rule->kind == SOLARIS_ROUTE_IP_CIDR6) && !rule->no_resolve &&
-            !job->attempted && job->result.metadata.destination.family == SOLARIS_ADDRESS_DOMAIN) {
-            resolve_target(job); break;
-        }
-        uint64_t index = (uint64_t)job->index++;
-        if (matches(job, rule)) {
-            int skip = 0;
-            solaris_status_t rc = acquire(job, rule->target_id, index, &skip);
-            if (rc != SOLARIS_OK && (!skip || rule->kind == SOLARIS_ROUTE_FINAL) && !job->settled) settle(job, rc);
-        }
+        int skip = 0;
+        const solaris_route_rule_slot_t *slot = &table->rules[matched];
+        solaris_status_t rc = acquire(job, slot->target_id, matched, &skip);
+        if (rc == SOLARIS_OK) break;
+        if (skip && !(slot->flags & SOLARIS_RULE_SLOT_FINAL)) { job->floor = matched + 1u; continue; }
+        if (!job->settled) settle(job, rc);
+        break;
     }
     if (!job->settled && !job->resolving) schedule(job);
 done:
@@ -273,7 +270,7 @@ solaris_status_t solaris_route_start(const solaris_route_options_t *options, sol
     *out = NULL;
     if (!options || !options->owner || !options->acquire || !options->done ||
         options->mode < SOLARIS_MODE_RULE || options->mode > SOLARIS_MODE_DIRECT ||
-        (options->rule_count && !options->rules) || !options->direct_target ||
+        !options->direct_target ||
         (options->mode == SOLARIS_MODE_GLOBAL && !options->global_target) || !options->timeout_ms ||
         options->timeout_ms > UINT64_MAX / UINT64_C(1000000) ||
         ((options->retain == NULL) != (options->release == NULL)) ||
@@ -298,6 +295,7 @@ solaris_status_t solaris_route_start(const solaris_route_options_t *options, sol
     if (!job) return SOLARIS_ENOMEM;
     memset(job, 0, sizeof(*job)); job->options = *options; job->result.metadata = options->metadata;
     job->result.dial_target = options->metadata.destination; job->result.rule_index = UINT64_MAX;
+    job->source_ip = numeric(&options->metadata.source) ? unmap(&options->metadata.source) : options->metadata.source;
     if (job->result.metadata.resolved_valid) {
         job->result.metadata.resolved = unmap(&job->result.metadata.resolved);
         job->result.metadata.resolved.port = target->port;

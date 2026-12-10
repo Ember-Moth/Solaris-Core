@@ -21,12 +21,14 @@ def main():
         if len(parts) >= 3 and len(parts[-2]) == 1 and parts[-2].upper() != "U":
             defined.add(parts[-1].removeprefix("_"))
     for module in modules:
-        descriptor = module.get("descriptor")
-        if descriptor is None:
-            continue
         expected = module["name"] in args.enabled
-        if (descriptor in defined) != expected:
-            raise SystemExit(f"{descriptor}: expected {'present' if expected else 'absent'} in {args.library}")
+        symbols = []
+        if module.get("descriptor") is not None:
+            symbols.append(module["descriptor"])
+        symbols.extend(module.get("rule_descriptors", []))
+        for symbol in symbols:
+            if (symbol in defined) != expected:
+                raise SystemExit(f"{symbol}: expected {'present' if expected else 'absent'} in {args.library}")
     print("static module symbols match enabled manifest entries")
 
 

@@ -23,7 +23,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | SOCKS5 outbound 扩展试验 | 已实现 CONNECT/UDP ASSOCIATE、无认证或用户名密码、双栈/domain、控制连接生命周期、select/测速/观测；无 BIND、UDP 分片或 TLS 配置入口 | M1-08 / G-MODULE/G-INTEROP |
 | Solaris Conf `.conf` | 已接原生 lexer/AST、严格字段编译、C SDK、样例、配置发布与安装宿主；字节/文件入口唯一格式 | CFG-01–04 / 原生 G-CONFIG |
 | 旧 mihomo YAML 入口 | 已移除；历史参考工具独立归档，不在默认构建/CI/安装中 | [历史证据](../../tests/archive/yaml/README.md) |
-| 顺序规则与异步 route job | 内部已实现 10 类规则、rule/global/direct、一次惰性 DNS、UDP 能力过滤、固定 plan、取消/超时/stop；已接入 TCP/UDP 入站，首包固定配置并排空取消中的 DNS | M2-02a–e / M2-05b 已接通 |
+| 模块化索引路由与异步 route job | 已实现 5 成员规则模块契约（`rule_domain`/`rule_cidr`/`rule_port`/`rule_network`/`rule_set`，均可单独裁剪）、合并开放寻址域名表 + 目的/源前缀 trie + 剪枝 residual 列表、`RULE-SET` 宿主命名编译资源、rule/global/direct、一次惰性 DNS、UDP 能力过滤、固定 plan、取消/超时/stop；已接入 TCP/UDP 入站并经差分与端到端代理流量验证 | M2-02a–e / CFG-06 |
 | SOCKS5/HTTP/mixed 内部入站 | TCP、UDP ASSOCIATE、认证、多监听器、WebSocket Upgrade/CONNECT WS/WSS 和回环互通已实现；普通 HTTP 每连接单请求；已有 `.conf`/公开 SDK 激活与更新入口；[用法与限制](PROXY_INBOUND.md) | M2-04 内部路径已实现 / G-LIFE/G-UDP |
 | 配置与控制 SDK | 离线编译、prepare/commit、模式/节点选择、owned 节点组/连接快照、连接关闭、流量、可取消测速与有界日志已公开；取消、乱序完成与回调屏障已实现 | M2-05a–d 已接通 |
 | prepare/commit/retire 配置事务 | 运行时 bundle、全局 revision CAS、物理监听复用/端口交换、失败回滚及旧连接/UDP lane 保活已接通；显式 stop 清空并排空全部代际 | M2-06 主配置/监听路径；完整配置差分与 M2-07 证据见开发计划 |
@@ -31,7 +31,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | DNS policy/DoH/DoT/Fake-IP | DNS/hosts/cache、UDP/TCP 服务、原生域名策略、RCODE 失败转移、经节点/组的 TCP 上游出口与静态/运行时依赖环检查已接入并经 `.conf` → SDK 验证；Fake-IP 答复与代理入站恢复已接入；`tls://` DoT 与 `https://` DoH（仅 HTTP/2）连接池已接入；DoH HTTP/1.1、TUN 接线未完成 | M3-01–M3-03 / G-UDP |
 | 双栈 TUN 内部入站 | lwIP/system TCP、UDP association、宿主 packet/FD、Apple/Linux native 与 Wintun backend 已实现；合成 IP、回环 socket、模拟 ring 验证，真实系统路由/驱动未验收；[限制与用法](TUN.md) | M3-04 部分提前实现 / G-LIFE/G-UDP |
 | Android/Apple 系统 VPN 与薄绑定 | 尚未实现/真机未验证 | M3-05–M3-06 / G-DEVICE |
-| Provider、健康策略、Geo/RULE-SET、持久化 | 尚未实现 | M4 / G-CONFIG/G-RELOAD |
+| Provider、健康策略、Geo/进程/逻辑规则、持久化 | 尚未实现（`RULE-SET` 宿主命名资源已随 CFG-06 交付，不含自动下载/Geo `.dat`/逻辑组合） | M4 / G-CONFIG/G-RELOAD |
 | 内部 select/固定 plan | 共享选择修订、worker 实例、存量 plan 固定；公开 mode/select 使用配置 revision 检查；reload 在提交点迁移最新仍有效选择，快照提供重置原因 | M1-07 / M2-01 / G-WORKER |
 | 连接追踪与流量 | 接纳/握手/待路由/flow/association 记录、有界历史、公开按 ID/当前集合关闭并等待排空；USER/PROBE 逻辑分桶与独立物理 socket 汇总 | M1-07 / M2-05c / G-LIFE |
 | HTTP(S) 单次测速 | 公开节点/组目标的 HEAD 请求，完整响应头与写入完成才成功；复制输入、显式 HTTPS 信任/身份验证、整体 deadline、取消与完整回收 | M1-07 / M2-05d / G-INTEROP |

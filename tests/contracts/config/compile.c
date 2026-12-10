@@ -112,8 +112,10 @@ static void basics(void) {
     size_t count;
     const solaris_config_group_t *groups = solaris_config_groups(c, &count);
     CHECK(count == 2 && groups[0].selected_id == stable && groups[0].member_count == 3);
-    const solaris_route_rule_t *rules = solaris_config_rules(c, &count);
-    CHECK(count == 3 && rules[0].target_id == groups[0].id && rules[1].no_resolve);
+    const solaris_route_table_t *table = solaris_config_route_table(c);
+    CHECK(solaris_route_table_rule_count(table) == 3 &&
+          solaris_route_table_rule_target(table, 0) == groups[0].id &&
+          solaris_route_table_rule_target(table, 1) == solaris_config_direct_target(c));
     CHECK(solaris_config_global_target(c) == groups[1].id);
     CHECK(!strcmp(user_node(c)->type, "socks5") && !user_node(c)->requirements);
     solaris_config_retain(c);

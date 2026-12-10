@@ -15,12 +15,24 @@ enum { SOLARIS_MODE_RULE = 1, SOLARIS_MODE_GLOBAL = 2, SOLARIS_MODE_DIRECT = 3 }
 enum { SOLARIS_DIAGNOSTIC_ERROR = 1, SOLARIS_DIAGNOSTIC_WARNING = 2 };
 enum { SOLARIS_CONFIG_PARSE = 1, SOLARIS_CONFIG_NORMALIZE = 2, SOLARIS_CONFIG_VALIDATE = 3,
        SOLARIS_CONFIG_PREPARE = 4, SOLARIS_CONFIG_COMMIT = 5 };
+typedef struct solaris_config_resource {
+    /* Named byte blob supplied by the host at offline compile (e.g. RULE-SET).
+     * Name must be 1..127 valid UTF-8 bytes and unique within options.
+     * Both name and data are borrowed only until the compile call returns. */
+    const char *name;
+    const void *data;
+    size_t length;
+} solaris_config_resource_t;
 typedef struct solaris_config_options {
-    /* Optional source metadata. Conf v1 does not load external resources.
-     * All strings are borrowed only until the compile call returns. */
+    /* Optional source metadata and host-supplied compile resources. Conf v1
+     * never reads external rule files or the network.
+     * All pointers are borrowed only until the compile call returns. */
     const char *base_directory, *source_name;
     size_t input_limit_bytes, memory_limit_bytes, string_limit_bytes;
     uint32_t line_limit_bytes, node_limit, entry_limit, diagnostic_limit;
+    const solaris_config_resource_t *resources;
+    size_t resource_count;
+    size_t resource_limit_bytes;
 } solaris_config_options_t;
 typedef struct solaris_config_diagnostic {
     uint32_t severity, stage, line, column, related_line, related_column;

@@ -570,7 +570,7 @@
     {
       "name": "route_policy",
       "sources": [
-        "src/policy/route/rule.c",
+        "src/policy/route/index.c",
         "src/policy/route/job.c"
       ],
       "dependencies": [],
@@ -578,6 +578,83 @@
         "flow_plan",
         "runtime",
         "domain_match"
+      ]
+    },
+    {
+      "name": "rule_domain",
+      "option": "SOLARIS_ENABLE_RULE_DOMAIN",
+      "rule_descriptors": [
+        "solaris_rule_domain_module",
+        "solaris_rule_domain_suffix_module",
+        "solaris_rule_domain_keyword_module"
+      ],
+      "sources": [
+        "src/policy/rule/domain/module.c"
+      ],
+      "dependencies": [],
+      "requires": [
+        "route_policy",
+        "domain_match"
+      ]
+    },
+    {
+      "name": "rule_cidr",
+      "option": "SOLARIS_ENABLE_RULE_CIDR",
+      "rule_descriptors": [
+        "solaris_rule_ip_cidr_module",
+        "solaris_rule_ip_cidr6_module",
+        "solaris_rule_src_ip_cidr_module"
+      ],
+      "sources": [
+        "src/policy/rule/cidr/module.c"
+      ],
+      "dependencies": [],
+      "requires": [
+        "route_policy",
+        "io"
+      ]
+    },
+    {
+      "name": "rule_port",
+      "option": "SOLARIS_ENABLE_RULE_PORT",
+      "rule_descriptors": [
+        "solaris_rule_src_port_module",
+        "solaris_rule_dst_port_module"
+      ],
+      "sources": [
+        "src/policy/rule/port/module.c"
+      ],
+      "dependencies": [],
+      "requires": [
+        "route_policy"
+      ]
+    },
+    {
+      "name": "rule_network",
+      "option": "SOLARIS_ENABLE_RULE_NETWORK",
+      "rule_descriptors": [
+        "solaris_rule_network_module"
+      ],
+      "sources": [
+        "src/policy/rule/network/module.c"
+      ],
+      "dependencies": [],
+      "requires": [
+        "route_policy"
+      ]
+    },
+    {
+      "name": "rule_set",
+      "option": "SOLARIS_ENABLE_RULE_SET",
+      "rule_descriptors": [
+        "solaris_rule_set_module"
+      ],
+      "sources": [
+        "src/policy/rule/ruleset/module.c"
+      ],
+      "dependencies": [],
+      "requires": [
+        "route_policy"
       ]
     },
     {

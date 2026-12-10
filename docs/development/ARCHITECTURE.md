@@ -76,6 +76,36 @@ flowchart TD
 接口采用 opaque state、C 结构体和 const vtable 组合。规则、DNS upstream、provider 使用各自的窄接口，不加入一个覆盖所有业务的巨型 vtable。
 DNS upstream 传输（udp/tcp/tls/https）与 outbound 一样以清单描述符登记并可单独裁剪（`src/contracts/dns/transport.h`）；域名规范化与 EXACT/SUFFIX/KEYWORD 匹配是路由与 DNS 共用的独立组件（`src/core/domain/`）。
 
+### 路由规则模块契约与语义契约
+
+路由规则采用 5 成员窄描述符 `solaris_rule_module_t`（`src/contracts/policy/rule.h`），通过 `modules/builtin.json` 的 `rule_descriptors` 静态注册并可单独裁剪：
+
+```c
+typedef struct solaris_rule_module {
+    const char *name;              /* .conf 规则词：DOMAIN、IP-CIDR、RULE-SET…… */
+    uint32_t needs;                /* DOMAIN / DST_IP / SRC_IP / PORT 需求位 */
+    solaris_status_t (*compile)(const char *value, solaris_rule_builder_t *builder,
+                                void **residual, const solaris_config_sink_t *diag);
+    int (*match)(const void *residual, const solaris_rule_flow_t *flow);
+    void (*free)(void *residual);
+} solaris_rule_module_t;
+```
+
+- 核心拥有全部合并索引与编译期 builder，并在离线编译时一次性冻结为不可变 `solaris_route_table_t` 归配置 image 持有：
+  - 一张开放寻址域名哈希表（负载 ≤ 0.75），同时承载精确与后缀键，查询做一次无分配的反向 FNV-1a 滚动哈希，在每个 label 边界探测后缀、位置 0 探测精确键；
+  - 两棵扁平数组逐位前缀 trie（目的 IP / 源 IP），各自独立的 IPv4/IPv6 根；
+  - 一条按规则序号升序排列的 residual 列表，扫描时在 `rule_index >= best` 处剪枝早停。
+- 现有规则拆为 5 个独立可裁剪模块：`rule_domain`（`DOMAIN`、`DOMAIN-SUFFIX` 入域名表，`DOMAIN-KEYWORD` 入 residual，复用 `src/core/domain/`）、`rule_cidr`（`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR` 入前缀 trie）、`rule_port`（`SRC-PORT`、`DST-PORT` 入 residual）、`rule_network`（`NETWORK` 入 residual）和 `rule_set`（`RULE-SET`，展开宿主命名资源并复用各规则模块，不可索引行合并为单个“任一命中”residual）。`FINAL` 属于结构终止动作，留在配置编译器内。
+- 配置编译器与 `src/policy/route/job.c` 不含任何按规则类型分支；新增规则类型只需增加自身目录并登记 `modules/builtin.json`。
+
+**路由语义契约**（索引实现与线性参考实现必须逐项等价）：
+
+1. **最早规则获胜**：全局结果等于各维度最早匹配规则序号的最小值；同键出现在多条规则时保留后续序号供 UDP 能力过滤回退，快速路径仍 O(1) 读取最早序号。
+2. **规范化**：域名复用 `src/core/domain/` 的 ASCII 小写与去尾点规则（SUFFIX 另去一个前导点）；目的、源与解析结果地址在匹配前一律 unmap IPv4-mapped IPv6，使 `IP-CIDR`/`SRC-IP-CIDR` 的 IPv4 规则能匹配 `::ffff:a.b.c.d`。
+3. **单次延迟 DNS 与 `no-resolve`**：`needs` 中的 `SOLARIS_RULE_NEED_DST_IP` 决定规则是否允许 `no-resolve`。当目标为域名且尚未解析时，仅在存在 `>= floor` 且严格早于当前 `best` 的无 `no-resolve` 目的 IP 规则（设为 `E`）时发起最多一次异步解析；解析使用首个可用数值地址，随后仅允许 `>= max(floor, E)` 的目的 IP 规则参与匹配，确保早于 `E` 的 `no-resolve` 规则不会事后命中。预先带有 `resolved_valid=1` 或数字目的地址直接从 `floor` 查询，不发起解析。
+4. **UDP 能力过滤与 `FINAL`**：UDP 流量命中缺少 `SOLARIS_OUTBOUND_DATAGRAM` 能力的普通规则时，将 `floor` 推进到 `matched + 1` 继续求值；`FINAL` 为终止动作，缺少所需能力直接返回 `SOLARIS_ENOTSUP`。
+5. **纯同步匹配与无 I/O 编译**：所有规则模块的 `compile` 与 `match` 均同步、无文件或网络 I/O；`RULE-SET` 仅读取宿主经 `solaris_config_options_t.resources` 传入的借用字节块。
+
 内部接口轮廓如下，类型细节由 M0/M1 的实现任务确定；它不是已发布头文件：
 
 ```c
@@ -175,6 +205,9 @@ src/config/conf/                    原生 lexer/parser 与源位置 AST
 src/config/image/                   owned 配置模型、语义校验与编译入口
 src/config/view/                    类型化配置视图与诊断
 src/config/outbound/                dialer/proxy 共用配置
+src/policy/route/                   合并路由索引、builder 与通用异步 route job
+src/policy/rule/{domain,cidr,port,network,ruleset}/  独立可裁剪路由规则模块
+src/policy/select/                  平面 select 策略组与控制视图
 src/flow/udp/                       association、mapping、reply endpoint
 src/dns/system/                     异步系统 resolver
 src/codec/address/                  共享地址线格式

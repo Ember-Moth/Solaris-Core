@@ -35,7 +35,7 @@ struct solaris_config {
     solaris_config_snapshot_t snapshot;
     solaris_config_node_t *nodes;
     solaris_config_group_t *groups;
-    solaris_route_rule_t *rules;
+    solaris_route_table_t *route_table;
     solaris_config_listener_t *listeners;
     solaris_config_dns_t *dns;
     uint64_t direct_target, global_target;

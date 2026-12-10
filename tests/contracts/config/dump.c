@@ -126,51 +126,22 @@ static void dump_listeners(const solaris_config_t *config) {
     putchar(']');
 }
 static void dump_rules(const solaris_config_t *config) {
-    static const char *const names[] = {"",          "Domain",  "DomainSuffix", "DomainKeyword", "IPCIDR", "IPCIDR",
-                                        "SrcIPCIDR", "SrcPort", "DstPort",      "Network",       "Final"};
-    size_t count;
-    const solaris_route_rule_t *rules = solaris_config_rules(config, &count);
+    const solaris_route_table_t *table = solaris_config_route_table(config);
+    size_t count = solaris_route_table_rule_count(table);
     fputs(",\"rules\":[", stdout);
     for (size_t i = 0; i < count; ++i) {
-        const solaris_route_rule_t *r = &rules[i];
-        char value[300] = {0};
-        if (r->kind <= SOLARIS_ROUTE_DOMAIN_KEYWORD)
-            (void)snprintf(value, sizeof(value), "%s", r->domain);
-        else if (r->kind <= SOLARIS_ROUTE_SRC_IP_CIDR) {
-            char host[256];
-            address_text(&r->address, host, sizeof(host));
-            (void)snprintf(value, sizeof(value), "%s/%u", host, r->prefix_length);
-        } else if (r->kind == SOLARIS_ROUTE_SRC_PORT || r->kind == SOLARIS_ROUTE_DST_PORT) {
-            if (r->port_first == r->port_last)
-                (void)snprintf(value, sizeof(value), "%u", r->port_first);
-            else
-                (void)snprintf(value, sizeof(value), "%u-%u", r->port_first, r->port_last);
-        } else if (r->kind == SOLARIS_ROUTE_NETWORK)
-            (void)snprintf(value, sizeof(value), "%s", r->network == SOLARIS_NETWORK_TCP ? "tcp" : "udp");
         if (i)
             putchar(',');
-        fputs("{\"type\":", stdout);
-        string(names[r->kind]);
-        fputs(",\"value\":", stdout);
-        string(value);
-        fputs(",\"target\":", stdout);
-        string(name_of(r->target_id));
-        /* Effective semantics: source CIDR never resolves the destination. */
-        printf(",\"no-resolve\":%s}", r->no_resolve || r->kind == SOLARIS_ROUTE_SRC_IP_CIDR ? "true" : "false");
+        fputs("{\"target\":", stdout);
+        string(name_of(solaris_route_table_rule_target(table, i)));
+        putchar('}');
     }
     putchar(']');
 }
 static void dump_representation(const solaris_config_t *config) {
-    /* Keep the pre-projection fields alongside the comparable semantic view. */
-    fputs(",\"representation\":{\"rules\":[", stdout);
-    size_t count;
-    const solaris_route_rule_t *rules = solaris_config_rules(config, &count);
-    for (size_t i = 0; i < count; ++i) {
-        if (i)
-            putchar(',');
-        printf("{\"kind\":%u,\"no-resolve\":%s}", rules[i].kind, rules[i].no_resolve ? "true" : "false");
-    }
-    putchar(']');
+    const solaris_route_table_t *table = solaris_config_route_table(config);
+    printf(",\"representation\":{\"rule_count\":%zu,\"fingerprint\":%" PRIu64,
+           solaris_route_table_rule_count(table), solaris_route_table_fingerprint(table));
     if (route_original) {
         fputs(",\"route_metadata\":{\"input_host\":", stdout);
         string(route_original);
@@ -271,7 +242,7 @@ static void dump_route(solaris_config_t *config, solaris_mode_t mode, char **arg
                                           .cancel_resolve = cancel_resolve,
                                           .done = routed,
                                           .user = &c};
-    c.options.rules = solaris_config_rules(config, &c.options.rule_count);
+    c.options.table = solaris_config_route_table(config);
     c.options.metadata.network = !strcmp(args[0], "udp") ? SOLARIS_NETWORK_UDP : SOLARIS_NETWORK_TCP;
     solaris_address_t encoded, decoded;
     uint8_t wire[300];

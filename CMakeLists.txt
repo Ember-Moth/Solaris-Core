@@ -247,10 +247,33 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
     endif()
     add_executable(solaris_route_tests tests/contracts/policy/route.c)
     solaris_configure_target(solaris_route_tests)
-    target_include_directories(solaris_route_tests PRIVATE src tests)
+    target_include_directories(solaris_route_tests PRIVATE src tests "${PROJECT_BINARY_DIR}/generated")
     target_link_libraries(solaris_route_tests PRIVATE solaris_test_core)
     add_test(NAME route_contract COMMAND solaris_route_tests)
     set_tests_properties(route_contract PROPERTIES TIMEOUT 30 LABELS "m3;M3-F01;M3-F03;M3-L03")
+    add_executable(solaris_rule_modules_tests tests/contracts/policy/rules.c)
+    solaris_configure_target(solaris_rule_modules_tests)
+    target_include_directories(solaris_rule_modules_tests PRIVATE src tests "${PROJECT_BINARY_DIR}/generated")
+    target_link_libraries(solaris_rule_modules_tests PRIVATE solaris_test_core)
+    add_test(NAME rule_modules_contract COMMAND solaris_rule_modules_tests)
+    set_tests_properties(rule_modules_contract PROPERTIES TIMEOUT 60)
+    if("rule_domain" IN_LIST solaris_enabled_modules AND "rule_cidr" IN_LIST solaris_enabled_modules AND
+       "rule_port" IN_LIST solaris_enabled_modules AND "rule_network" IN_LIST solaris_enabled_modules AND
+       "rule_set" IN_LIST solaris_enabled_modules)
+        add_executable(solaris_route_differential_tests tests/contracts/policy/differential.c
+            tests/support/policy/naive.c)
+        solaris_configure_target(solaris_route_differential_tests)
+        target_include_directories(solaris_route_differential_tests PRIVATE src tests)
+        target_link_libraries(solaris_route_differential_tests PRIVATE solaris_test_core)
+        add_test(NAME route_differential_contract COMMAND solaris_route_differential_tests)
+        set_tests_properties(route_differential_contract PROPERTIES TIMEOUT 120)
+    endif()
+    if("rule_domain" IN_LIST solaris_enabled_modules AND "rule_cidr" IN_LIST solaris_enabled_modules)
+        add_executable(solaris_route_bench EXCLUDE_FROM_ALL tests/bench/route_bench.c)
+        solaris_configure_target(solaris_route_bench)
+        target_include_directories(solaris_route_bench PRIVATE src tests)
+        target_link_libraries(solaris_route_bench PRIVATE solaris_test_core)
+    endif()
     add_executable(solaris_operation_tests tests/contracts/runtime/operations.c)
     solaris_configure_target(solaris_operation_tests)
     target_include_directories(solaris_operation_tests PRIVATE src tests)
@@ -258,27 +281,35 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
     add_test(NAME operation_contract COMMAND solaris_operation_tests)
     set_tests_properties(operation_contract PROPERTIES TIMEOUT 30)
     if("direct" IN_LIST solaris_enabled_modules AND "block" IN_LIST solaris_enabled_modules AND "socks5" IN_LIST solaris_enabled_modules)
-        add_executable(solaris_config_compile_tests tests/contracts/config/compile.c)
-        solaris_configure_target(solaris_config_compile_tests)
-        target_include_directories(solaris_config_compile_tests PRIVATE src tests "${PROJECT_BINARY_DIR}/generated")
-        target_link_libraries(solaris_config_compile_tests PRIVATE solaris_test_core)
-        add_test(NAME config_compile_contract COMMAND solaris_config_compile_tests
-            "${PROJECT_SOURCE_DIR}/tests/support/config/valid.conf")
-        set_tests_properties(config_compile_contract PROPERTIES TIMEOUT 30)
-        add_executable(solaris_config_dump_tests tests/contracts/config/dump.c)
-        solaris_configure_target(solaris_config_dump_tests)
-        target_include_directories(solaris_config_dump_tests PRIVATE src tests "${PROJECT_BINARY_DIR}/generated")
-        target_link_libraries(solaris_config_dump_tests PRIVATE solaris_test_core)
-        add_test(NAME config_native_contract COMMAND "${Python3_EXECUTABLE}"
-            "${PROJECT_SOURCE_DIR}/tests/support/config/native.py" "$<TARGET_FILE:solaris_config_dump_tests>"
-            --report "${PROJECT_BINARY_DIR}/config-native.json")
-        set_tests_properties(config_native_contract PROPERTIES TIMEOUT 60 LABELS "cfg;CFG-01;CFG-02")
-        add_executable(solaris_config_routing_tests tests/contracts/config/routing.c)
-        solaris_configure_target(solaris_config_routing_tests)
-        target_include_directories(solaris_config_routing_tests PRIVATE src tests)
-        target_link_libraries(solaris_config_routing_tests PRIVATE solaris_test_core)
-        add_test(NAME config_routing_contract COMMAND solaris_config_routing_tests)
-        set_tests_properties(config_routing_contract PROPERTIES TIMEOUT 30)
+        if("rule_domain" IN_LIST solaris_enabled_modules AND "rule_cidr" IN_LIST solaris_enabled_modules)
+            add_executable(solaris_config_compile_tests tests/contracts/config/compile.c)
+            solaris_configure_target(solaris_config_compile_tests)
+            target_include_directories(solaris_config_compile_tests PRIVATE src tests "${PROJECT_BINARY_DIR}/generated")
+            target_link_libraries(solaris_config_compile_tests PRIVATE solaris_test_core)
+            add_test(NAME config_compile_contract COMMAND solaris_config_compile_tests
+                "${PROJECT_SOURCE_DIR}/tests/support/config/valid.conf")
+            set_tests_properties(config_compile_contract PROPERTIES TIMEOUT 30)
+        endif()
+        if("rule_domain" IN_LIST solaris_enabled_modules AND "rule_cidr" IN_LIST solaris_enabled_modules AND
+           "rule_port" IN_LIST solaris_enabled_modules AND "rule_network" IN_LIST solaris_enabled_modules)
+            add_executable(solaris_config_dump_tests tests/contracts/config/dump.c)
+            solaris_configure_target(solaris_config_dump_tests)
+            target_include_directories(solaris_config_dump_tests PRIVATE src tests "${PROJECT_BINARY_DIR}/generated")
+            target_link_libraries(solaris_config_dump_tests PRIVATE solaris_test_core)
+            add_test(NAME config_native_contract COMMAND "${Python3_EXECUTABLE}"
+                "${PROJECT_SOURCE_DIR}/tests/support/config/native.py" "$<TARGET_FILE:solaris_config_dump_tests>"
+                --report "${PROJECT_BINARY_DIR}/config-native.json")
+            set_tests_properties(config_native_contract PROPERTIES TIMEOUT 60 LABELS "cfg;CFG-01;CFG-02")
+        endif()
+        if("rule_domain" IN_LIST solaris_enabled_modules AND "rule_cidr" IN_LIST solaris_enabled_modules AND
+           "rule_network" IN_LIST solaris_enabled_modules)
+            add_executable(solaris_config_routing_tests tests/contracts/config/routing.c)
+            solaris_configure_target(solaris_config_routing_tests)
+            target_include_directories(solaris_config_routing_tests PRIVATE src tests)
+            target_link_libraries(solaris_config_routing_tests PRIVATE solaris_test_core)
+            add_test(NAME config_routing_contract COMMAND solaris_config_routing_tests)
+            set_tests_properties(config_routing_contract PROPERTIES TIMEOUT 30)
+        endif()
     endif()
     add_executable(solaris_module_tests tests/contracts/module/registry.c)
     solaris_configure_target(solaris_module_tests)
@@ -398,65 +429,83 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
                 target_link_libraries(solaris_config_transactions_tests PRIVATE solaris_test_core)
                 add_test(NAME config_transactions_contract COMMAND solaris_config_transactions_tests)
                 set_tests_properties(config_transactions_contract PROPERTIES TIMEOUT 90)
-                add_executable(solaris_routed_inbound_tests tests/contracts/inbound/routed.c)
-                solaris_configure_target(solaris_routed_inbound_tests)
-                target_include_directories(solaris_routed_inbound_tests PRIVATE src tests)
-                target_link_libraries(solaris_routed_inbound_tests PRIVATE solaris_test_core)
-                add_test(NAME routed_inbound_contract COMMAND "${Python3_EXECUTABLE}"
-                    "${PROJECT_SOURCE_DIR}/tests/support/inbound/routed.py" "$<TARGET_FILE:solaris_routed_inbound_tests>")
-                set_tests_properties(routed_inbound_contract PROPERTIES TIMEOUT 90)
-                add_test(NAME runtime_proxy_contract COMMAND "${Python3_EXECUTABLE}"
-                    "${PROJECT_SOURCE_DIR}/tests/support/config/runtime_proxy.py" "$<TARGET_FILE:solaris_runtime_proxy_tests>")
-                set_tests_properties(runtime_proxy_contract PROPERTIES TIMEOUT 90)
+                if("rule_cidr" IN_LIST solaris_enabled_modules)
+                    add_executable(solaris_routed_inbound_tests tests/contracts/inbound/routed.c)
+                    solaris_configure_target(solaris_routed_inbound_tests)
+                    target_include_directories(solaris_routed_inbound_tests PRIVATE src tests)
+                    target_link_libraries(solaris_routed_inbound_tests PRIVATE solaris_test_core)
+                    add_test(NAME routed_inbound_contract COMMAND "${Python3_EXECUTABLE}"
+                        "${PROJECT_SOURCE_DIR}/tests/support/inbound/routed.py" "$<TARGET_FILE:solaris_routed_inbound_tests>")
+                    set_tests_properties(routed_inbound_contract PROPERTIES TIMEOUT 90)
+                    add_test(NAME runtime_proxy_contract COMMAND "${Python3_EXECUTABLE}"
+                        "${PROJECT_SOURCE_DIR}/tests/support/config/runtime_proxy.py" "$<TARGET_FILE:solaris_runtime_proxy_tests>")
+                    set_tests_properties(runtime_proxy_contract PROPERTIES TIMEOUT 90)
+                endif()
                 add_test(NAME runtime_control_contract COMMAND "${Python3_EXECUTABLE}"
                     "${PROJECT_SOURCE_DIR}/tests/support/config/runtime_control.py" "$<TARGET_FILE:solaris_runtime_proxy_tests>")
                 set_tests_properties(runtime_control_contract PROPERTIES TIMEOUT 120)
-                set(solaris_acceptance_args)
-                if(NOT SOLARIS_ENABLE_SOCKS5)
-                    list(APPEND solaris_acceptance_args --without-socks)
-                endif()
-                add_test(NAME runtime_acceptance_contract COMMAND "${Python3_EXECUTABLE}"
-                    "${PROJECT_SOURCE_DIR}/tests/support/config/runtime_acceptance.py"
-                    "$<TARGET_FILE:solaris_runtime_proxy_tests>" ${solaris_acceptance_args})
-                set_tests_properties(runtime_acceptance_contract PROPERTIES TIMEOUT 120)
-                add_executable(solaris_route_acceptance_tests tests/contracts/runtime/route_acceptance.c)
-                solaris_configure_target(solaris_route_acceptance_tests)
-                target_include_directories(solaris_route_acceptance_tests PRIVATE src tests)
-                target_link_libraries(solaris_route_acceptance_tests PRIVATE solaris_test_core)
-                add_test(NAME route_acceptance_contract COMMAND "${Python3_EXECUTABLE}"
-                    "${PROJECT_SOURCE_DIR}/tests/support/config/route_acceptance.py"
-                    "$<TARGET_FILE:solaris_route_acceptance_tests>")
-                set_tests_properties(route_acceptance_contract PROPERTIES TIMEOUT 180)
-                if(TARGET solaris_config_host)
-                    add_test(NAME config_host_contract COMMAND "${Python3_EXECUTABLE}"
-                        "${PROJECT_SOURCE_DIR}/tests/support/config/config_host.py"
-                        "$<TARGET_FILE:solaris_config_host>"
-                        "${PROJECT_SOURCE_DIR}/examples/config_host.conf"
-                        "${PROJECT_SOURCE_DIR}/examples/config_host_reload.conf")
-                    set_tests_properties(config_host_contract PROPERTIES TIMEOUT 90)
-                    set(dns_roles_args)
-                    if(SOLARIS_ENABLE_SOCKS5)
-                        list(APPEND dns_roles_args --socks5-outbound)
+                if("rule_domain" IN_LIST solaris_enabled_modules AND "rule_port" IN_LIST solaris_enabled_modules AND
+                   "rule_network" IN_LIST solaris_enabled_modules)
+                    set(solaris_acceptance_args)
+                    if(NOT SOLARIS_ENABLE_SOCKS5)
+                        list(APPEND solaris_acceptance_args --without-socks)
                     endif()
-                    add_test(NAME config_dns_roles_contract COMMAND "${Python3_EXECUTABLE}"
-                        "${PROJECT_SOURCE_DIR}/tests/support/config/dns_roles.py"
-                        "$<TARGET_FILE:solaris_config_host>" ${dns_roles_args})
-                    set_tests_properties(config_dns_roles_contract PROPERTIES TIMEOUT 90 LABELS "m3;M3-D04")
-                    add_test(NAME config_dns_fakeip_contract COMMAND "${Python3_EXECUTABLE}"
-                        "${PROJECT_SOURCE_DIR}/tests/support/config/dns_fakeip.py"
-                        "$<TARGET_FILE:solaris_config_host>")
-                    set_tests_properties(config_dns_fakeip_contract PROPERTIES TIMEOUT 120
-                        LABELS "m3;M3-F01;M3-F02;M3-F03")
-                    if("dns_dot" IN_LIST solaris_enabled_modules AND SOLARIS_ENABLE_SOCKS5)
-                        set(dns_encrypted_args)
-                        if(TARGET solaris_dns_doh_peer)
-                            list(APPEND dns_encrypted_args --doh-peer "${solaris_doh_peer}")
+                    add_test(NAME runtime_acceptance_contract COMMAND "${Python3_EXECUTABLE}"
+                        "${PROJECT_SOURCE_DIR}/tests/support/config/runtime_acceptance.py"
+                        "$<TARGET_FILE:solaris_runtime_proxy_tests>" ${solaris_acceptance_args})
+                    set_tests_properties(runtime_acceptance_contract PROPERTIES TIMEOUT 120)
+                endif()
+                if("rule_domain" IN_LIST solaris_enabled_modules AND "rule_cidr" IN_LIST solaris_enabled_modules)
+                    add_executable(solaris_route_acceptance_tests tests/contracts/runtime/route_acceptance.c)
+                    solaris_configure_target(solaris_route_acceptance_tests)
+                    target_include_directories(solaris_route_acceptance_tests PRIVATE src tests)
+                    target_link_libraries(solaris_route_acceptance_tests PRIVATE solaris_test_core)
+                    add_test(NAME route_acceptance_contract COMMAND "${Python3_EXECUTABLE}"
+                        "${PROJECT_SOURCE_DIR}/tests/support/config/route_acceptance.py"
+                        "$<TARGET_FILE:solaris_route_acceptance_tests>")
+                    set_tests_properties(route_acceptance_contract PROPERTIES TIMEOUT 180)
+                endif()
+                if("rule_set" IN_LIST solaris_enabled_modules AND "rule_domain" IN_LIST solaris_enabled_modules AND
+                   "rule_cidr" IN_LIST solaris_enabled_modules AND "rule_port" IN_LIST solaris_enabled_modules)
+                    add_test(NAME ruleset_acceptance_contract COMMAND "${Python3_EXECUTABLE}"
+                        "${PROJECT_SOURCE_DIR}/tests/support/config/ruleset_acceptance.py"
+                        "$<TARGET_FILE:solaris_runtime_proxy_tests>")
+                    set_tests_properties(ruleset_acceptance_contract PROPERTIES TIMEOUT 90)
+                endif()
+                if(TARGET solaris_config_host)
+                    if("rule_domain" IN_LIST solaris_enabled_modules)
+                        add_test(NAME config_host_contract COMMAND "${Python3_EXECUTABLE}"
+                            "${PROJECT_SOURCE_DIR}/tests/support/config/config_host.py"
+                            "$<TARGET_FILE:solaris_config_host>"
+                            "${PROJECT_SOURCE_DIR}/examples/config_host.conf"
+                            "${PROJECT_SOURCE_DIR}/examples/config_host_reload.conf")
+                        set_tests_properties(config_host_contract PROPERTIES TIMEOUT 90)
+                        if("rule_cidr" IN_LIST solaris_enabled_modules)
+                            set(dns_roles_args)
+                            if(SOLARIS_ENABLE_SOCKS5)
+                                list(APPEND dns_roles_args --socks5-outbound)
+                            endif()
+                            add_test(NAME config_dns_roles_contract COMMAND "${Python3_EXECUTABLE}"
+                                "${PROJECT_SOURCE_DIR}/tests/support/config/dns_roles.py"
+                                "$<TARGET_FILE:solaris_config_host>" ${dns_roles_args})
+                            set_tests_properties(config_dns_roles_contract PROPERTIES TIMEOUT 90 LABELS "m3;M3-D04")
                         endif()
-                        add_test(NAME config_dns_encrypted_contract COMMAND "${Python3_EXECUTABLE}"
-                            "${PROJECT_SOURCE_DIR}/tests/support/config/dns_encrypted.py"
-                            "$<TARGET_FILE:solaris_config_host>" ${dns_encrypted_args})
-                        set_tests_properties(config_dns_encrypted_contract PROPERTIES TIMEOUT 180
-                            LABELS "m3;M3-D05;M3-D04")
+                        add_test(NAME config_dns_fakeip_contract COMMAND "${Python3_EXECUTABLE}"
+                            "${PROJECT_SOURCE_DIR}/tests/support/config/dns_fakeip.py"
+                            "$<TARGET_FILE:solaris_config_host>")
+                        set_tests_properties(config_dns_fakeip_contract PROPERTIES TIMEOUT 120
+                            LABELS "m3;M3-F01;M3-F02;M3-F03")
+                        if("dns_dot" IN_LIST solaris_enabled_modules AND SOLARIS_ENABLE_SOCKS5)
+                            set(dns_encrypted_args)
+                            if(TARGET solaris_dns_doh_peer)
+                                list(APPEND dns_encrypted_args --doh-peer "${solaris_doh_peer}")
+                            endif()
+                            add_test(NAME config_dns_encrypted_contract COMMAND "${Python3_EXECUTABLE}"
+                                "${PROJECT_SOURCE_DIR}/tests/support/config/dns_encrypted.py"
+                                "$<TARGET_FILE:solaris_config_host>" ${dns_encrypted_args})
+                            set_tests_properties(config_dns_encrypted_contract PROPERTIES TIMEOUT 180
+                                LABELS "m3;M3-D05;M3-D04")
+                        endif()
                     endif()
                 endif()
             endif()

@@ -831,7 +831,7 @@ static solaris_status_t route(void *context, solaris_executor_t *owner, const so
     out->release = admission_release;
     out->acquire = acquire_plan;
     out->mode = admission->control->mode;
-    out->rules = solaris_config_rules(image, &out->rule_count);
+    out->table = solaris_config_route_table(image);
     out->direct_target = solaris_config_direct_target(image);
     out->global_target = solaris_config_global_target(image);
     out->timeout_ms = 10000;
@@ -1864,8 +1864,7 @@ static solaris_status_t commit_publish(void *context, uint64_t *revision)
     if (action->previous.revision != bundle->base_revision)
         return SOLARIS_EAGAIN;
     uv_mutex_lock(&manager->policy_mutex);
-    size_t rule_count;
-    (void)solaris_config_rules(solaris_config_module_set_image(bundle->set), &rule_count);
+    size_t rule_count = solaris_route_table_rule_count(solaris_config_route_table(solaris_config_module_set_image(bundle->set)));
     if (old && old->control->mode == SOLARIS_MODE_RULE && !rule_count) {
         uv_mutex_unlock(&manager->policy_mutex);
         return solaris_error_set(&request->error, SOLARIS_EINVAL, 0,
@@ -2415,8 +2414,8 @@ static solaris_status_t control_start(void *context, solaris_engine_t *engine, s
     solaris_control_view_t *current = request->admission->control;
     int unchanged = 0;
     if (request->kind == SOLARIS_OPERATION_SET_MODE) {
-        size_t rule_count;
-        (void)solaris_config_rules(solaris_config_module_set_image(request->admission->bundle->set), &rule_count);
+        size_t rule_count = solaris_route_table_rule_count(
+            solaris_config_route_table(solaris_config_module_set_image(request->admission->bundle->set)));
         if (request->mode == SOLARIS_MODE_RULE && !rule_count)
             return solaris_error_set(&request->error, SOLARIS_EINVAL, 0,
                 "rule mode requires a configuration with an explicit FINAL rule");

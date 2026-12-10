@@ -90,6 +90,7 @@ Exit = select, Node, DIRECT
 [Rule]
 DOMAIN-SUFFIX,example.com,Exit
 IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+RULE-SET,lan,DIRECT,no-resolve
 FINAL,REJECT
 ```
 
@@ -97,10 +98,17 @@ select 至少一个成员，初始选择第一个；重复成员、无效引用�
 规则保持文件顺序；普通行是 `类型,匹配值,目标[,no-resolve]`，FINAL 是 `FINAL,目标`。
 只要声明 Rule，就必须有唯一且位于末尾的 FINAL；不接受 MATCH 别名。
 
-支持 DOMAIN、DOMAIN-SUFFIX、DOMAIN-KEYWORD、IP-CIDR、IP-CIDR6、SRC-IP-CIDR、SRC-PORT、DST-PORT、NETWORK。
+支持按模块登记并可单独裁剪的规则类型：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`（`rule_domain`），`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`（`rule_cidr`），`SRC-PORT`、`DST-PORT`（`rule_port`），`NETWORK`（`rule_network`），以及 `RULE-SET`（`rule_set`）。
+未知类型与本次构建裁掉的规则类型报同一条 `SOLARIS_ENOTSUP`；全部规则模块裁掉后仅含 `FINAL` 的配置仍可编译运行。
 域名 matcher 使用 ASCII，按现有域名规范化处理大小写与尾点；目标可以是内置节点、自定义节点或组。
 端口 matcher 接受 0–65535 单值或递增闭区间 `起点-终点`；NETWORK 接受 tcp/udp（也接受 TCP/UDP）。
-`no-resolve` 只对 CIDR 规则可用；源地址 CIDR 本来就不触发目标解析。目的 IP 匹配最多触发一次延迟 DNS。
+`no-resolve` 只对声明需要目的 IP 的规则可用（`IP-CIDR`、`IP-CIDR6`、`RULE-SET`）；对 `SRC-IP-CIDR` 等不依赖目的 IP 的规则使用 `no-resolve` 报 `SOLARIS_EINVAL`。目的 IP 匹配最多触发一次延迟 DNS，且只使用解析结果中的首个可用数值地址。
+
+**RULE-SET 与宿主编译资源。** 写法为 `RULE-SET,<资源名>,<目标>[,no-resolve]`。规则集内容由宿主在离线编译时通过 `solaris_config_options_t.resources` 以命名字节块提供；内核不读取文件系统或网络。
+资源名为 1–127 字节合法 UTF-8 且在单次编译选项内唯一，单个资源受 `resource_limit_bytes`（缺省 4 MiB，上限 64 MiB）约束；资源总行数受 `entry_limit`、单行受 `line_limit_bytes` 约束。
+资源正文采用与 Solaris Conf 一致的 UTF-8、行尾和注释规则（允许开头 BOM、空行与 `#` / `;` / `//` 注释，拒绝 `#!` 指令与控制字节）；每条有效行是不带目标的规则行：`<类型>,<匹配值>[,no-resolve]`。
+资源内不允许 `FINAL` 或嵌套 `RULE-SET`。每行由对应规则模块在所属 `RULE-SET` 的规则序号下编译进共享索引或合并为单个“任一命中”的 residual matcher；行的有效 `no-resolve` 为外层与内层 `no-resolve` 的逻辑或，因此仅含域名或全部带 `no-resolve` 的规则集不会触发延迟 DNS。
+资源缺失报 `SOLARIS_EINVAL`，超限报 `SOLARIS_EOVERFLOW`，资源内语法/模块错误在诊断的 `path`（`Rule[序号].资源名`）与 `line`/`column` 中携带资源名与资源内 1-based 行列号。更新规则集通过宿主提供新资源重新编译配置并走既有 `prepare → commit` 事务完成。
 
 普通规则匹配的节点无 UDP 能力时继续下一条；FINAL 是终止动作，其所选节点无所需能力时返回 ENOTSUP，不能再隐式改走 Direct。
 选路及控制状态在新连接/association 接纳时固定，已有流的生命周期不因文件格式变化而改变。
@@ -253,11 +261,12 @@ Fake-IP 检查点导入/导出、上游主机名的 bootstrap 解析及 TUN 自�
 | string_limit_bytes | 64 KiB | 64 MiB；单 token 的引用内容解码前字节数，协议字段另有较低上限 |
 | line_limit_bytes | 64 KiB | 64 MiB；不含 LF/CRLF |
 | node_limit | 65536 | 1048576；AST 节点总数 |
-| entry_limit | 16384 | 1048576；非空、非注释的段/声明行数 |
+| entry_limit | 16384 | 1048576；非空、非注释的段/声明行数，同时限制单个规则集资源的有效行数 |
 | diagnostic_limit | 64 | 1024 |
+| resource_limit_bytes | 4 MiB | 64 MiB；单个宿主命名编译资源（`resources`）的字节上限 |
 
 首版没有递归语法、include、alias 或组嵌套，不保留旧 YAML 的 depth/alias 限额选项。
-source_name 上限 511 字节，base_directory 上限 4095 字节；选项元数据无效时返回 EINVAL。
+source_name 上限 511 字节，base_directory 上限 4095 字节；`resources` 最多 1024 项，每项名称 1–127 字节唯一 UTF-8，字节切片只在编译调用期间借用；选项元数据无效时返回 EINVAL。
 
 ## 2. 配置流水线与宿主切换
 
@@ -288,7 +297,7 @@ base_directory 仅作为来源元数据保留，当前字段不加载外部资�
 
 ## 3. 路由、策略和 DNS
 
-路由先实现可读、可测试的顺序解释器，再增加索引。优化不能改变首个有效匹配、延迟 DNS、`no-resolve`、UDP 能力过滤、逻辑规则和规则集顺序。
+路由在离线配置编译期把各规则模块编译出的选择器合并进核心拥有的静态索引（开放寻址域名哈希表、目的/源前缀 trie、按规则序号排序并剪枝的 residual 列表），构成不可变 `solaris_route_table_t` 随配置 image 一起交付。索引优化严格保持语义等价：最早规则获胜、一次延迟 DNS、`no-resolve`、UDP 能力过滤、规则集顺序与规范化行为均与顺序线性参考实现一致，详细契约见 [架构规范](ARCHITECTURE.md#4-模块接口)。
 
 metadata 区分原始目的地址、域名、嗅探域名、解析结果、Fake-IP 关系与实际目标，包含网络类型、入站身份和可选进程/UID。修改 metadata 的阶段与效果必须可追踪。
 

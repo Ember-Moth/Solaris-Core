@@ -351,9 +351,30 @@ static void rules_compile(cfg_context_t *c, cfg_node_t *rules, cfg_node_t *gener
             cfg_fail(c, rules ? rules : general, "Rule.FINAL", SOLARIS_EINVAL, "rule mode requires a final FINAL rule");
         return;
     }
-    c->image->rules = cfg_alloc(&c->image->arena, rules->count * sizeof(*c->image->rules));
-    if (!c->image->rules) {
-        cfg_fail(c, rules, "Rule", SOLARIS_ENOMEM, "configuration memory budget exhausted");
+    solaris_rule_resource_t *resources = NULL;
+    if (c->options.resource_count) {
+        resources = cfg_alloc(&c->ast, c->options.resource_count * sizeof(*resources));
+        if (!resources) {
+            cfg_fail(c, rules, "Rule", SOLARIS_ENOMEM, "configuration memory budget exhausted");
+            return;
+        }
+        for (size_t i = 0; i < c->options.resource_count; ++i)
+            resources[i] = (solaris_rule_resource_t){.name = c->options.resources[i].name,
+                                                     .data = c->options.resources[i].data,
+                                                     .length = c->options.resources[i].length};
+    }
+    solaris_route_builder_options_t builder_opts = {
+        .budget = c->budget,
+        .resources = resources,
+        .resource_count = c->options.resource_count,
+        .resource_limit_bytes = c->options.resource_limit_bytes,
+        .line_limit_bytes = c->options.line_limit_bytes,
+        .entry_limit = c->options.entry_limit,
+    };
+    solaris_rule_builder_t *builder = NULL;
+    solaris_status_t brc = solaris_rule_builder_create(&builder_opts, &builder);
+    if (brc != SOLARIS_OK) {
+        cfg_fail(c, rules, "Rule", brc, "configuration memory budget exhausted");
         return;
     }
     size_t index = 0;
@@ -368,40 +389,46 @@ static void rules_compile(cfg_context_t *c, cfg_node_t *rules, cfg_node_t *gener
                 parts[n] = part->scalar;
             ++n;
         }
-        int match = n && !strcmp(parts[0], "FINAL"), no_resolve = 0;
-        size_t expected = match ? 2 : 3;
-        if (!match && n == expected + 1 && !strcmp(parts[n - 1], "no-resolve"))
+        int is_final = n && !strcmp(parts[0], "FINAL"), no_resolve = 0;
+        size_t expected = is_final ? 2 : 3;
+        if (!is_final && n == expected + 1 && !strcmp(parts[n - 1], "no-resolve"))
             no_resolve = 1;
         else if (n != expected) {
             cfg_fail(c, item, path, SOLARIS_EINVAL, "invalid rule field count or modifier");
             continue;
         }
-        if (match) {
+        if (is_final) {
             if (final || item->next)
                 cfg_fail(c, item, path, SOLARIS_EINVAL, "FINAL must occur once at the end");
             final = 1;
-        } else if (!strcmp(parts[0], "MATCH")) {
-            cfg_fail(c, item, path, SOLARIS_ENOTSUP, "use FINAL for the final action");
-            continue;
         }
-        uint64_t id = target(c, parts[match ? 1 : 2], 1);
+        uint64_t id = target(c, parts[is_final ? 1 : 2], 1);
         if (!id) {
             cfg_fail(c, item, path, SOLARIS_EINVAL, "unknown rule target");
             continue;
         }
-        solaris_route_rule_t compiled;
-        solaris_status_t rc = solaris_route_rule_compile(match ? "FINAL" : parts[0], match ? "" : parts[1], no_resolve,
-                                                         id, &compiled, NULL);
-        if (rc != SOLARIS_OK) {
-            cfg_fail(c, item, path, rc, "invalid or unsupported routing rule");
+        if (is_final) {
+            solaris_status_t rc = solaris_rule_builder_add_final(builder, id);
+            if (rc != SOLARIS_OK)
+                cfg_fail(c, item, path, rc, "configuration memory budget exhausted");
             continue;
         }
-        compiled.line = item->line;
-        compiled.column = item->column;
-        c->image->rules[c->image->snapshot.rule_count++] = compiled;
+        cfg_sink_t sink_state;
+        solaris_config_sink_t sink = cfg_sink(c, &sink_state, path, item->line, item->column);
+        solaris_status_t rc = solaris_rule_builder_add(builder, parts[0], parts[1], no_resolve, id, &sink);
+        if (rc != SOLARIS_OK && !sink_state.reported)
+            cfg_fail(c, item, path, rc, "invalid or unsupported routing rule");
     }
     if (!final)
         cfg_fail(c, rules, "Rule.FINAL", SOLARIS_EINVAL, "rules require a final FINAL rule");
+    if (!c->errors) {
+        solaris_status_t rc = solaris_rule_builder_finish(&builder, &c->image->route_table);
+        if (rc != SOLARIS_OK)
+            cfg_fail(c, rules, "Rule", rc, "configuration memory budget exhausted");
+        else
+            c->image->snapshot.rule_count = solaris_route_table_rule_count(c->image->route_table);
+    } else
+        solaris_rule_builder_destroy(builder);
 }
 typedef struct auth_profile {
     const char *name;
@@ -674,12 +701,9 @@ void cfg_image_compile(cfg_context_t *c, cfg_node_t *root) {
         fingerprint ^= c->image->groups[i].id;
         fingerprint *= UINT64_C(1099511628211);
     }
-    for (size_t i = 0; i < c->image->snapshot.rule_count; ++i) {
-        const unsigned char *p = (const unsigned char *)&c->image->rules[i];
-        for (size_t j = 0; j < sizeof(*c->image->rules); ++j) {
-            fingerprint ^= p[j];
-            fingerprint *= UINT64_C(1099511628211);
-        }
+    if (c->image->route_table) {
+        fingerprint ^= solaris_route_table_fingerprint(c->image->route_table);
+        fingerprint *= UINT64_C(1099511628211);
     }
     for (size_t i = 0; i < c->image->snapshot.listener_count; ++i) {
         fingerprint ^= c->image->listeners[i].id;

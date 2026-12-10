@@ -44,8 +44,72 @@ static int module_capabilities(void) {
     return 0;
 }
 
+static int rule_capabilities(void) {
+    static const struct {
+        const char *line;
+        int enabled;
+    } cases[] = {
+        {"DOMAIN,example.com,DIRECT", SOLARIS_HAS_RULE_DOMAIN},
+        {"DOMAIN-SUFFIX,example.com,DIRECT", SOLARIS_HAS_RULE_DOMAIN},
+        {"DOMAIN-KEYWORD,example,DIRECT", SOLARIS_HAS_RULE_DOMAIN},
+        {"IP-CIDR,10.0.0.0/8,DIRECT,no-resolve", SOLARIS_HAS_RULE_CIDR},
+        {"IP-CIDR6,2001:db8::/32,DIRECT", SOLARIS_HAS_RULE_CIDR},
+        {"SRC-IP-CIDR,127.0.0.0/8,DIRECT", SOLARIS_HAS_RULE_CIDR},
+        {"SRC-PORT,1000-2000,DIRECT", SOLARIS_HAS_RULE_PORT},
+        {"DST-PORT,443,DIRECT", SOLARIS_HAS_RULE_PORT},
+        {"NETWORK,tcp,DIRECT", SOLARIS_HAS_RULE_NETWORK},
+        {"RULE-SET,rs,DIRECT", SOLARIS_HAS_RULE_SET},
+    };
+    const char *rs_body = "# empty\n";
+    solaris_config_resource_t res = {.name = "rs", .data = rs_body, .length = strlen(rs_body)};
+    solaris_config_options_t opts;
+    solaris_config_options_init(&opts);
+    opts.resources = &res;
+    opts.resource_count = 1u;
+    /* FINAL-only rule mode config must always compile when DIRECT and REJECT exist,
+     * even if every rule module is trimmed out of this build. */
+    {
+        const char *final_only = "[General]\nconfig-version=1\nmode=rule\n[Rule]\nFINAL,DIRECT\n";
+        solaris_config_t *image = NULL;
+        solaris_diagnostics_t *diag = NULL;
+        solaris_error_t error;
+        solaris_status_t st = solaris_config_compile_bytes(final_only, strlen(final_only), &opts, &image, &diag, &error);
+        int avail = SOLARIS_HAS_DIRECT && SOLARIS_HAS_BLOCK;
+        solaris_config_snapshot_t snap = {0};
+        int bad = st != (avail ? SOLARIS_OK : SOLARIS_ENOTSUP) || (image != NULL) != avail ||
+                  (avail && (solaris_config_get_snapshot(image, &snap) != SOLARIS_OK || snap.rule_count != 1u));
+        solaris_config_release(image);
+        solaris_diagnostics_release(diag);
+        if (bad) {
+            fprintf(stderr, "FINAL-only rule config failed: %d\n", st);
+            return 1;
+        }
+    }
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        char input[512];
+        int length = snprintf(input, sizeof(input), "[General]\nconfig-version=1\nmode=rule\n[Rule]\n%s\nFINAL,DIRECT\n",
+                              cases[i].line);
+        if (length < 0 || (size_t)length >= sizeof(input))
+            return 1;
+        solaris_config_t *image = NULL;
+        solaris_diagnostics_t *diag = NULL;
+        solaris_error_t error;
+        solaris_status_t st = solaris_config_compile_bytes(input, (size_t)length, &opts, &image, &diag, &error);
+        int supported = SOLARIS_HAS_DIRECT && SOLARIS_HAS_BLOCK && cases[i].enabled;
+        int bad = st != (supported ? SOLARIS_OK : SOLARIS_ENOTSUP) || error.code != st ||
+                  (image != NULL) != supported || (!supported && !solaris_diagnostics_count(diag));
+        solaris_config_release(image);
+        solaris_diagnostics_release(diag);
+        if (bad) {
+            fprintf(stderr, "Public Conf rule capability rejection failed for %s: %d\n", cases[i].line, st);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int main(void) {
-    if (module_capabilities())
+    if (module_capabilities() || rule_capabilities())
         return 1;
     solaris_config_t *config = NULL;
     solaris_diagnostics_t *diagnostics = NULL;
