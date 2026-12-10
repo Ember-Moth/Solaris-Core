@@ -171,6 +171,13 @@ static void fail(tls_stream_t *tls, solaris_status_t status)
     tls->close_requested = 1; tls->close_status = status;
     solaris_scope_cancel(&tls->scope);
 }
+/* A closing carrier rejects calls with ECLOSED and then reports why it closed
+ * through wire_close. Adopting ECLOSED here would hide that cause (for example
+ * ENOMEM after a failed read buffer), so wait for the close callback. */
+static void wire_failed(tls_stream_t *tls, solaris_status_t status)
+{
+    if (status != SOLARIS_ECLOSED) fail(tls, status);
+}
 
 static void deadline(void *context, solaris_status_t status)
 {
@@ -272,7 +279,7 @@ static int flush_wire(tls_stream_t *tls)
     solaris_status_t rc = solaris_stream_write(tls->wire, &slice, wire_written, tls);
     if (rc == SOLARIS_OK) {
         tls->wire_writing = 1; solaris_scope_retain(&tls->scope);
-    } else if (rc != SOLARIS_EAGAIN) fail(tls, rc);
+    } else if (rc != SOLARIS_EAGAIN) wire_failed(tls, rc);
     return 0;
 }
 
@@ -413,7 +420,7 @@ static void pump(void *context)
                 } else {
                     solaris_status_t rc = solaris_stream_shutdown_write(tls->wire, wire_shutdown, tls);
                     if (rc == SOLARIS_OK) { tls->wire_shutting = 1; solaris_scope_retain(&tls->scope); }
-                    else fail(tls, rc);
+                    else wire_failed(tls, rc);
                 }
             } else if (request->offset == request->slice.length) {
                 finish_request(tls, SOLARIS_OK); progress = 1;
@@ -463,7 +470,7 @@ static void pump(void *context)
         if (tls->wire != NULL && !tls->wire_eof) {
             int want = tls->input == NULL && (!tls->handshake_done || (tls->reading && !tls->stats.read_eof));
             solaris_status_t rc = solaris_stream_set_reading(tls->wire, want);
-            if (rc != SOLARIS_OK) fail(tls, rc);
+            if (rc != SOLARIS_OK) wire_failed(tls, rc);
         }
         if (step > TLS_PUMP_STEPS && !tls->scope.cancelled) schedule(tls);
     }
