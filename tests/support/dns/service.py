@@ -111,7 +111,12 @@ class Peer:
             while not self.stop.is_set():
                 ready, _, _ = select.select([self.udp, self.tcp], [], [], 0.01)
                 if self.udp in ready:
-                    query, address = self.udp.recvfrom(65536)
+                    try:
+                        query, address = self.udp.recvfrom(65536)
+                    except ConnectionResetError:
+                        # Winsock reports an earlier reply to a query socket
+                        # the core has already closed; it is not a fault.
+                        continue
                     client = threading.Thread(target=self.udp_reply, args=(query, address), daemon=True)
                     self.clients.append(client)
                     client.start()

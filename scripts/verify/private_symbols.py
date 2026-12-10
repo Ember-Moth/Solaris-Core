@@ -27,10 +27,12 @@ def main():
     # global (nghttp2's static tables). Judge the wrapped name, so the vendor
     # variable it shadows must still carry the private prefix.
     odr_twin = 'odr_asan_gen_'
-    # MSVC emits these UCRT inline definitions into objects using fprintf.
-    # They are runtime symbols, not llhttp entry points. Keep the COFF list exact.
+    # MSVC emits these UCRT inline definitions into objects using fprintf
+    # (llhttp) or vsnprintf (nghttp2). They are runtime symbols, not
+    # dependency entry points. Keep the COFF list exact.
     crt_symbols = {'?_OptionsStorage@?1??__local_stdio_printf_options@@9@9',
-                   '_local_stdio_printf_options', 'fprintf', 'vfprintf_l'} if sys.platform == 'win32' else set()
+                   '_local_stdio_printf_options', 'fprintf', 'vfprintf_l',
+                   'vsnprintf'} if sys.platform == 'win32' else set()
     def judged(symbol):
         stripped = symbol.lstrip('_')
         return stripped[len(odr_twin):] if stripped.startswith(odr_twin) else symbol
