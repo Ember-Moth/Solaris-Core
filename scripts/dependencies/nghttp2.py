@@ -17,10 +17,16 @@ def main():
     paths = sorted(p for p in (args.source / 'lib').rglob('*') if p.is_file() and p.suffix in ('.c', '.h'))
     digest = hashlib.sha256()
     identifiers = {'huff_sym_table', 'huff_decode_table'}
+    macros = set()
     for path in paths:
         content = path.read_bytes()
         digest.update(path.relative_to(args.source).as_posix().encode() + b'\0' + content + b'\0')
-        identifiers.update(re.findall(r'\b(?:nghttp2|sfparse)_[A-Za-z0-9_]+\b', content.decode()))
+        text = content.decode()
+        identifiers.update(re.findall(r'\b(?:nghttp2|sfparse)_[A-Za-z0-9_]+\b', text))
+        macros.update(re.findall(r'^[ \t]*#[ \t]*define[ \t]+((?:nghttp2|sfparse)_[A-Za-z0-9_]+)', text, re.M))
+    # A name that is only a preprocessor macro has no linker symbol; renaming it
+    # would just be redefined (with a warning) by its own header.
+    identifiers -= macros
     if len(paths) != expected['source_count'] or digest.hexdigest() != expected['library_sha256']:
         raise SystemExit('nghttp2 library source mismatch')
     if hashlib.sha256((args.source / 'COPYING').read_bytes()).hexdigest() != expected['license_sha256']:

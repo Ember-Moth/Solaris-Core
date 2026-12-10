@@ -107,6 +107,21 @@ the Solaris DLL ABI. Parser behavior and the downloaded upstream sources are unc
 
 https://github.com/nodejs/llhttp
 
+## nghttp2 HTTP/2 library
+
+Enabling encrypted DNS over HTTPS (`dns_doh`, with `SOLARIS_ENABLE_ENCRYPTED_DNS`
+and TLS) links nghttp2 1.71.0, commit `80dcb8140af050fac91a7e6af4fc6dd013404bd1`,
+under its MIT license. The release archive checksum is locked in
+`dependencies/lock.json`, and `third_party/nghttp2/manifest.json` pins the library
+source set and license hash. Upstream sources are fetched without edits; only the
+`nghttp2` and `sfparse` identifiers are rewritten to a private
+`solaris_private_nghttp2_` prefix at build time through a force-included header, so
+no HTTP/2 symbol enters the Solaris ABI. The upstream `COPYING` is installed in
+`share/Solaris/licenses/nghttp2/`. A build with encrypted DNS or TLS disabled does
+not download or link nghttp2.
+
+https://github.com/nghttp2/nghttp2
+
 ## Historical YAML test tools
 
 The former libyaml compiler and private shim are no longer built or shipped.

@@ -968,6 +968,11 @@ if("blake3" IN_LIST SOLARIS_DEPENDENCIES)
         DESTINATION ${CMAKE_INSTALL_DATADIR}/Solaris/licenses/blake3)
 endif()
 
+if(TARGET solaris_nghttp2)
+    install(FILES "${solaris_nghttp2_SOURCE_DIR}/COPYING"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/Solaris/licenses/nghttp2")
+endif()
+
 if(TARGET solaris_llhttp)
     install(FILES "${solaris_llhttp_SOURCE_DIR}/LICENSE-MIT" DESTINATION "${CMAKE_INSTALL_DATADIR}/Solaris/licenses/llhttp")
 endif()
