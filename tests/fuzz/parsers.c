@@ -238,28 +238,46 @@ static void anytls_fuzz(solaris_budget_t *budget, const uint8_t *data, size_t si
     ops->destroy(state);
 }
 #endif
+static void config_sink(void *context, uint32_t line, uint32_t column, const char *field, solaris_status_t status,
+                        const char *message)
+{
+    (void)line; (void)column; (void)field;
+    assert(status != SOLARIS_OK && message != NULL && message[0] != '\0');
+    ++*(unsigned int *)context;
+}
+/* Module compile is the only reader of node fields: every protocol word gets
+ * one fuzzed string value (any field, known or not) on top of a valid record. */
 static void config_fuzz(solaris_budget_t *budget, const uint8_t *data, size_t size, unsigned int mode)
 {
     solaris_registry_t *registry = NULL; if (solaris_builtin_registry_create(budget, &registry, NULL) != SOLARIS_OK) return;
-    const char *types[] = {"vless", "shadowsocks", "anytls", "direct", "block", "socks5"};
-    const char *keys[] = {"encryption", "flow", "cipher", "password", "server", "unknown", "uuid", "ca-pem", "username"};
+    const char *types[] = {"vless", "ss", "anytls", "direct", "reject", "socks5"};
+    const char *keys[] = {"encryption", "flow", "encrypt-method", "password", "server", "unknown", "uuid", "tls-server-name",
+                          "username", "port", "tls", "udp-over-tcp", "udp-over-tcp-version", "idle-session-timeout-ms",
+                          "min-idle-session", "packet-encoding"};
+    enum { KEYS = sizeof(keys) / sizeof(keys[0]) };
     solaris_config_field_t fields[8] = {
-        {.name = "server", .value = {.kind = SOLARIS_CONFIG_STRING, .value.string = {"127.0.0.1", 9u}}},
-        {.name = "port", .value = {.kind = SOLARIS_CONFIG_INTEGER, .value.integer = 443}},
+        {.name = "server", .line = 1u, .column = 1u, .value = {.kind = SOLARIS_CONFIG_STRING, .line = 1u, .column = 8u, .value.string = {"127.0.0.1", 9u}}},
+        {.name = "port", .line = 2u, .column = 1u, .value = {.kind = SOLARIS_CONFIG_STRING, .line = 2u, .column = 8u, .value.string = {"443", 3u}}},
     };
     unsigned int type = mode % 6u;
     size_t count = type == 3u || type == 4u ? 0u : 2u;
     if (type == 0u) fields[count++] = (solaris_config_field_t){.name = "uuid", .value = {.kind = SOLARIS_CONFIG_STRING, .value.string = {"00010203-0405-0607-0809-0a0b0c0d0e0f", 36u}}};
-    if (type == 1u) fields[count++] = (solaris_config_field_t){.name = "cipher", .value = {.kind = SOLARIS_CONFIG_STRING, .value.string = {"aes-128-gcm", 11u}}};
+    if (type == 1u) fields[count++] = (solaris_config_field_t){.name = "encrypt-method", .value = {.kind = SOLARIS_CONFIG_STRING, .value.string = {"aes-128-gcm", 11u}}};
     if (type == 1u || type == 2u || type == 5u) fields[count++] = (solaris_config_field_t){.name = "password", .value = {.kind = SOLARIS_CONFIG_STRING, .value.string = {"password", 8u}}};
     if (type == 5u) fields[count++] = (solaris_config_field_t){.name = "username", .value = {.kind = SOLARIS_CONFIG_STRING, .value.string = {"username", 8u}}};
-    if (type == 2u) fields[count++] = (solaris_config_field_t){.name = "tls", .value = {.kind = SOLARIS_CONFIG_BOOL, .value.boolean = 1}};
-    const char *name = keys[(mode / 6u) % 9u]; size_t index = count;
+    if (type == 0u) fields[count++] = (solaris_config_field_t){.name = "tls", .value = {.kind = SOLARIS_CONFIG_STRING, .value.string = {"true", 4u}}};
+    const char *name = keys[(mode / 6u) % KEYS]; size_t index = count;
     if (!(mode & 128u)) for (size_t i = 0u; i < count; ++i) if (strcmp(fields[i].name, name) == 0) { index = i; break; }
     fields[index] = (solaris_config_field_t){.name = name, .value = {.kind = SOLARIS_CONFIG_STRING, .value.string = {(const char *)data, size}}};
     if (index == count) count++;
     solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP, .value.map = {fields, count}}; solaris_module_config_t *compiled = NULL;
-    (void)solaris_registry_compile(registry, types[type], &view, &compiled, NULL); solaris_module_config_release(compiled); solaris_registry_destroy(registry);
+    unsigned int reports = 0u; solaris_config_sink_t sink = {&reports, config_sink};
+    solaris_status_t rc = solaris_registry_compile(registry, types[type], &view, &sink, &compiled, NULL);
+    /* A failure is always explained; success never leaves a diagnostic. */
+    assert((rc == SOLARIS_OK) == (compiled != NULL) && (rc == SOLARIS_OK || reports != 0u || rc == SOLARIS_ENOTSUP || rc == SOLARIS_ENOMEM) &&
+           (rc != SOLARIS_OK || reports == 0u));
+    (void)solaris_module_config_requirements(compiled);
+    solaris_module_config_release(compiled); solaris_registry_destroy(registry);
 }
 #if SOLARIS_HAS_SOCKS5
 static void socks5_fuzz(solaris_budget_t *budget, const uint8_t *data, size_t size, unsigned int mode)

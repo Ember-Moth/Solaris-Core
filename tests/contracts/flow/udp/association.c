@@ -89,7 +89,7 @@ static solaris_status_t select_plan(void *context, solaris_executor_t *owner,
     CHECK(solaris_builtin_registry_create(solaris_executor_budget(owner), &registry, NULL) == SOLARIS_OK);
     solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP};
     solaris_module_config_t *config;
-    CHECK(solaris_registry_compile(registry, "direct", &view, &config, NULL) == SOLARIS_OK);
+    CHECK(solaris_registry_compile(registry, "direct", &view, NULL, &config, NULL) == SOLARIS_OK);
     solaris_module_services_t services = {.owner = owner};
     solaris_dialer_options_init(&services.dialer);
     services.dialer.pending_request_limit = 1u;

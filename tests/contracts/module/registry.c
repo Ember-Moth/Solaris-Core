@@ -3,6 +3,7 @@
 #include "runtime/engine/internal.h"
 #include "solaris_builtin_modules.h"
 #include "support/runtime/event.h"
+#include "support/outbound/view.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,21 +53,27 @@ static void test_retire(void *context)
     CHECK(solaris_executor_defer(state->outbound.owner, &state->release) == SOLARIS_OK);
 }
 static const solaris_outbound_ops_t test_ops = {test_caps, test_stream, test_datagram, test_retire};
-static solaris_status_t test_compile(const solaris_config_view_t *view, solaris_budget_t *budget,
-                                     void **out, solaris_error_t *error)
+static solaris_status_t test_compile(const solaris_config_view_t *view, const solaris_config_sink_t *sink,
+                                     solaris_budget_t *budget, void **out)
 {
-    static const char *const fields[] = {"value"};
-    solaris_status_t rc = solaris_config_check_fields(view, fields, 1u, error);
-    if (rc != SOLARIS_OK) return rc;
-    uint64_t value;
-    rc = solaris_config_uint(view, "value", 7u, 0u, 99u, &value, error);
+    static const char *const fields[] = {"value", "flag", "label"};
+    solaris_status_t rc = solaris_config_check_fields(view, fields, 3u, sink);
+    uint64_t value; int flag; char label[8];
+    rc = solaris_config_first(rc, solaris_config_uint(view, "value", 7u, 0u, 99u, &value, sink));
+    rc = solaris_config_first(rc, solaris_config_bool(view, "flag", 0, &flag, sink));
+    rc = solaris_config_first(rc, solaris_config_string(view, "label", 0u, label, sizeof(label), sink));
     if (rc != SOLARIS_OK) return rc;
     unsigned *payload = solaris_memory_allocate(budget, sizeof(*payload));
     if (payload == NULL) return SOLARIS_ENOMEM;
     *payload = (unsigned)value; *out = payload;
     atomic_fetch_add(&configs, 1u);
-    return value == 13u ? SOLARIS_EINVAL : SOLARIS_OK; /* partial compile cleanup */
+    if (value == 13u) return SOLARIS_EINVAL; /* partial compile cleanup, unreported */
+    if (value == 12u) /* a reported error fails the compile even if the module returns OK */
+        (void)solaris_config_report(sink, 5u, 6u, "value", SOLARIS_EINVAL, "twelve is reserved");
+    return SOLARIS_OK;
 }
+static uint32_t test_requirements(const void *config)
+{ return *(const unsigned *)config == 9u ? SOLARIS_MODULE_REQUIRES_TRUST : 0u; }
 static void test_free_config(void *payload)
 {
     if (payload != NULL) { atomic_fetch_sub(&configs, 1u); solaris_memory_free(payload); }
@@ -93,12 +100,11 @@ static void test_destroy(void *context)
     atomic_fetch_sub(&states, 1u); atomic_fetch_add(&destroys, 1u);
     solaris_memory_free(state);
 }
-static const char *const aliases[] = {"test-alias"};
 static const solaris_outbound_module_t test_module = {
-    .name = "test", .aliases = aliases, .alias_count = 1u,
+    .name = "test", .address = 1, .udp_default = 0,
     .capabilities = SOLARIS_OUTBOUND_STREAM,
-    .compile = test_compile, .free_config = test_free_config, .create = test_create,
-    .retire = test_retire, .destroy = test_destroy
+    .compile = test_compile, .requirements = test_requirements, .free_config = test_free_config,
+    .create = test_create, .retire = test_retire, .destroy = test_destroy
 };
 static const solaris_config_view_t empty = {.kind = SOLARIS_CONFIG_MAP};
 
@@ -115,11 +121,13 @@ static void expect_registry_failure(const solaris_outbound_module_t *const *modu
 static void registry_validation(solaris_budget_t *budget)
 {
     solaris_outbound_module_t a = test_module, b = test_module;
-    b.name = "other"; b.aliases = NULL; b.alias_count = 0u;
+    b.name = "other"; b.address = 0; b.builtin = "OTHER";
     const solaris_outbound_module_t *modules[] = {&a, &b};
     solaris_registry_t *registry;
     CHECK(solaris_registry_create(modules, 2u, budget, &registry, NULL) == SOLARIS_OK);
-    CHECK(solaris_registry_count(registry) == 2u && solaris_registry_find(registry, "test-alias") == &a);
+    CHECK(solaris_registry_count(registry) == 2u && solaris_registry_find(registry, "other") == &b);
+    CHECK(solaris_registry_at(registry, 0u) == &a && solaris_registry_at(registry, 1u) == &b);
+    CHECK(solaris_registry_at(registry, 2u) == NULL && solaris_registry_find(registry, "OTHER") == NULL);
     modules[0] = NULL; /* registry copied its pointer list */
     CHECK(solaris_registry_find(registry, "test") == &a);
     solaris_registry_destroy(registry);
@@ -127,30 +135,45 @@ static void registry_validation(solaris_budget_t *budget)
     modules[0] = &a;
     b.name = "test";
     expect_registry_failure(modules, 2u, budget, SOLARIS_EINVAL, "duplicate");
-    b.name = "test-alias";
-    expect_registry_failure(modules, 2u, budget, SOLARIS_EINVAL, "duplicate");
-    b.name = "other"; b.aliases = aliases; b.alias_count = 1u;
-    expect_registry_failure(modules, 2u, budget, SOLARIS_EINVAL, "duplicate");
-    b.aliases = NULL; b.alias_count = 0u;
-    const char *repeated[] = {"test"};
-    a.aliases = repeated;
-    expect_registry_failure(modules, 2u, budget, SOLARIS_EINVAL, "duplicate");
-    a = test_module;
+    b.name = "Other"; /* public names are lowercase protocol words */
+    expect_registry_failure(modules, 2u, budget, SOLARIS_EINVAL, "invalid module descriptor");
+    b.name = "other"; b.address = 1; /* a reserved node has no address */
+    expect_registry_failure(modules, 2u, budget, SOLARIS_EINVAL, "invalid module descriptor");
+    b.address = 0; b.builtin = "";
+    expect_registry_failure(modules, 2u, budget, SOLARIS_EINVAL, "invalid module descriptor");
+    b.builtin = NULL;
     const char *needs_missing[] = {"missing"};
     a.dependencies = needs_missing; a.dependency_count = 1u;
     expect_registry_failure(modules, 2u, budget, SOLARIS_ENOTSUP, "missing dependency of test: missing");
-    const char *needs_other[] = {"other"};
+    const char *needs_other[] = {"other"}, *needs_test[] = {"test"};
     a.dependencies = needs_other;
-    b.dependencies = aliases; b.dependency_count = 1u;
+    b.dependencies = needs_test; b.dependency_count = 1u;
     expect_registry_failure(modules, 2u, budget, SOLARIS_EINVAL, "cycle");
     a.dependencies = NULL; a.dependency_count = 0u;
     CHECK(solaris_registry_create(modules, 2u, budget, &registry, NULL) == SOLARIS_OK);
-    solaris_registry_destroy(registry); /* dependency through an alias */
+    solaris_registry_destroy(registry);
     CHECK(solaris_registry_create(NULL, 0u, budget, &registry, NULL) == SOLARIS_OK);
     CHECK(solaris_registry_count(registry) == 0u);
     solaris_registry_destroy(registry);
 }
 
+typedef struct sink_record {
+    unsigned count;
+    uint32_t line[4], column[4];
+    const char *field[4];
+    solaris_status_t status[4];
+} sink_record_t;
+static void record_report(void *context, uint32_t line, uint32_t column, const char *field,
+                          solaris_status_t status, const char *message)
+{
+    sink_record_t *record = context;
+    CHECK(message != NULL && message[0] != '\0');
+    if (record->count < 4u) {
+        record->line[record->count] = line; record->column[record->count] = column;
+        record->field[record->count] = field; record->status[record->count] = status;
+    }
+    record->count++;
+}
 static void config_validation(solaris_budget_t *budget)
 {
     const solaris_outbound_module_t *modules[] = {&test_module};
@@ -158,36 +181,73 @@ static void config_validation(solaris_budget_t *budget)
     CHECK(solaris_registry_create(modules, 1u, budget, &registry, NULL) == SOLARIS_OK);
     solaris_module_config_t *config = NULL;
     solaris_error_t error;
-    CHECK(solaris_registry_compile(registry, "disabled", &empty, &config, &error) == SOLARIS_ENOTSUP);
+    CHECK(solaris_registry_compile(registry, "disabled", &empty, NULL, &config, &error) == SOLARIS_ENOTSUP);
     CHECK(config == NULL && strstr(error.message, "unknown or disabled") != NULL);
-    solaris_config_field_t fields[] = {
-        {.name = "value", .value = {.kind = SOLARIS_CONFIG_INTEGER, .line = 8u, .column = 4u, .value.integer = 13}},
-        {.name = "value", .value = {.kind = SOLARIS_CONFIG_INTEGER, .line = 9u, .column = 2u, .value.integer = 7}}
-    };
-    solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP, .value.map = {fields, 2u}};
     size_t before = solaris_budget_used(budget);
-    CHECK(solaris_registry_compile(registry, "test", &view, &config, &error) == SOLARIS_EINVAL);
-    CHECK(config == NULL && strstr(error.message, "9:2: duplicate") != NULL);
-    view.value.map.count = 1u;
-    CHECK(solaris_registry_compile(registry, "test", &view, &config, &error) == SOLARIS_EINVAL);
+    solaris_test_view_t view;
+    solaris_test_view_init(&view);
+    solaris_test_view_text(&view, "value", "13");
+    solaris_test_view_text(&view, "value", "7"); /* line 3, name at column 1 */
+    CHECK(solaris_registry_compile(registry, "test", &view.view, NULL, &config, &error) == SOLARIS_EINVAL);
+    CHECK(config == NULL && strstr(error.message, "value at 3:1: duplicate") != NULL);
+    view.view.value.map.count = 1u;
+    CHECK(solaris_registry_compile(registry, "test", &view.view, NULL, &config, &error) == SOLARIS_EINVAL);
     CHECK(config == NULL && atomic_load(&configs) == 0u && solaris_budget_used(budget) == before);
-    fields[0].value.value.integer = -1;
-    CHECK(solaris_registry_compile(registry, "test", &view, &config, &error) == SOLARIS_EINVAL);
-    CHECK(strstr(error.message, "8:4") != NULL);
-    fields[0].name = "typo";
-    CHECK(solaris_registry_compile(registry, "test", &view, &config, &error) == SOLARIS_EINVAL);
-    CHECK(strstr(error.message, "unknown field") != NULL);
-    fields[0].name = "value"; fields[0].value.kind = SOLARIS_CONFIG_STRING;
-    fields[0].value.value.string.data = "7"; fields[0].value.value.string.length = 1u;
-    CHECK(solaris_registry_compile(registry, "test", &view, &config, &error) == SOLARIS_EINVAL);
-    char string[8];
-    CHECK(solaris_config_string(&view, "value", 1, string, sizeof(string), &error) == SOLARIS_OK && strcmp(string, "7") == 0);
-    fields[0].value.value.string.data = "a\0b"; fields[0].value.value.string.length = 3u;
-    CHECK(solaris_config_string(&view, "value", 1, string, sizeof(string), &error) == SOLARIS_EINVAL);
-    CHECK(solaris_config_string(&empty, "required", 1, string, sizeof(string), &error) == SOLARIS_EINVAL);
-    CHECK(solaris_registry_compile(registry, "test-alias", &empty, &config, NULL) == SOLARIS_OK);
+    view.fields[0].value.value.string.data = "12"; view.fields[0].value.value.string.length = 2u;
+    CHECK(solaris_registry_compile(registry, "test", &view.view, NULL, &config, &error) == SOLARIS_EINVAL);
+    CHECK(config == NULL && atomic_load(&configs) == 0u && strstr(error.message, "value at 5:6: twelve") != NULL);
+    /* Decimal text only: no sign, hex, separator, empty value or overflow. */
+    const char *numbers[] = {"-1", "0x10", "1_0", "+7", "", " 7", "100", "18446744073709551616"};
+    for (size_t i = 0; i < sizeof(numbers) / sizeof(numbers[0]); ++i) {
+        view.fields[0].value.value.string.data = numbers[i];
+        view.fields[0].value.value.string.length = strlen(numbers[i]);
+        CHECK(solaris_registry_compile(registry, "test", &view.view, NULL, &config, &error) == SOLARIS_EINVAL);
+        CHECK(config == NULL && strstr(error.message, "value at 2:8") != NULL);
+    }
+    view.fields[0].value.value.string.data = "0007"; view.fields[0].value.value.string.length = 4u;
+    CHECK(solaris_registry_compile(registry, "test", &view.view, NULL, &config, NULL) == SOLARIS_OK);
+    solaris_module_config_release(config);
+    /* Every problem is reported, each at its own field, and none echoes a value. */
+    solaris_test_view_init(&view);
+    solaris_test_view_text(&view, "value", "100");
+    solaris_test_view_text(&view, "SECRET-CREDENTIAL", "x");
+    solaris_test_view_text(&view, "flag", "True");
+    solaris_test_view_text(&view, "label", "SECRET-CREDENTIAL");
+    sink_record_t record = {0};
+    solaris_config_sink_t sink = {&record, record_report};
+    CHECK(solaris_registry_compile(registry, "test", &view.view, &sink, &config, &error) == SOLARIS_ENOTSUP);
+    CHECK(config == NULL && record.count == 4u && !strstr(error.message, "SECRET-CREDENTIAL"));
+    CHECK(record.line[0] == 3u && record.column[0] == 1u && strcmp(record.field[0], "unknown-field") == 0 &&
+          record.status[0] == SOLARIS_ENOTSUP);
+    CHECK(record.line[1] == 2u && record.column[1] == 8u && strcmp(record.field[1], "value") == 0);
+    CHECK(record.line[2] == 4u && strcmp(record.field[2], "flag") == 0 && record.status[2] == SOLARIS_EINVAL);
+    CHECK(record.line[3] == 5u && strcmp(record.field[3], "label") == 0);
+    /* Booleans are exactly true/false; text rejects empty values and NUL. */
+    solaris_test_view_init(&view);
+    solaris_test_view_text(&view, "flag", "true");
+    solaris_test_view_text(&view, "label", "seven");
+    solaris_test_view_number(&view, "value", 9u);
+    CHECK(solaris_registry_compile(registry, "test", &view.view, NULL, &config, NULL) == SOLARIS_OK);
+    CHECK(solaris_module_config_requirements(config) == SOLARIS_MODULE_REQUIRES_TRUST);
+    solaris_module_config_release(config);
+    char text[8];
+    CHECK(solaris_config_string(&view.view, "label", SOLARIS_CONFIG_REQUIRED, text, sizeof(text), NULL) == SOLARIS_OK &&
+          strcmp(text, "seven") == 0);
+    view.fields[1].value.value.string.length = 0u;
+    CHECK(solaris_config_string(&view.view, "label", 0u, text, sizeof(text), NULL) == SOLARIS_EINVAL);
+    CHECK(solaris_config_string(&view.view, "label", SOLARIS_CONFIG_EMPTY, text, sizeof(text), NULL) == SOLARIS_OK &&
+          text[0] == '\0');
+    view.fields[1].value.value.string.data = "a\0b"; view.fields[1].value.value.string.length = 3u;
+    CHECK(solaris_config_string(&view.view, "label", 0u, text, sizeof(text), NULL) == SOLARIS_EINVAL);
+    CHECK(solaris_config_string(&empty, "required", SOLARIS_CONFIG_REQUIRED, text, sizeof(text), NULL) == SOLARIS_EINVAL);
+    CHECK(solaris_config_string(&empty, "optional", 0u, text, sizeof(text), NULL) == SOLARIS_OK && text[0] == '\0');
+    int flag = 1;
+    CHECK(solaris_config_bool(&empty, "flag", 0, &flag, NULL) == SOLARIS_OK && flag == 0);
+    CHECK(solaris_registry_compile(registry, "test", &empty, NULL, &config, NULL) == SOLARIS_OK);
+    CHECK(solaris_module_config_requirements(config) == 0u && solaris_module_config_requirements(NULL) == 0u);
     solaris_registry_destroy(registry);
     solaris_module_config_retain(config); solaris_module_config_release(config); solaris_module_config_release(config);
+    solaris_module_config_release(NULL);
     CHECK(atomic_load(&configs) == 0u);
 }
 
@@ -233,12 +293,14 @@ static void factory_lifecycle(solaris_budget_t *budget)
     solaris_registry_t *registry;
     CHECK(solaris_registry_create(modules, 1u, budget, &registry, NULL) == SOLARIS_OK);
     solaris_module_config_t *config, *failure;
-    solaris_config_field_t field = {.name = "value", .value = {.kind = SOLARIS_CONFIG_INTEGER, .value.integer = 7}};
-    solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP, .value.map = {&field, 1u}};
-    CHECK(solaris_registry_compile(registry, "test", &view, &config, NULL) == SOLARIS_OK);
-    field.value.value.integer = 14;
-    CHECK(solaris_registry_compile(registry, "test", &view, &failure, NULL) == SOLARIS_OK);
-    field.value.value.integer = 99; /* both compiled values must be independent */
+    solaris_test_view_t view;
+    solaris_test_view_init(&view);
+    solaris_test_view_number(&view, "value", 7u);
+    CHECK(solaris_registry_compile(registry, "test", &view.view, NULL, &config, NULL) == SOLARIS_OK);
+    solaris_test_view_init(&view);
+    solaris_test_view_number(&view, "value", 14u);
+    CHECK(solaris_registry_compile(registry, "test", &view.view, NULL, &failure, NULL) == SOLARIS_OK);
+    solaris_test_view_init(&view); /* both compiled values must be independent of the view */
     solaris_registry_destroy(registry);
     solaris_engine_options_t options; solaris_engine_options_init(&options); options.io_workers = 2u;
     solaris_engine_t *engine;
@@ -277,26 +339,35 @@ static void builtin_registration(solaris_budget_t *budget)
     solaris_registry_t *registry;
     CHECK(solaris_builtin_registry_create(budget, &registry, NULL) == SOLARIS_OK);
     CHECK(solaris_registry_count(registry) == SOLARIS_BUILTIN_OUTBOUND_COUNT);
+    /* Descriptor names are the public Solaris Conf protocol words. */
     CHECK((solaris_registry_find(registry, "direct") != NULL) == SOLARIS_HAS_DIRECT);
-    CHECK((solaris_registry_find(registry, "block") != NULL) == SOLARIS_HAS_BLOCK);
     CHECK((solaris_registry_find(registry, "reject") != NULL) == SOLARIS_HAS_BLOCK);
+    CHECK((solaris_registry_find(registry, "ss") != NULL) == SOLARIS_HAS_SHADOWSOCKS);
+    CHECK(solaris_registry_find(registry, "block") == NULL && solaris_registry_find(registry, "shadowsocks") == NULL);
+    size_t builtin = 0u;
+    for (size_t i = 0; i < solaris_registry_count(registry); ++i) {
+        const solaris_outbound_module_t *module = solaris_registry_at(registry, i);
+        CHECK(module->compile != NULL && (module->builtin == NULL || !module->address));
+        builtin += module->builtin != NULL;
+    }
+    CHECK(builtin == (size_t)SOLARIS_HAS_DIRECT + (size_t)SOLARIS_HAS_BLOCK);
     solaris_module_config_t *config;
-    solaris_status_t rc = solaris_registry_compile(registry, "direct", &empty, &config, NULL);
+    solaris_status_t rc = solaris_registry_compile(registry, "direct", &empty, NULL, &config, NULL);
     CHECK(rc == (SOLARIS_HAS_DIRECT ? SOLARIS_OK : SOLARIS_ENOTSUP));
     solaris_module_config_release(config);
-    rc = solaris_registry_compile(registry, "reject", &empty, &config, NULL);
+    rc = solaris_registry_compile(registry, "reject", &empty, NULL, &config, NULL);
     CHECK(rc == (SOLARIS_HAS_BLOCK ? SOLARIS_OK : SOLARIS_ENOTSUP));
     solaris_module_config_release(config);
 #if SOLARIS_HAS_DIRECT
-    solaris_config_field_t field = {.name = "read-chunk-size", .value = {.kind = SOLARIS_CONFIG_INTEGER, .value.integer = 65537}};
-    solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP, .value.map = {&field, 1u}};
+    /* Dialer policy is host input (services->dialer), not a node field. */
+    const solaris_outbound_module_t *direct = solaris_registry_find(registry, "direct");
+    CHECK(strcmp(direct->builtin, "DIRECT") == 0 && direct->udp_default && !direct->address);
+    solaris_test_view_t view;
+    solaris_test_view_init(&view);
+    solaris_test_view_number(&view, "read-chunk-size", 1024u);
     solaris_error_t error;
-    CHECK(solaris_registry_compile(registry, "direct", &view, &config, &error) == SOLARIS_EINVAL && config == NULL);
-    CHECK(strstr(error.message, "read-chunk-size") != NULL);
-    field.name = "bind-address"; field.value.kind = SOLARIS_CONFIG_STRING;
-    field.value.value.string.data = "example.invalid"; field.value.value.string.length = 15u;
-    CHECK(solaris_registry_compile(registry, "direct", &view, &config, &error) == SOLARIS_EINVAL);
-    CHECK(strstr(error.message, "numeric local address") != NULL);
+    CHECK(solaris_registry_compile(registry, "direct", &view.view, NULL, &config, &error) == SOLARIS_ENOTSUP && config == NULL);
+    CHECK(strstr(error.message, "unknown-field at 2:1") != NULL && !strstr(error.message, "read-chunk-size"));
 #endif
     solaris_registry_destroy(registry);
 }
@@ -356,10 +427,10 @@ static void allocation_failures(void)
     for (unsigned index = 1u; index <= 2u; ++index) {
         atomic_store(&fault.until_failure, index);
         solaris_error_t error;
-        CHECK(solaris_registry_compile(registry, "test", &empty, &config, &error) == SOLARIS_ENOMEM);
+        CHECK(solaris_registry_compile(registry, "test", &empty, NULL, &config, &error) == SOLARIS_ENOMEM);
         CHECK(config == NULL && error.code == SOLARIS_ENOMEM && solaris_budget_used(budget) == before);
     }
-    CHECK(solaris_registry_compile(registry, "test", &empty, &config, NULL) == SOLARIS_OK);
+    CHECK(solaris_registry_compile(registry, "test", &empty, NULL, &config, NULL) == SOLARIS_OK);
     solaris_registry_destroy(registry);
     solaris_engine_t *engine;
     CHECK(solaris_runtime_create(NULL, NULL, &services, &engine, NULL) == SOLARIS_OK);

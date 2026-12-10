@@ -8,11 +8,15 @@ typedef struct solaris_config_node {
     uint64_t id;
     const char *name, *type;
     uint32_t udp_enabled;
-    /* Immutable normalized module-only fields; name/type/udp were consumed by
-     * the common compiler. Default trust is injected by prepare, never by
-     * silently turning verification off or exposing an internal configuration key. */
-    const solaris_config_view_t *fields;
-    const char *trust_file;
+    /* The node's compiled module configuration, produced once at offline
+     * compile by the module named in type and owned by the image: immutable,
+     * shared by every prepare of this image, zeroized by the module when the
+     * image is released. type is the public [Proxy] protocol word. */
+    solaris_module_config_t *module;
+    /* SOLARIS_MODULE_REQUIRES_* bits copied from the compiled configuration;
+     * prepare checks them against host input (the TLS trust bundle) without
+     * ever recompiling the node. */
+    uint32_t requirements;
     uint32_t line, column;
 } solaris_config_node_t;
 typedef struct solaris_config_group {

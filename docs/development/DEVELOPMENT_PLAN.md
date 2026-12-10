@@ -1,6 +1,6 @@
 # Solaris Core 开发计划
 
-更新日期：2026-11-13。本文件是实现进度与阶段状态的唯一维护位置。
+更新日期：2026-12-10。本文件是实现进度与阶段状态的唯一维护位置。
 
 
 2026-11-13 方向调整：**Solaris Core 是面向应用嵌入的独立网络内核，原生配置采用 Surge 风格的 Solaris Conf `.conf`。**
@@ -22,6 +22,7 @@ Solaris Conf v1 与 M3 基础组件已合入 main。M3-01 当前验证安装宿�
 | 协议补全与 TUN | XUDP 恢复、SS2022 ChaCha/EIH、多用户与 AnyTLS 协商/会话已补齐；TUN 内部数据面提前实现 | lwIP/system、平台设备层及边界见 [TUN 用法](TUN.md)；插件仅预留接口 |
 | M2 | 按原阶段范围完成实现与本机功能验收 | SDK、控制/观测与配置事务保留；YAML 差分记录见 5.11；原生 `.conf` 单列 CFG 任务 |
 | CFG 原生配置迁移 | CFG-01–04 已完成实现与本机验收 | 原生编译、统一模型、SDK/宿主、29 个模型/路由样本；旧 parser/libyaml 移除、参考工具归档 |
+| CFG-05 出站字段归属模块 | 已实现并完成本机验收，记录见 2.1 之后的 CFG-05 小节 | 模块 compile 成为 `[Proxy]` 字段唯一来源并只在离线编译运行一次；prepare 只建一个共享 TLS 信任对象 |
 | M3 | DNS/Fake-IP/bridge/platform 基础已合入，M3-01 已验证安装宿主解析角色 | 原生配置与本批宿主验收见 6.11，完整 VPN 接线与平台验收仍在后续工作包 |
 | M4–M6 | 未开始，按需求排期 | 策略/资源管理、协议/平台、性能；不以补齐第三方功能清单为目标 |
 | 新 SDK/生命周期/安装消费验收 | macOS arm64 原生配置验收通过 | 本次共享 99 项、静态安装/配置 6 项、裁剪 47 项、相关 ASan/UBSan 21 项；更早记录保留在对应阶段 |
@@ -70,6 +71,7 @@ flowchart LR
 | CFG-02 原生解析与编译 | `src/config/conf/` 中的 lexer/parser、源位置 AST、类型检查、能力与引用校验、有界 owned image | 字节/文件入口纯编译；引号/逗号/等号/注释无歧义；预算、失败注入、fuzz 和源码位置通过 |
 | CFG-03 SDK与宿主切换 | 明确选择新格式的 C API/调用约定，迁移安装样例、测试宿主和有效配置查询，接已有事务/控制 API | 安装后的 `.conf` 宿主完成已声明代理组合、切组、测速、观测、失败/成功 reload、stop/destroy |
 | CFG-04 原生验收与旧入口隔离 | 用规范样本、内部模型一致性及真实行为接替原生配置门禁；评估旧 YAML/parser/oracle/libyaml 的实际引用后移出默认入口与默认门禁 | `.conf` 成为默认配置；无解析失败后隐式回退；剩余旧工具位置、用途与构建依赖明确，完整测试能力不缩水 |
+| CFG-05 出站字段归属模块 | 描述符名即 `.conf` 协议词并声明位置参数/UDP 缺省/保留节点；模块 compile 经诊断接收器报错；解析器与 `src/config` 不含协议名；image 持有编译好的模块配置；prepare 只校验信任并共享一个 TLS 信任对象 | 新增协议只改自身目录与 `builtin.json`；每节点只编译一次；除缺少信任证书外的节点错误都在离线编译时带行列号报出；共享/静态/裁剪/ASan/fuzz 通过 |
 
 实施顺序为 **CFG-00 → CFG-01 → CFG-02/03 → CFG-04 与 M3 联调**。不重新编号或重新打开已完成的 M2；迁移有自己的验收状态。
 原生模型已冻结，DNS wire、hosts/cache、Fake-IP lease、stream bridge、socket policy 等已有组件继续保留。
@@ -104,6 +106,33 @@ M3 可在该模型上继续集成；加密 DNS URI、Fake-IP 答复、TUN/设备
 
 初轮并行回归暴露测试端口冲突/UDP 超时，单独复验通过；DNS 和高级协议对端增加 TCP/UDP 与另一地址族的端口占位后，最终并行 99 项通过。
 本次不宣称 M3 完成、设备 VPN 可用、跨平台 CI 全绿或生产稳定性；已有 DoH/DoT/Fake-IP/平台组件的接线缺口继续按第 6 节推进。
+
+### CFG-05 出站字段归属模块（2026-12-10）
+
+设计评审发现 `.conf` 编译器绕过出站模块边界：它自己维护每个协议的字段表、改名、默认值与跨字段规则，模块 compile 又在 prepare 时重复一遍
+（因为 TLS 需要宿主证书）。本任务把信任证书移出模块 compile，让模块 compile 成为 `[Proxy]` 字段的唯一来源，并只在离线编译时运行一次。
+
+- 描述符：`name` 即 `.conf` 协议词（`direct`、`reject`、`socks5`、`ss`、`vless`、`anytls`），删除别名；新增 `address`（是否有 server/port 位置参数）、
+  `udp_default`、`builtin`（DIRECT/REJECT 等保留节点，使通用编译不必写协议名）与 `requirements`（编译后的配置是否需要宿主信任或重放存储）。
+- compile 改为接收诊断接收器，可报多条错误，每条指向具体字段；消息为静态文本。view 只承载带源位置的字符串，整数按十进制文本解析，新增布尔解析。
+- 解析器不含协议名；通用编译只查描述符、检查位置参数、处理 `name`/`type`/`udp-relay`/`network`。未知与裁掉的协议报同一条 ENOTSUP。无效节点仍登记名称，避免引用产生连锁诊断。
+- image 用自己的预算持有模块配置并在释放时调用 `free_config`；prepare 不再编译或注入 `ca-pem`，只检查信任标记、创建一个共享 TLS 信任对象（经 `services->trust` 注入），直接用 image 中的配置建实例。
+- dialer 系列字段改由 `services->dialer` 注入；SS 删除 `plugin`/`plugin-opts`；AnyTLS 删除 `session-limit`（固定 64），默认空闲超时统一为 30000 ms。
+  运行时按需求位（而非协议名）创建 SS 重放存储。公开节点快照的 `type` 改为协议词（`ss`、`reject`）。
+
+本机验证：macOS arm64、Homebrew Clang 23.1.6，分支 `claude/conf-module-schema-71024e` 的最终提交。
+
+| 构建/检查 | 结果 |
+| --- | --- |
+| 共享库完整构建 | 101/101 |
+| 静态库完整构建 | 101/101 |
+| `SOLARIS_SANITIZER=address`，`sdk_smoke` 与全部 `*_contract` | 94/94，日志无 ASan/UBSan 报告 |
+| 裁剪：DIRECT OFF/BLOCK ON、DIRECT ON/BLOCK OFF、两者 OFF（其余出站与 TLS 均关闭，同 CI） | 47/47、51/51、47/47 |
+| config fuzz（ASan+UBSan，config-seeds + config.dict） | 61 秒 506,300 次，无崩溃或产物 |
+| parser fuzz（含模块 compile 输入，protocols.dict，空起始语料） | 61 秒 196,528 次，无崩溃或产物 |
+
+新增覆盖：各模块诊断的状态码、行列号、路径与不回显凭据；同一记录多条错误；十进制/布尔解析；每次 prepare 只创建一个信任对象且不重新编译；AnyTLS 默认值。
+未验证：Linux/Windows 与远端 CI；parser fuzz 未使用 `seeds.py` 生成的协议语料（需要参考工具）；`runtime_advanced_contract` 在 `-j8` 下偶发失败，改动前的基线同样出现，单独运行通过。
 
 ### 2.2 独立行为契约与验收来源
 

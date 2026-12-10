@@ -94,7 +94,7 @@ def run_udp(args, ports, log):
                 for mode, host in [(0, "127.0.0.1"), (0, "localhost"), (4, "127.0.0.1"), (5, "127.0.0.1"), (1, "localhost"), (2, "127.0.0.1"), (3, "127.0.0.1")]:
                     with lock:
                         before = len(observations)
-                    result = subprocess.run([args.udp_client, "shadowsocks", str(port), password(method, mode == 3), method_name(method),
+                    result = subprocess.run([args.udp_client, "ss", str(port), password(method, mode == 3), method_name(method),
                         *(str(sock.getsockname()[1]) for sock in sockets), str(mode), host, transport], capture_output=True, text=True, timeout=15)
                     print(transport, method, mode, host, result.stdout.strip())
                     if result.returncode:
@@ -111,14 +111,14 @@ def run_udp(args, ports, log):
                         if stable != 2:
                             raise AssertionError(f"{transport}/{method}/{mode}/{host}: expected two stable mappings, got {stable}: {seen}")
                 for credentials, mode in identity_credentials(method):
-                    result = subprocess.run([args.udp_client, "shadowsocks", str(port), credentials, method_name(method),
+                    result = subprocess.run([args.udp_client, "ss", str(port), credentials, method_name(method),
                         *(str(sock.getsockname()[1]) for sock in sockets), str(mode), "127.0.0.1", transport],
                         capture_output=True, text=True, timeout=15)
                     if result.returncode:
                         log.seek(0)
                         raise RuntimeError(f"identity UDP {transport} {method} mode {mode}: {result.stderr}\npeer: {log.read()}")
                 if args.association_client:
-                    result = run_child([args.association_client, "shadowsocks", str(port), password(method), method_name(method),
+                    result = run_child([args.association_client, "ss", str(port), password(method), method_name(method),
                         *(str(sock.getsockname()[1]) for sock in sockets), "6", "localhost", transport],
                         capture_output=True, text=True, timeout=15, env={**os.environ, "SOLARIS_TEST_TRACE": "1"})
                     print(transport, method, "association", result.stdout.strip())
@@ -239,7 +239,7 @@ def main():
                 for method, port in zip(METHODS, ports):
                     for host, target, mode in [("127.0.0.1", 0, 0), ("::1", 1, 0), ("localhost", 0, 0),
                                                ("127.0.0.1", 0, 1), ("127.0.0.1", 0, 2), ("127.0.0.1", 0, 3)]:
-                        result = subprocess.run([args.client, "shadowsocks", str(port), host,
+                        result = subprocess.run([args.client, "ss", str(port), host,
                             str(listeners[target].getsockname()[1]), password(method, mode == 3), method_name(method), "-", str(mode)],
                             capture_output=True, text=True, timeout=15)
                         print(method, result.stdout.strip())
@@ -247,7 +247,7 @@ def main():
                             log.seek(0)
                             raise RuntimeError(f"{method} mode {mode}: {result.stderr}\npeer: {log.read()}")
                     for credentials, mode in identity_credentials(method):
-                        result = subprocess.run([args.client, "shadowsocks", str(port), "127.0.0.1",
+                        result = subprocess.run([args.client, "ss", str(port), "127.0.0.1",
                             str(listeners[0].getsockname()[1]), credentials, method_name(method), "-", str(mode)],
                             capture_output=True, text=True, timeout=15)
                         if result.returncode:

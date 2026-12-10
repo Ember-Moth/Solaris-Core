@@ -36,7 +36,7 @@ typedef struct solaris_config_snapshot {
 } solaris_config_snapshot_t;
 typedef struct solaris_config_node_info {
     uint64_t id;
-    /* type is the normalized registry name (ss -> shadowsocks, reject -> block). */
+    /* type is the Solaris Conf protocol word: direct, reject, socks5, ss, vless, anytls. */
     char name[128], type[32];
     uint32_t udp_enabled;
 } solaris_config_node_info_t;

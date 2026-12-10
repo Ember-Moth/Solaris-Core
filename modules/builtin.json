@@ -261,8 +261,7 @@
       "name": "registry",
       "sources": [
         "src/core/module/registry.c",
-        "src/config/view/view.c",
-        "src/config/outbound/dialer.c"
+        "src/config/view/view.c"
       ],
       "dependencies": []
     },

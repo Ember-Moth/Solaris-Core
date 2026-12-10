@@ -1,6 +1,7 @@
 #include "support/runtime/files.h"
 #include "observe/probe/http.h"
 #include "support/runtime/event.h"
+#include "support/outbound/view.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +17,7 @@ typedef struct worker {
     solaris_tracker_t *tracker;
     solaris_replay_store_t *replay;
     solaris_traffic_counter_t *traffic;
-    solaris_tls_context_t *trust;
+    solaris_tls_context_t *trust, *outer;
     solaris_http_probe_t *probe;
     solaris_test_event_t ready, done;
     const char *good_url, *bad_url;
@@ -57,16 +58,13 @@ static void begin(void *context, solaris_status_t status) { CHECK(status == SOLA
 static void create(void *context, solaris_status_t status)
 {
     worker_t *worker = context; CHECK(status == SOLARIS_OK);
-    solaris_module_services_t services = {.owner = worker->owner, .replay = worker->replay, .dialer = {.traffic = worker->traffic}};
+    solaris_module_services_t services = {.owner = worker->owner, .replay = worker->replay, .trust = worker->outer,
+        .dialer = {.traffic = worker->traffic, .pending_byte_limit = 4096u, .pending_request_limit = 1u, .read_chunk_size = 31u}};
     for (size_t i = 0u; i < 2u; ++i) CHECK(solaris_module_create(worker->config, &services, NULL, NULL, &worker->nodes[i], NULL) == SOLARIS_OK);
     CHECK(solaris_select_group_create(worker->owner, worker->control, worker->nodes, 2u, NULL, NULL, &worker->group) == SOLARIS_OK);
     CHECK(solaris_select_plan_acquire(worker->group, &worker->first) == SOLARIS_OK);
     solaris_test_event_signal(&worker->ready);
 }
-static solaris_config_field_t field(const char *name, const char *value)
-{ solaris_config_field_t f = {.name = name, .value = {.kind = SOLARIS_CONFIG_STRING}}; f.value.value.string.data = value; f.value.value.string.length = strlen(value); return f; }
-static solaris_config_field_t number(const char *name, int64_t value)
-{ solaris_config_field_t f = {.name = name, .value = {.kind = SOLARIS_CONFIG_INTEGER, .value.integer = value}}; return f; }
 static size_t read_file(const char *path, char *out, size_t capacity)
 { FILE *file = solaris_test_fopen(path, "rb"); CHECK(file != NULL); size_t n = fread(out, 1u, capacity - 1u, file); CHECK(feof(file)); fclose(file); out[n] = '\0'; return n; }
 int main(int argc, char **argv)
@@ -74,31 +72,29 @@ int main(int argc, char **argv)
     CHECK(argc >= 10 && argc <= 12);
     solaris_budget_t *budget; CHECK(solaris_budget_create(16u * 1024u * 1024u, NULL, &budget) == SOLARIS_OK);
     solaris_registry_t *registry; CHECK(solaris_builtin_registry_create(budget, &registry, NULL) == SOLARIS_OK);
-    solaris_config_field_t fields[16]; size_t count = 0u; char pem[16384];
-    if (strcmp(argv[1], "block") != 0) {
-        fields[count++] = number("pending-bytes", 4096); fields[count++] = number("pending-requests", 1); fields[count++] = number("read-chunk-size", 31);
-        if (strcmp(argv[1], "direct") != 0) {
-            fields[count++] = field("server", "127.0.0.1"); fields[count++] = number("port", atoi(argv[2]));
-            if (strcmp(argv[1], "socks5") == 0) {
-                if (strcmp(argv[3], "-") != 0 || strcmp(argv[4], "-") != 0) {
-                    fields[count++] = field("username", argv[4]); fields[count++] = field("password", argv[3]);
-                }
-            } else {
-                fields[count++] = field(strcmp(argv[1], "vless") == 0 ? "uuid" : "password", argv[3]);
-                if (strcmp(argv[4], "-") != 0) fields[count++] = field("cipher", argv[4]);
+    solaris_test_view_t view; solaris_test_view_init(&view); char pem[16384];
+    solaris_tls_context_t *outer = NULL;
+    if (strcmp(argv[1], "direct") != 0 && strcmp(argv[1], "reject") != 0) {
+        solaris_test_view_text(&view, "server", "127.0.0.1"); solaris_test_view_text(&view, "port", argv[2]);
+        if (strcmp(argv[1], "socks5") == 0) {
+            if (strcmp(argv[3], "-") != 0 || strcmp(argv[4], "-") != 0) {
+                solaris_test_view_text(&view, "username", argv[4]); solaris_test_view_text(&view, "password", argv[3]);
             }
-            if (strcmp(argv[5], "-") != 0) {
-                (void)read_file(argv[5], pem, sizeof(pem));
-                fields[count++] = (solaris_config_field_t){.name = "tls", .value = {.kind = SOLARIS_CONFIG_BOOL, .value.boolean = 1}};
-                fields[count++] = field("servername", "localhost"); fields[count++] = field("ca-pem", pem);
-            }
-            if (argc >= 11) fields[count++] = field("encryption", argv[10]);
-            if (argc == 12) fields[count++] = field("flow", argv[11]);
+        } else {
+            solaris_test_view_text(&view, strcmp(argv[1], "vless") == 0 ? "uuid" : "password", argv[3]);
+            if (strcmp(argv[4], "-") != 0) solaris_test_view_text(&view, "encrypt-method", argv[4]);
         }
+        if (strcmp(argv[5], "-") != 0) {
+            size_t n = read_file(argv[5], pem, sizeof(pem));
+            if (strcmp(argv[1], "vless") == 0) solaris_test_view_text(&view, "tls", "true");
+            solaris_test_view_text(&view, "tls-server-name", "localhost");
+            CHECK(solaris_tls_context_create(budget, pem, n, &outer) == SOLARIS_OK);
+        }
+        if (argc >= 11) solaris_test_view_text(&view, "encryption", argv[10]);
+        if (argc == 12) solaris_test_view_text(&view, "flow", argv[11]);
     }
-    solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP, .value.map = {.fields = fields, .count = count}};
     solaris_module_config_t *config; solaris_error_t error;
-    solaris_status_t rc = solaris_registry_compile(registry, argv[1], &view, &config, &error);
+    solaris_status_t rc = solaris_registry_compile(registry, argv[1], &view.view, NULL, &config, &error);
     if (rc != SOLARIS_OK) fprintf(stderr, "compile: %s\n", error.message);
     CHECK(rc == SOLARIS_OK); solaris_registry_destroy(registry);
     solaris_select_member_t members[] = {{1u,"first"},{2u,"second"}}; solaris_select_control_t *control;
@@ -110,7 +106,7 @@ int main(int argc, char **argv)
     worker_t workers[2] = {{0}};
     for (size_t i = 0u; i < 2u; ++i) {
         worker_t *worker = &workers[i]; worker->config = config; worker->control = control; worker->tracker = tracker; worker->replay = replay;
-        worker->trust = trust; worker->good_url = argv[7]; worker->bad_url = argv[8]; worker->peer_may_disconnect = !strcmp(argv[9], "auth-denial-or-disconnect");
+        worker->trust = trust; worker->outer = outer; worker->good_url = argv[7]; worker->bad_url = argv[8]; worker->peer_may_disconnect = !strcmp(argv[9], "auth-denial-or-disconnect");
         worker->expected_failure = worker->peer_may_disconnect ? SOLARIS_EACCESS : (solaris_status_t)atoi(argv[9]);
         CHECK(solaris_traffic_counter_create(budget, &worker->traffic) == SOLARIS_OK);
         CHECK(solaris_test_event_init(&worker->ready, 0u) == 0 && solaris_test_event_init(&worker->done, 0u) == 0);
@@ -143,6 +139,7 @@ int main(int argc, char **argv)
     }
     CHECK(first == 2u && second == 4u);
     CHECK(solaris_tracker_destroy(tracker) == SOLARIS_OK); solaris_select_control_release(control); solaris_replay_release(replay); solaris_tls_context_release(trust);
+    solaris_tls_context_release(outer);
     CHECK(solaris_budget_used(budget) == 0u); solaris_budget_release(budget);
     printf("%s probes: old/new selected plans, two workers, HTTP status, health and isolated traffic passed\n", argv[1]); return 0;
 }

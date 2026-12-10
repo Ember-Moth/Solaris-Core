@@ -158,16 +158,14 @@ int main(void)
     CHECK(group && selected && reject);
     solaris_budget_t *budget;
     CHECK(solaris_budget_create(4 * 1024 * 1024, NULL, &budget) == SOLARIS_OK);
-    solaris_registry_t *registry;
-    CHECK(solaris_builtin_registry_create(budget, &registry, &error) == SOLARIS_OK);
+    /* The image carries every node's module configuration, compiled once
+     * offline; owners create instances from it without recompiling. */
     solaris_module_config_t *compiled[MAX_NODES] = {0};
     for (size_t i = 0; i < count; ++i) {
-        CHECK(solaris_config_get(nodes[i].fields, "name") == NULL);
-        CHECK(solaris_config_get(nodes[i].fields, "type") == NULL);
-        CHECK(solaris_config_get(nodes[i].fields, "udp") == NULL);
-        CHECK(solaris_registry_compile(registry, nodes[i].type, nodes[i].fields, &compiled[i], &error) == SOLARIS_OK);
+        CHECK(nodes[i].module != NULL);
+        compiled[i] = nodes[i].module;
+        solaris_module_config_retain(compiled[i]);
     }
-    solaris_registry_destroy(registry);
     worker_t workers[2] = {{0}};
     for (size_t i = 0; i < 2; ++i) {
         worker_t *worker = &workers[i];
@@ -191,6 +189,6 @@ int main(void)
     solaris_config_release(config);
     CHECK(solaris_budget_used(budget) == 0);
     solaris_budget_release(budget);
-    puts("Conf image -> real module configs -> two-owner route plans, UDP filtering and revisions passed");
+    puts("Conf image with offline module configs -> two-owner route plans, UDP filtering and revisions passed");
     return 0;
 }

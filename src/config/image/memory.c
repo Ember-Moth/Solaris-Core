@@ -71,6 +71,21 @@ void cfg_fail(cfg_context_t *c, const cfg_node_t *node, const char *path, solari
 {
     cfg_diagnostic(c, node, path, SOLARIS_DIAGNOSTIC_ERROR, SOLARIS_CONFIG_NORMALIZE, status, message);
 }
+static void sink_report(void *context, uint32_t line, uint32_t column, const char *field, solaris_status_t status,
+                        const char *message)
+{
+    cfg_sink_t *sink = context;
+    char path[256];
+    (void)snprintf(path, sizeof(path), "%s%s%s", sink->path, field ? "." : "", field ? field : "");
+    cfg_node_t at = {.line = line ? line : sink->line, .column = line ? column : sink->column};
+    cfg_fail(sink->c, &at, path, status, message);
+    ++sink->reported;
+}
+solaris_config_sink_t cfg_sink(cfg_context_t *c, cfg_sink_t *state, const char *path, uint32_t line, uint32_t column)
+{
+    *state = (cfg_sink_t){c, path, line, column, 0};
+    return (solaris_config_sink_t){state, sink_report};
+}
 void solaris_config_retain(solaris_config_t *c)
 {
     if (c)
@@ -80,6 +95,8 @@ void solaris_config_release(solaris_config_t *c)
 {
     if (c && atomic_fetch_sub_explicit(&c->references, 1, memory_order_acq_rel) == 1) {
         if (c->dns) solaris_hosts_release(c->dns->validated_hosts);
+        for (size_t i = 0; i < c->snapshot.node_count; ++i)
+            solaris_module_config_release(c->nodes[i].module);
         cfg_arena_clear(&c->arena);
         solaris_memory_free(c);
     }

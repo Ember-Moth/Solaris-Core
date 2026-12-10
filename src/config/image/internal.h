@@ -3,6 +3,7 @@
 #include "contracts/config/dns.h"
 #include "contracts/config/image.h"
 #include "contracts/io/buffer.h"
+#include "contracts/module/module.h"
 #include "runtime/memory/alignment.h"
 #include <stdatomic.h>
 #include <stdio.h>
@@ -49,6 +50,7 @@ typedef struct cfg_context {
     solaris_config_options_t options;
     solaris_budget_t *budget;
     cfg_arena_t ast;
+    solaris_registry_t *registry;
     solaris_config_t *image;
     solaris_diagnostics_t *diagnostics;
     solaris_status_t status;
@@ -61,6 +63,16 @@ void cfg_arena_clear(cfg_arena_t *arena);
 void cfg_diagnostic(cfg_context_t *c, const cfg_node_t *node, const char *path, uint32_t severity, uint32_t stage,
                     solaris_status_t status, const char *message);
 void cfg_fail(cfg_context_t *c, const cfg_node_t *node, const char *path, solaris_status_t status, const char *message);
+/* Maps a compile sink (module, or any future registered component) onto image
+ * diagnostics: path is the record path, extended by the reported field name; a
+ * zero position falls back to the record's. reported counts the diagnostics. */
+typedef struct cfg_sink {
+    cfg_context_t *c;
+    const char *path;
+    uint32_t line, column;
+    unsigned reported;
+} cfg_sink_t;
+solaris_config_sink_t cfg_sink(cfg_context_t *c, cfg_sink_t *state, const char *path, uint32_t line, uint32_t column);
 cfg_node_t *cfg_conf_parse(cfg_context_t *c, const void *bytes, size_t length);
 void cfg_image_compile(cfg_context_t *c, cfg_node_t *root);
 void cfg_dns_compile(cfg_context_t *c, cfg_node_t *root);

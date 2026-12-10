@@ -1,6 +1,8 @@
 #include "support/runtime/files.h"
 #include "contracts/module/module.h"
 #include "support/runtime/event.h"
+#include "support/outbound/view.h"
+#include "transport/tls/tls.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +12,7 @@
 typedef struct recovery_test {
     solaris_executor_t *owner;
     solaris_module_config_t *config;
+    solaris_tls_context_t *trust;
     solaris_datagram_t *channel;
     solaris_address_t target;
     solaris_deadline_t *next;
@@ -80,7 +83,9 @@ static void send_next(recovery_test_t *test)
 static void start(void *context, solaris_status_t status)
 {
     recovery_test_t *test = context; CHECK(status == SOLARIS_OK);
-    solaris_module_services_t services = {.owner = test->owner}; solaris_module_instance_t *instance;
+    solaris_module_services_t services = {.owner = test->owner, .trust = test->trust,
+        .dialer = {.pending_request_limit = 1u, .open_timeout_ms = 3000u}};
+    solaris_module_instance_t *instance;
     CHECK(solaris_module_create(test->config, &services, NULL, NULL, &instance, NULL) == SOLARIS_OK);
     solaris_dial_plan_t plan; CHECK(solaris_module_plan_acquire(instance, 1u, &plan) == SOLARIS_OK);
     CHECK(solaris_outbound_open_datagram(plan.outbound, SOLARIS_ADDRESS_IPV4, &callbacks, test, &test->channel) == SOLARIS_OK);
@@ -88,34 +93,25 @@ static void start(void *context, solaris_status_t status)
     CHECK(solaris_module_retire(instance) == SOLARIS_OK);
     solaris_test_event_signal(&test->ready);
 }
-static solaris_config_field_t text(const char *name, const char *value)
-{
-    solaris_config_field_t f = {.name = name, .value = {.kind = SOLARIS_CONFIG_STRING}};
-    f.value.value.string.data = value; f.value.value.string.length = strlen(value); return f;
-}
-static solaris_config_field_t number(const char *name, int64_t value)
-{ solaris_config_field_t f = {.name = name, .value = {.kind = SOLARIS_CONFIG_INTEGER}}; f.value.value.integer = value; return f; }
 int main(int argc, char **argv)
 {
     CHECK(argc == 7); /* carrier port, UDP target port, CA or -, encryption, flow or -, worker */
     solaris_budget_t *budget; CHECK(solaris_budget_create(16u * 1024u * 1024u, NULL, &budget) == SOLARIS_OK);
     solaris_registry_t *registry; CHECK(solaris_builtin_registry_create(budget, &registry, NULL) == SOLARIS_OK);
-    solaris_config_field_t fields[12]; size_t count = 0u; char pem[16384];
-    fields[count++] = text("server", "127.0.0.1"); fields[count++] = number("port", atoi(argv[1]));
-    fields[count++] = text("uuid", "7b4bb031-41b5-4d1d-b062-1ea0cab957c1");
-    fields[count++] = number("pending-requests", 1u); fields[count++] = number("open-timeout-ms", 3000u);
-    fields[count++] = text("encryption", argv[4]);
-    if (strcmp(argv[5], "-") != 0) fields[count++] = text("flow", argv[5]);
+    solaris_test_view_t view; solaris_test_view_init(&view); char pem[16384];
+    solaris_test_view_text(&view, "server", "127.0.0.1"); solaris_test_view_text(&view, "port", argv[1]);
+    solaris_test_view_text(&view, "uuid", "7b4bb031-41b5-4d1d-b062-1ea0cab957c1");
+    solaris_test_view_text(&view, "encryption", argv[4]);
+    if (strcmp(argv[5], "-") != 0) solaris_test_view_text(&view, "flow", argv[5]);
+    recovery_test_t test = {.worker = (unsigned int)atoi(argv[6])};
     if (strcmp(argv[3], "-") != 0) {
         FILE *file = solaris_test_fopen(argv[3], "rb"); CHECK(file != NULL);
         size_t size = fread(pem, 1u, sizeof(pem) - 1u, file); fclose(file); CHECK(size > 0u); pem[size] = '\0';
-        fields[count++] = (solaris_config_field_t){.name = "tls", .value = {.kind = SOLARIS_CONFIG_BOOL, .value.boolean = 1}};
-        fields[count++] = text("servername", "localhost"); fields[count++] = text("ca-pem", pem);
+        solaris_test_view_text(&view, "tls", "true"); solaris_test_view_text(&view, "tls-server-name", "localhost");
+        CHECK(solaris_tls_context_create(budget, pem, size, &test.trust) == SOLARIS_OK);
     }
-    solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP, .value.map = {.fields = fields, .count = count}};
-    recovery_test_t test = {.worker = (unsigned int)atoi(argv[6])};
     solaris_error_t error;
-    solaris_status_t rc = solaris_registry_compile(registry, "vless", &view, &test.config, &error);
+    solaris_status_t rc = solaris_registry_compile(registry, "vless", &view.view, NULL, &test.config, &error);
     if (rc != SOLARIS_OK) fprintf(stderr, "compile status=%d\n", rc);
     CHECK(rc == SOLARIS_OK); solaris_registry_destroy(registry);
     CHECK(solaris_address_parse("127.0.0.1", (uint16_t)atoi(argv[2]), &test.target) == SOLARIS_OK);
@@ -127,5 +123,6 @@ int main(int argc, char **argv)
     solaris_test_event_wait(&test.done);
     CHECK(solaris_executor_quiesce(test.owner) == SOLARIS_OK && solaris_executor_destroy(test.owner) == SOLARIS_OK);
     solaris_test_event_destroy(&test.ready); solaris_test_event_destroy(&test.done);
+    solaris_tls_context_release(test.trust);
     CHECK(solaris_budget_used(budget) == 0u); solaris_budget_release(budget); return 0;
 }

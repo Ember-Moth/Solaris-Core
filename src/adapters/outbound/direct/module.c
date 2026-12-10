@@ -1,6 +1,5 @@
 #include "adapters/outbound/direct/internal.h"
 #include "contracts/module/module.h"
-#include "config/outbound/dialer.h"
 #include <string.h>
 
 static uint32_t capabilities(void *state)
@@ -44,26 +43,18 @@ solaris_status_t solaris_direct_outbound_init(solaris_direct_outbound_t *direct,
     return SOLARIS_OK;
 }
 
-static solaris_status_t compile_config(const solaris_config_view_t *view, solaris_budget_t *budget,
-                                        void **out, solaris_error_t *error)
+static solaris_status_t compile_config(const solaris_config_view_t *view, const solaris_config_sink_t *sink,
+                                        solaris_budget_t *budget, void **out)
 {
-    static const char *const fields[] = {SOLARIS_DIALER_CONFIG_FIELDS};
-    solaris_status_t rc = solaris_config_check_fields(view, fields, sizeof(fields) / sizeof(fields[0]), error);
-    if (rc != SOLARIS_OK) return rc;
-    solaris_dialer_config_t compiled;
-    rc = solaris_dialer_config_compile(view, &compiled, error);
-    if (rc != SOLARIS_OK) return rc;
-    solaris_dialer_config_t *config = solaris_memory_allocate(budget, sizeof(*config));
-    if (config == NULL) return SOLARIS_ENOMEM;
-    *config = compiled; *out = config;
-    return SOLARIS_OK;
+    (void)budget; *out = NULL; /* no fields: dialer policy comes from services->dialer */
+    return solaris_config_check_fields(view, NULL, 0u, sink);
 }
 static solaris_status_t create_instance(const void *config, const solaris_module_services_t *services,
                                          void **state, solaris_outbound_t **out, solaris_error_t *error)
 {
-    (void)error;
+    (void)config; (void)error;
     solaris_dialer_options_t options;
-    solaris_status_t rc = solaris_dialer_config_apply(config, &services->dialer, &options);
+    solaris_status_t rc = solaris_dialer_options_normalize(&services->dialer, &options);
     if (rc != SOLARIS_OK) return rc;
     solaris_direct_outbound_t *direct = solaris_memory_allocate(solaris_executor_budget(services->owner), sizeof(*direct));
     if (direct == NULL) return SOLARIS_ENOMEM;
@@ -74,7 +65,7 @@ static solaris_status_t create_instance(const void *config, const solaris_module
     return SOLARIS_OK;
 }
 const solaris_outbound_module_t solaris_direct_module = {
-    .name = "direct",
+    .name = "direct", .builtin = "DIRECT", .address = 0, .udp_default = 1,
     .capabilities = SOLARIS_OUTBOUND_STREAM | SOLARIS_OUTBOUND_DATAGRAM | SOLARIS_OUTBOUND_STREAM_DOMAIN |
                     SOLARIS_OUTBOUND_DATAGRAM_MULTI | SOLARIS_OUTBOUND_HALF_CLOSE | SOLARIS_OUTBOUND_LOCAL_RESOLUTION,
     .compile = compile_config, .free_config = solaris_memory_free,

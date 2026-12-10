@@ -36,11 +36,11 @@ solaris_status_t solaris_block_outbound_init(solaris_block_outbound_t *block, so
     return SOLARIS_OK;
 }
 
-static solaris_status_t compile_config(const solaris_config_view_t *view, solaris_budget_t *budget,
-                                        void **out, solaris_error_t *error)
+static solaris_status_t compile_config(const solaris_config_view_t *view, const solaris_config_sink_t *sink,
+                                        solaris_budget_t *budget, void **out)
 {
-    (void)budget; (void)out;
-    return solaris_config_check_fields(view, NULL, 0u, error);
+    (void)budget; *out = NULL;
+    return solaris_config_check_fields(view, NULL, 0u, sink);
 }
 static solaris_status_t create_instance(const void *config, const solaris_module_services_t *services,
                                          void **state, solaris_outbound_t **out, solaris_error_t *error)
@@ -53,9 +53,8 @@ static solaris_status_t create_instance(const void *config, const solaris_module
     *state = block; *out = &block->outbound;
     return SOLARIS_OK;
 }
-static const char *const aliases[] = {"reject"};
 const solaris_outbound_module_t solaris_block_module = {
-    .name = "block", .aliases = aliases, .alias_count = 1u,
+    .name = "reject", .builtin = "REJECT", .address = 0, .udp_default = 1,
     .capabilities = SOLARIS_OUTBOUND_STREAM | SOLARIS_OUTBOUND_DATAGRAM |
                     SOLARIS_OUTBOUND_STREAM_DOMAIN | SOLARIS_OUTBOUND_DATAGRAM_DOMAIN,
     .compile = compile_config, .free_config = solaris_memory_free,

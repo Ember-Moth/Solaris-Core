@@ -442,10 +442,10 @@ static void create_modules(void *context, solaris_status_t status)
     solaris_module_config_t *config;
     solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP};
     solaris_module_services_t services = {.owner = f->owner};
-    CHECK(solaris_registry_compile(registry, "direct", &view, &config, NULL) == SOLARIS_OK);
+    CHECK(solaris_registry_compile(registry, "direct", &view, NULL, &config, NULL) == SOLARIS_OK);
     CHECK(solaris_module_create(config, &services, NULL, NULL, &f->direct, NULL) == SOLARIS_OK);
     solaris_module_config_release(config);
-    CHECK(solaris_registry_compile(registry, "block", &view, &config, NULL) == SOLARIS_OK);
+    CHECK(solaris_registry_compile(registry, "reject", &view, NULL, &config, NULL) == SOLARIS_OK);
     CHECK(solaris_module_create(config, &services, NULL, NULL, &f->block, NULL) == SOLARIS_OK);
     solaris_module_config_release(config);
     solaris_registry_destroy(registry);

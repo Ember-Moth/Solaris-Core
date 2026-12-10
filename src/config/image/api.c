@@ -90,6 +90,8 @@ static solaris_status_t compile(cfg_context_t *c, const void *bytes, size_t leng
 static solaris_status_t finish(cfg_context_t *c, solaris_status_t rc, solaris_config_t **out,
                                solaris_diagnostics_t **diagnostics, solaris_error_t *error) {
     cfg_arena_clear(&c->ast);
+    solaris_registry_destroy(c->registry);
+    c->registry = NULL;
     if (rc == SOLARIS_OK) {
         *out = c->image;
         c->image = NULL;

@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
-enum { MODULE_LIMIT = 256, NAME_LIMIT = 127, ALIAS_LIMIT = 32 };
+enum { MODULE_LIMIT = 256, NAME_LIMIT = 127 };
 struct solaris_registry {
     solaris_budget_t *budget;
     size_t count;
@@ -44,15 +44,10 @@ static solaris_status_t registry_error(solaris_error_t *error, solaris_status_t 
     (void)snprintf(message, sizeof(message), "%s: %s", reason, name == NULL ? "(null)" : name);
     return solaris_error_set(error, status, 0, message);
 }
-static const char *module_name(const solaris_outbound_module_t *module, size_t index)
-{
-    return index == 0u ? module->name : module->aliases[index - 1u];
-}
 static size_t find_index(const solaris_registry_t *registry, const char *name)
 {
     for (size_t i = 0; i < registry->count; ++i)
-        for (size_t j = 0; j <= registry->modules[i]->alias_count; ++j)
-            if (strcmp(module_name(registry->modules[i], j), name) == 0) return i;
+        if (strcmp(registry->modules[i]->name, name) == 0) return i;
     return registry->count;
 }
 static solaris_status_t visit(const solaris_registry_t *registry, size_t index,
@@ -87,24 +82,17 @@ solaris_status_t solaris_registry_create(const solaris_outbound_module_t *const 
     /* Validate names before any cross-descriptor lookup. */
     for (size_t i = 0; i < count; ++i) {
         const solaris_outbound_module_t *m = modules[i];
-        if (m == NULL || !valid_name(m->name) || m->alias_count > ALIAS_LIMIT ||
-            m->dependency_count > MODULE_LIMIT || (m->alias_count != 0u && m->aliases == NULL) ||
+        if (m == NULL || !valid_name(m->name) || m->dependency_count > MODULE_LIMIT ||
             (m->dependency_count != 0u && m->dependencies == NULL) || m->compile == NULL ||
-            m->free_config == NULL || m->create == NULL || m->retire == NULL || m->destroy == NULL)
+            m->free_config == NULL || m->create == NULL || m->retire == NULL || m->destroy == NULL ||
+            (m->builtin != NULL && m->builtin[0] == '\0') || (m->builtin != NULL && m->address != 0))
             return registry_error(error, SOLARIS_EINVAL, "invalid module descriptor", m == NULL ? NULL : m->name);
         for (size_t j = 0; j < m->dependency_count; ++j)
             if (!valid_name(m->dependencies[j]))
                 return registry_error(error, SOLARIS_EINVAL, "invalid dependency name", m->name);
-        for (size_t j = 0; j <= m->alias_count; ++j) {
-            const char *name = module_name(m, j);
-            if (!valid_name(name)) return registry_error(error, SOLARIS_EINVAL, "invalid module name or alias", m->name);
-            for (size_t k = 0; k <= i; ++k) {
-                size_t limit = k == i ? j : modules[k]->alias_count + 1u;
-                for (size_t n = 0; n < limit; ++n)
-                    if (strcmp(name, module_name(modules[k], n)) == 0)
-                        return registry_error(error, SOLARIS_EINVAL, "duplicate module name or alias", name);
-            }
-        }
+        for (size_t k = 0; k < i; ++k)
+            if (strcmp(m->name, modules[k]->name) == 0)
+                return registry_error(error, SOLARIS_EINVAL, "duplicate module name", m->name);
     }
     solaris_registry_t *registry = solaris_memory_allocate(budget, sizeof(*registry) + count * sizeof(*modules));
     if (registry == NULL) return solaris_error_set(error, SOLARIS_ENOMEM, 0, NULL);
@@ -121,6 +109,10 @@ solaris_status_t solaris_registry_create(const solaris_outbound_module_t *const 
 
 void solaris_registry_destroy(solaris_registry_t *registry) { solaris_memory_free(registry); }
 size_t solaris_registry_count(const solaris_registry_t *registry) { return registry == NULL ? 0u : registry->count; }
+const solaris_outbound_module_t *solaris_registry_at(const solaris_registry_t *registry, size_t index)
+{
+    return registry == NULL || index >= registry->count ? NULL : registry->modules[index];
+}
 const solaris_outbound_module_t *solaris_registry_find(const solaris_registry_t *registry, const char *name)
 {
     if (registry == NULL || name == NULL) return NULL;
@@ -128,13 +120,36 @@ const solaris_outbound_module_t *solaris_registry_find(const solaris_registry_t 
     return index == registry->count ? NULL : registry->modules[index];
 }
 
+typedef struct first_error {
+    const solaris_config_sink_t *next;
+    solaris_error_t *error;
+    unsigned count;
+    solaris_status_t status;
+} first_error_t;
+static void collect_error(void *context, uint32_t line, uint32_t column, const char *field,
+                          solaris_status_t status, const char *message)
+{
+    first_error_t *first = context;
+    if (first->count++ == 0u) {
+        first->status = status;
+        if (first->error != NULL) {
+            char text[SOLARIS_ERROR_MESSAGE_CAPACITY];
+            (void)snprintf(text, sizeof(text), "%s at %u:%u: %s", field == NULL ? "config" : field, line, column, message);
+            (void)solaris_error_set(first->error, status, 0, text);
+        }
+    }
+    if (first->next != NULL && first->next->report != NULL)
+        first->next->report(first->next->context, line, column, field, status, message);
+}
 solaris_status_t solaris_registry_compile(const solaris_registry_t *registry, const char *name,
                                            const solaris_config_view_t *view,
+                                           const solaris_config_sink_t *sink,
                                            solaris_module_config_t **out, solaris_error_t *error)
 {
     if (out == NULL) return solaris_error_set(error, SOLARIS_EINVAL, 0, "config output is required");
     *out = NULL;
-    if (registry == NULL || name == NULL || view == NULL)
+    if (registry == NULL || name == NULL || view == NULL || view->kind != SOLARIS_CONFIG_MAP ||
+        (view->value.map.count != 0u && view->value.map.fields == NULL))
         return solaris_error_set(error, SOLARIS_EINVAL, 0, "invalid config input");
     const solaris_outbound_module_t *module = solaris_registry_find(registry, name);
     if (module == NULL) return registry_error(error, SOLARIS_ENOTSUP, "module is unknown or disabled", name);
@@ -142,7 +157,10 @@ solaris_status_t solaris_registry_compile(const solaris_registry_t *registry, co
     if (config == NULL) return solaris_error_set(error, SOLARIS_ENOMEM, 0, NULL);
     atomic_init(&config->references, 1u); config->module = module; config->payload = NULL;
     solaris_error_set(error, SOLARIS_OK, 0, NULL);
-    solaris_status_t rc = module->compile(view, registry->budget, &config->payload, error);
+    first_error_t first = {.next = sink, .error = error};
+    solaris_config_sink_t collector = {&first, collect_error};
+    solaris_status_t rc = module->compile(view, &collector, registry->budget, &config->payload);
+    if (rc == SOLARIS_OK && first.count != 0u) rc = first.status; /* an unreported-as-failed error still fails */
     if (rc != SOLARIS_OK) {
         module->free_config(config->payload);
         solaris_memory_free(config);
@@ -162,6 +180,11 @@ void solaris_module_config_release(solaris_module_config_t *config)
         config->module->free_config(config->payload);
         solaris_memory_free(config);
     }
+}
+uint32_t solaris_module_config_requirements(const solaris_module_config_t *config)
+{
+    return config != NULL && config->module->requirements != NULL ?
+        config->module->requirements(config->payload) : 0u;
 }
 static void retire_instance(void *context)
 {

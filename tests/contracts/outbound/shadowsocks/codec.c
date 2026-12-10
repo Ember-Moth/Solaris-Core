@@ -4,6 +4,7 @@
 #include "codec/address/socks.h"
 #include "runtime/engine/internal.h"
 #include "support/runtime/event.h"
+#include "support/outbound/view.h"
 #include <openssl/base64.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -217,148 +218,83 @@ static void config_tests(solaris_budget_t *budget)
 {
     solaris_registry_t *registry;
     CHECK(solaris_builtin_registry_create(budget, &registry, NULL) == SOLARIS_OK);
-    solaris_config_field_t fields[] = {
-        {.name = "server", .value = {.kind = SOLARIS_CONFIG_STRING, .value.string = {"127.0.0.1", 9u}}},
-        {.name = "port", .value = {.kind = SOLARIS_CONFIG_INTEGER, .value.integer = 443}},
-        {.name = "cipher", .value = {.kind = SOLARIS_CONFIG_STRING, .value.string = {"aes-128-gcm", 11u}}},
-        {.name = "password", .value = {.kind = SOLARIS_CONFIG_STRING, .value.string = {"secret", 6u}}},
-        {.name = "udp-over-tcp", .value = {.kind = SOLARIS_CONFIG_BOOL, .value.boolean = 1}}
-    };
-    solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP, .value.map = {fields, sizeof(fields) / sizeof(fields[0])}};
-    solaris_module_config_t *compiled;
-    CHECK(solaris_registry_compile(registry, "ss", &view, &compiled, NULL) == SOLARIS_OK);
+    solaris_test_view_t view; solaris_test_view_init(&view);
+    solaris_test_view_text(&view, "server", "127.0.0.1"); solaris_test_view_text(&view, "port", "443");
+    solaris_test_view_text(&view, "encrypt-method", "aes-128-gcm"); solaris_test_view_text(&view, "password", "secret");
+    solaris_test_view_text(&view, "udp-over-tcp", "true"); solaris_test_view_text(&view, "udp-over-tcp-version", "2");
+    solaris_module_config_t *compiled; solaris_error_t error;
+    CHECK(solaris_registry_compile(registry, "ss", &view.view, NULL, &compiled, NULL) == SOLARIS_OK);
+    CHECK(solaris_module_config_requirements(compiled) == SOLARIS_MODULE_REQUIRES_REPLAY);
     solaris_module_config_release(compiled);
-    fields[4].value.kind = SOLARIS_CONFIG_INTEGER; fields[4].value.value.integer = 1;
-    CHECK(solaris_registry_compile(registry, "ss", &view, &compiled, NULL) == SOLARIS_EINVAL && compiled == NULL);
-    fields[4].value.kind = SOLARIS_CONFIG_BOOL; fields[4].value.value.boolean = 0;
-    CHECK(solaris_registry_compile(registry, "ss", &view, &compiled, NULL) == SOLARIS_OK);
+    view.view.value.map.count = 5u; /* UoT v1 / implicit version is refused, not guessed */
+    CHECK(solaris_registry_compile(registry, "ss", &view.view, NULL, &compiled, &error) == SOLARIS_ENOTSUP && compiled == NULL);
+    CHECK(strstr(error.message, "udp-over-tcp-version at 6:8") != NULL);
+    view.fields[4].value.value.string.data = "1"; view.fields[4].value.value.string.length = 1u;
+    CHECK(solaris_registry_compile(registry, "ss", &view.view, NULL, &compiled, &error) == SOLARIS_EINVAL && compiled == NULL);
+    CHECK(strstr(error.message, "udp-over-tcp at 6:8") != NULL);
+    view.fields[4].value.value.string.data = "false"; view.fields[4].value.value.string.length = 5u;
+    CHECK(solaris_registry_compile(registry, "ss", &view.view, NULL, &compiled, NULL) == SOLARIS_OK);
     solaris_module_config_release(compiled);
-    fields[4].name = "unknown-udp";
-    CHECK(solaris_registry_compile(registry, "ss", &view, &compiled, NULL) == SOLARIS_EINVAL && compiled == NULL);
-    view.value.map.count = 2u;
-    CHECK(solaris_registry_compile(registry, "ss", &view, &compiled, NULL) == SOLARIS_EINVAL && compiled == NULL);
+    view.fields[4].name = "plugin"; /* stream plugins are not node fields */
+    CHECK(solaris_registry_compile(registry, "ss", &view.view, NULL, &compiled, &error) == SOLARIS_ENOTSUP && compiled == NULL);
+    CHECK(strstr(error.message, "unknown-field at 6:1") != NULL);
+    view.fields[3].value.value.string.data = "SECRET-CREDENTIAL"; view.fields[3].value.value.string.length = 17u;
+    view.fields[2].value.value.string.data = "2022-blake3-aes-128-gcm"; view.fields[2].value.value.string.length = 23u;
+    view.view.value.map.count = 4u;
+    CHECK(solaris_registry_compile(registry, "ss", &view.view, NULL, &compiled, &error) == SOLARIS_EINVAL && compiled == NULL);
+    CHECK(strstr(error.message, "password at 5:8") != NULL && !strstr(error.message, "SECRET"));
+    view.fields[2].value.value.string.data = "rc4-md5"; view.fields[2].value.value.string.length = 7u;
+    CHECK(solaris_registry_compile(registry, "ss", &view.view, NULL, &compiled, &error) == SOLARIS_EINVAL && compiled == NULL);
+    CHECK(strstr(error.message, "encrypt-method at 4:8") != NULL);
+    view.view.value.map.count = 2u;
+    CHECK(solaris_registry_compile(registry, "ss", &view.view, NULL, &compiled, NULL) == SOLARIS_EINVAL && compiled == NULL);
     solaris_registry_destroy(registry);
 }
-typedef struct plugin_case {
+typedef struct create_case {
     solaris_executor_t *owner;
     solaris_module_config_t *configs[2];
-    solaris_stream_plugin_provider_t provider;
+    solaris_replay_store_t *replay;
     solaris_test_event_t ready;
-    unsigned int creates, opens, retires, destroys, closes;
-    int reject;
-} plugin_case_t;
-typedef struct plugin_state {
-    plugin_case_t *test;
-    solaris_scope_t *scope;
-    solaris_deferred_t release;
-    int retired;
-} plugin_state_t;
-static solaris_status_t plugin_open(void *context, solaris_executor_t *owner,
-    const solaris_dialer_options_t *options, const solaris_address_t *peer,
-    const solaris_stream_callbacks_t *callbacks, void *user, solaris_stream_t **out)
+} create_case_t;
+static void create_worker(void *context, solaris_status_t status)
 {
-    plugin_state_t *state = context;
-    (void)options; (void)callbacks; (void)user;
-    CHECK(owner == state->test->owner && peer->port == 443u && !state->retired);
-    state->test->opens++; *out = NULL; return SOLARIS_ENOTSUP;
-}
-static void plugin_release(void *context)
-{ plugin_state_t *state = context; solaris_scope_release(state->scope); }
-static void plugin_retire(void *context)
-{
-    plugin_state_t *state = context; CHECK(!state->retired); state->retired = 1;
-    state->test->retires++; state->release.run = plugin_release; state->release.context = state;
-    CHECK(solaris_executor_defer(state->test->owner, &state->release) == SOLARIS_OK);
-}
-static void plugin_destroy(void *context)
-{
-    plugin_state_t *state = context; CHECK(state->retired);
-    state->test->destroys++; solaris_memory_free(state);
-}
-static solaris_status_t plugin_create(void *context, const solaris_stream_plugin_request_t *request,
-    solaris_stream_plugin_binding_t *out, solaris_error_t *error)
-{
-    (void)error; plugin_case_t *test = context; test->creates++;
-    CHECK(strcmp(request->name, "fixture") == 0 && strcmp(request->options, "opaque=value") == 0);
-    CHECK(request->owner == test->owner && request->scope != NULL && request->server.port == 443u);
-    if (test->reject) return SOLARIS_ENOTSUP;
-    plugin_state_t *state = solaris_memory_allocate(solaris_executor_budget(test->owner), sizeof(*state));
-    CHECK(state != NULL); memset(state, 0, sizeof(*state)); state->test = test; state->scope = request->scope;
-    solaris_scope_retain(state->scope);
-    *out = (solaris_stream_plugin_binding_t){.carrier = {.context = state, .open = plugin_open},
-        .state = state, .retire = plugin_retire, .destroy = plugin_destroy};
-    return SOLARIS_OK;
-}
-static void unexpected_stream(void *context, solaris_stream_t *stream, solaris_status_t status)
-{ (void)context; (void)stream; (void)status; CHECK(0); }
-static void unexpected_data(void *context, solaris_stream_t *stream, const solaris_buffer_t *buffer)
-{ (void)context; (void)stream; (void)buffer; CHECK(0); }
-static void unexpected_packet(void *context, solaris_datagram_t *packet, solaris_status_t status)
-{ (void)context; (void)packet; (void)status; CHECK(0); }
-static void unexpected_payload(void *context, solaris_datagram_t *packet, const solaris_address_t *source, const solaris_buffer_t *buffer)
-{ (void)context; (void)packet; (void)source; (void)buffer; CHECK(0); }
-static void plugin_closed(void *context) { ((plugin_case_t *)context)->closes++; }
-static void plugin_worker(void *context, solaris_status_t status)
-{
-    plugin_case_t *test = context; CHECK(status == SOLARIS_OK);
+    create_case_t *test = context; CHECK(status == SOLARIS_OK);
     solaris_module_services_t services = {.owner = test->owner};
     solaris_module_instance_t *instance = NULL;
-    CHECK(solaris_module_create(test->configs[0], &services, plugin_closed, test, &instance, NULL) == SOLARIS_ENOTSUP && instance == NULL);
-    test->provider = (solaris_stream_plugin_provider_t){.context = test, .create = plugin_create};
-    services.stream_plugin = &test->provider; test->reject = 1;
-    CHECK(solaris_module_create(test->configs[0], &services, plugin_closed, test, &instance, NULL) == SOLARIS_ENOTSUP && instance == NULL);
-    test->reject = 0;
+    /* Legacy AEAD keys need the persistent replay store the runtime provides. */
+    CHECK(solaris_module_create(test->configs[0], &services, NULL, NULL, &instance, NULL) == SOLARIS_EINVAL && instance == NULL);
+    services.replay = test->replay;
     for (unsigned int uot = 0u; uot < 2u; ++uot) {
-        CHECK(solaris_module_create(test->configs[uot], &services, plugin_closed, test, &instance, NULL) == SOLARIS_OK);
-        solaris_outbound_t *outbound = solaris_module_outbound(instance); uint32_t caps;
-        CHECK(solaris_outbound_capabilities(outbound, &caps) == SOLARIS_OK);
-        CHECK(((caps & SOLARIS_OUTBOUND_DATAGRAM) != 0u) == (uot != 0u));
-        solaris_address_t target; CHECK(solaris_address_parse("example.com", 80u, &target) == SOLARIS_OK);
-        solaris_stream_callbacks_t callbacks = {.on_open = unexpected_stream, .on_close = unexpected_stream, .on_data = unexpected_data};
-        solaris_stream_t *stream = NULL;
-        CHECK(solaris_outbound_open_stream(outbound, &target, &callbacks, test, &stream) == SOLARIS_ENOTSUP && stream == NULL);
-        unsigned int opens = test->opens;
-        solaris_datagram_callbacks_t udp_callbacks = {.on_open = unexpected_packet, .on_close = unexpected_packet, .on_packet = unexpected_payload};
-        solaris_datagram_t *datagram = NULL;
-        CHECK(solaris_outbound_open_datagram(outbound, SOLARIS_ADDRESS_IPV4, &udp_callbacks, test, &datagram) == SOLARIS_ENOTSUP && datagram == NULL);
-        CHECK(test->opens == opens + uot);
-        CHECK(solaris_module_retire(instance) == SOLARIS_OK);
+        CHECK(solaris_module_create(test->configs[uot], &services, NULL, NULL, &instance, NULL) == SOLARIS_OK);
+        uint32_t caps; CHECK(solaris_outbound_capabilities(solaris_module_outbound(instance), &caps) == SOLARIS_OK);
+        CHECK((caps & SOLARIS_OUTBOUND_STREAM) && (caps & SOLARIS_OUTBOUND_DATAGRAM));
         CHECK(solaris_module_retire(instance) == SOLARIS_OK);
     }
     solaris_test_event_signal(&test->ready);
 }
-static void plugin_tests(solaris_budget_t *budget)
+static void create_tests(solaris_budget_t *budget)
 {
-    solaris_config_field_t fields[] = {
-        {.name = "server", .value = {.kind = SOLARIS_CONFIG_STRING, .value.string = {"127.0.0.1", 9u}}},
-        {.name = "port", .value = {.kind = SOLARIS_CONFIG_INTEGER, .value.integer = 443}},
-        {.name = "cipher", .value = {.kind = SOLARIS_CONFIG_STRING, .value.string = {"2022-blake3-chacha20-poly1305", 29u}}},
-        {.name = "password", .value = {.kind = SOLARIS_CONFIG_STRING, .value.string = {"SUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUk=", 44u}}},
-        {.name = "plugin", .value = {.kind = SOLARIS_CONFIG_STRING, .value.string = {"fixture", 7u}}},
-        {.name = "plugin-opts", .value = {.kind = SOLARIS_CONFIG_STRING, .value.string = {"opaque=value", 12u}}},
-        {.name = "udp-over-tcp", .value = {.kind = SOLARIS_CONFIG_BOOL}}
-    };
-    solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP, .value.map = {fields, 7u}};
     solaris_registry_t *registry; CHECK(solaris_builtin_registry_create(budget, &registry, NULL) == SOLARIS_OK);
-    plugin_case_t test = {0};
+    create_case_t test = {0};
     for (unsigned int i = 0u; i < 2u; ++i) {
-        fields[6].value.value.boolean = (int)i;
-        CHECK(solaris_registry_compile(registry, "ss", &view, &test.configs[i], NULL) == SOLARIS_OK);
+        solaris_test_view_t view; solaris_test_view_init(&view);
+        solaris_test_view_text(&view, "server", "127.0.0.1"); solaris_test_view_text(&view, "port", "443");
+        solaris_test_view_text(&view, "encrypt-method", "aes-256-gcm"); solaris_test_view_text(&view, "password", "secret");
+        if (i) { solaris_test_view_text(&view, "udp-over-tcp", "true"); solaris_test_view_text(&view, "udp-over-tcp-version", "2"); }
+        CHECK(solaris_registry_compile(registry, "ss", &view.view, NULL, &test.configs[i], NULL) == SOLARIS_OK);
     }
-    fields[4].value.value.string.length = 0u;
-    solaris_module_config_t *invalid;
-    CHECK(solaris_registry_compile(registry, "ss", &view, &invalid, NULL) == SOLARIS_EINVAL && invalid == NULL);
     solaris_registry_destroy(registry);
     solaris_engine_options_t options; solaris_engine_options_init(&options); options.io_workers = 1u;
     solaris_engine_t *engine; CHECK(solaris_engine_create(&options, NULL, &engine, NULL) == SOLARIS_OK);
     uint64_t operation; CHECK(solaris_engine_start(engine, &operation, NULL) == SOLARIS_OK);
     CHECK(solaris_engine_flush(engine, 5000u, NULL) == SOLARIS_OK);
+    CHECK(solaris_replay_create(budget, 32u, 0u, NULL, NULL, &test.replay) == SOLARIS_OK);
     test.owner = solaris_runtime_executor(engine, 0u); CHECK(solaris_test_event_init(&test.ready, 0u) == 0);
-    CHECK(solaris_executor_post(test.owner, plugin_worker, &test) == SOLARIS_OK); solaris_test_event_wait(&test.ready);
+    CHECK(solaris_executor_post(test.owner, create_worker, &test) == SOLARIS_OK); solaris_test_event_wait(&test.ready);
     CHECK(solaris_engine_stop(engine, &operation, NULL) == SOLARIS_OK);
     CHECK(solaris_engine_flush(engine, 5000u, NULL) == SOLARIS_OK);
-    CHECK(test.creates == 3u && test.opens == 3u && test.retires == 2u && test.destroys == 2u && test.closes == 2u);
     CHECK(solaris_engine_destroy(engine, NULL) == SOLARIS_OK); solaris_test_event_destroy(&test.ready);
+    solaris_replay_release(test.replay);
     for (unsigned int i = 0u; i < 2u; ++i) solaris_module_config_release(test.configs[i]);
 }
 int main(int argc, char **argv)
@@ -366,7 +302,7 @@ int main(int argc, char **argv)
     CHECK(argc == 2);
     solaris_budget_t *budget; CHECK(solaris_budget_create(8u * 1024u * 1024u, NULL, &budget) == SOLARIS_OK);
     config_tests(budget);
-    plugin_tests(budget);
+    create_tests(budget);
     replay_test(budget);
     packet_tests(argv[1], budget);
     request_tests(argv[1], budget);

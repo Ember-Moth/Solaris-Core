@@ -3,6 +3,7 @@
 #include "adapters/outbound/vless/datagram.h"
 #include "codec/address/vmess.h"
 #include "contracts/module/module.h"
+#include "support/outbound/view.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -134,29 +135,34 @@ static void udp443(environment_t *env)
     }
     solaris_buffer_release(plain);
 }
-static solaris_config_field_t field(const char *name, const char *value)
-{ solaris_config_field_t f = {.name = name, .value = {.kind = SOLARIS_CONFIG_STRING}}; f.value.value.string.data = value; f.value.value.string.length = strlen(value); return f; }
+static void set(solaris_test_view_t *view, size_t index, const char *name, const char *value)
+{ view->fields[index].name = name; view->fields[index].value.value.string.data = value; view->fields[index].value.value.string.length = strlen(value); }
 static void configurations(environment_t *env, const char *root)
 {
     char encryption[256]; size_t size = load(root, "encryption.txt", (uint8_t *)encryption, sizeof(encryption) - 1u); encryption[size] = '\0';
     solaris_registry_t *registry; CHECK(solaris_builtin_registry_create(env->budget, &registry, NULL) == SOLARIS_OK);
-    solaris_config_field_t fields[] = {field("server", "127.0.0.1"), {.name = "port", .value = {.kind = SOLARIS_CONFIG_INTEGER, .value.integer = 1234}},
-        field("uuid", "00010203-0405-0607-0809-0a0b0c0d0e0f"), field("flow", "xtls-rprx-vision"), field("encryption", "none")};
-    solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP, .value.map = {.fields = fields, .count = 5u}};
-    solaris_module_config_t *config = NULL;
-    CHECK(solaris_registry_compile(registry, "vless", &view, &config, NULL) != SOLARIS_OK && config == NULL);
-    fields[4] = field("encryption", encryption);
-    CHECK(solaris_registry_compile(registry, "vless", &view, &config, NULL) == SOLARIS_OK); solaris_module_config_release(config);
-    fields[3] = field("flow", "xtls-rprx-vision-udp443");
-    CHECK(solaris_registry_compile(registry, "vless", &view, &config, NULL) == SOLARIS_OK); solaris_module_config_release(config);
-    fields[3] = field("flow", "xtls-rprx-unknown"); config = NULL;
-    CHECK(solaris_registry_compile(registry, "vless", &view, &config, NULL) != SOLARIS_OK && config == NULL);
-    fields[3] = field("flow", ""); fields[4] = field("encryption", "none");
-    CHECK(solaris_registry_compile(registry, "vless", &view, &config, NULL) == SOLARIS_OK); solaris_module_config_release(config);
-    fields[3].name = "unknown-flow";
-    CHECK(solaris_registry_compile(registry, "vless", &view, &config, NULL) != SOLARIS_OK && config == NULL);
-    view.value.map.count = 2u;
-    CHECK(solaris_registry_compile(registry, "vless", &view, &config, NULL) != SOLARIS_OK && config == NULL);
+    solaris_test_view_t view; solaris_test_view_init(&view);
+    solaris_test_view_text(&view, "server", "127.0.0.1"); solaris_test_view_text(&view, "port", "1234");
+    solaris_test_view_text(&view, "uuid", "00010203-0405-0607-0809-0a0b0c0d0e0f");
+    solaris_test_view_text(&view, "flow", "xtls-rprx-vision"); solaris_test_view_text(&view, "encryption", "none");
+    solaris_module_config_t *config = NULL; solaris_error_t error;
+    /* Vision needs TLS or VLESS encryption; "none" is no encryption. */
+    CHECK(solaris_registry_compile(registry, "vless", &view.view, NULL, &config, &error) == SOLARIS_EINVAL && config == NULL);
+    CHECK(strstr(error.message, "flow at 5:8") != NULL);
+    set(&view, 4u, "encryption", encryption);
+    CHECK(solaris_registry_compile(registry, "vless", &view.view, NULL, &config, NULL) == SOLARIS_OK);
+    CHECK(solaris_module_config_requirements(config) == 0u); solaris_module_config_release(config);
+    set(&view, 3u, "flow", "xtls-rprx-vision-udp443");
+    CHECK(solaris_registry_compile(registry, "vless", &view.view, NULL, &config, NULL) == SOLARIS_OK); solaris_module_config_release(config);
+    set(&view, 3u, "flow", "xtls-rprx-unknown"); config = NULL;
+    CHECK(solaris_registry_compile(registry, "vless", &view.view, NULL, &config, NULL) == SOLARIS_ENOTSUP && config == NULL);
+    set(&view, 3u, "flow", ""); set(&view, 4u, "encryption", "none");
+    CHECK(solaris_registry_compile(registry, "vless", &view.view, NULL, &config, NULL) == SOLARIS_OK); solaris_module_config_release(config);
+    view.fields[3].name = "unknown-flow";
+    CHECK(solaris_registry_compile(registry, "vless", &view.view, NULL, &config, NULL) == SOLARIS_ENOTSUP && config == NULL);
+    view.view.value.map.count = 2u; /* missing uuid */
+    CHECK(solaris_registry_compile(registry, "vless", &view.view, NULL, &config, &error) == SOLARIS_EINVAL && config == NULL);
+    CHECK(strstr(error.message, "uuid at 1:1") != NULL);
     solaris_registry_destroy(registry);
 }
 int main(int argc, char **argv)

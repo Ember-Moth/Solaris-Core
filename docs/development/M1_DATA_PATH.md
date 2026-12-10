@@ -14,17 +14,17 @@ VLESS 家族的目标包含裸 VLESS、VLESS encryption、`xtls-rprx-vision` 和
 
 [模块契约](../../src/contracts/module/module.h) 定义冻结 registry、不可变配置与 owner 实例。`modules/builtin.json` 同时枚举源码、依赖、构建开关和 descriptor；CMake 从该清单生成显式 descriptor 引用，不使用 constructor 自注册。`SOLARIS_ENABLE_DIRECT`、`SOLARIS_ENABLE_BLOCK` 默认开启，可分别关闭；禁用模块不进入 archive 或 registry。
 
-registry 发布前检查规范名/别名冲突、缺失依赖和依赖环。descriptor 及其字符串具有进程寿命，registry 复制模块指针数组。配置编译按名称或别名查找模块，未知或已禁用类型返回 ENOTSUP；`reject` 是 Block 的别名。
+registry 发布前检查重名、非法名、缺失依赖和依赖环。descriptor 及其字符串具有进程寿命，registry 复制模块指针数组。descriptor 名就是 Solaris Conf 协议词（`direct`、`reject`、`socks5`、`ss`、`vless`、`anytls`），没有别名；目录名保持 `block`、`shadowsocks` 等实现名。配置编译按协议词查找模块，未知或已禁用类型返回同一条 ENOTSUP。
 
-[配置视图](../../src/contracts/module/config.h) 是借用的类型化 map/string/integer 等数据，不依赖 YAML 库。模块编译复制需要保留的数据，检查重复/未知字段、类型和范围，诊断保留字段名与行列。外层配置编译器将来负责节点名称、type 和引用图；当前模块视图只包含模块配置，不代表已经支持 YAML。
+[配置视图](../../src/contracts/module/config.h) 是借用的 map，每项是带源位置的字符串，不依赖解析器类型。模块 compile 在离线编译时运行一次，是字段名、默认值、范围与跨字段规则的唯一来源：用共享 helper 解析十进制整数、`true/false` 与有界文本，检查重复/未知字段，并把每个错误连同字段名与位置报给诊断接收器（静态文本，不回显值）。外层编译器负责节点名称、type、`udp-relay`、`network`、位置参数与引用图。
 
-Direct 通过共享 helper 编译 `bind-address`、`bind-port`、`open-timeout-ms`、`pending-bytes`、`pending-requests`、`read-chunk-size`。绑定地址必须是数值地址；端口需与地址一起提供。未配置的字段继承注入 dialer 设置，socket preparation/context 保留在宿主服务中，不能由配置覆盖。
+Direct 与 Reject 没有节点字段。本地绑定、打开超时、pending 字节/请求与读块大小都是 `services->dialer` 注入的宿主/运行时策略，所有模块统一规范化使用；socket preparation/context 同样保留在宿主服务中，不能由节点配置覆盖。
 
 配置可以跨 worker retain/release。工厂只在 owner 上创建实例，不联网；实例 scope 在显式 retire 或 engine stop 时关闭 admission，排空实例资源后销毁。部分编译/构造失败会回收已分配内容，拒绝构造不会触发用户 on_close。已返回通道有独立寿命；模块如需让通道使用配置，必须为通道持有相应引用。
 
 固定 plan 可在 owner 上调用 `solaris_module_retain/release` 持有实例，防止 engine stop 先销毁实例、再收到 association 的释放。持有引用只延长对象寿命，retire 仍会关闭新 I/O admission；正常配置退休应等固定 plan 释放后再 retire 实例。
 
-`module_contract` 验证自定义 descriptor、别名与依赖错误、输入修改/registry 销毁后的配置寿命、双 worker 构造、异步资源退休、重复 retire、失败分配和预算归零。静态 archive 与最终测试可执行文件分别检查 descriptor 的存在/裁剪，Direct/Block 对端测试全部经过 registry 工厂。
+`module_contract` 验证自定义 descriptor、重名/保留节点/依赖错误、多条字段诊断的位置与状态、十进制/布尔解析、输入修改/registry 销毁后的配置寿命、双 worker 构造、异步资源退休、重复 retire、失败分配和预算归零。静态 archive 与最终测试可执行文件分别检查 descriptor 的存在/裁剪，Direct/Block 对端测试全部经过 registry 工厂。
 
 ## 执行与停止
 
@@ -95,7 +95,7 @@ open、DNS 和 idle 分别使用 deadline，open/解析结果还检查绝对时�
 
 `transport/stream/filter.h` 将记录编解码与 stream 的队列、deadline、scope、暂停和关闭分开。codec 不创建网络对象；接收区由 codec 声明上限，输入不足暂停解码并等待下一片，错误或未完成记录的 EOF 明确失败。write 的成功完成在下层实际 write 完成之后，取消排空所有已接纳回调。
 
-VLESS 配置字段为 `server`、`port`、`uuid`、公共 dialer 字段，以及可选 `tls`/`servername`/`ca-pem`、`encryption`。目前支持基础 TCP 与 Single XUDP，均可用 plain、普通 TLS 或 encryption、十六进制 UUID；支持下述 Vision 组合；REALITY 未接入。open 成功表示 carrier 和请求 preface 已写出，基础 VLESS 本身没有独立的鉴权确认，不能把它当作远端目标已连通。后续数据和单次测速才能检验往返路径。
+VLESS 配置字段为 `server`、`port`、`uuid`，以及可选 `tls`、`tls-server-name`、`encryption`、`flow`、`packet-encoding`（仅 `xudp`）；TLS 信任由 prepare 统一注入。目前支持基础 TCP 与 Single XUDP，均可用 plain、普通 TLS 或 encryption、十六进制 UUID；支持下述 Vision 组合；REALITY 未接入。open 成功表示 carrier 和请求 preface 已写出，基础 VLESS 本身没有独立的鉴权确认，不能把它当作远端目标已连通。后续数据和单次测速才能检验往返路径。
 
 线格式参考 [Project X VLESS 协议](https://xtls.github.io/development/protocols/vless.html)，独立对端固定为 [sing-box v1.12.12](https://github.com/SagerNet/sing-box/tree/v1.12.12)。依赖和对端版本集中记录在 `dependencies/lock.json`。
 
@@ -123,9 +123,9 @@ VLESS `flow` 接受空值、`xtls-rprx-vision` 和 `xtls-rprx-vision-udp443`。�
 
 ## Shadowsocks
 
-`shadowsocks`（别名 `ss`）配置采用 `server`、`port`、`cipher`、`password`、可选布尔字段 `udp-over-tcp` 和公共 dialer 字段。当前支持三种 AEAD 2017 方法（AES-128/256-GCM、ChaCha20-IETF-Poly1305）、两种 SS2022 BLAKE3/AES-GCM 方法和 `2022-blake3-chacha20-poly1305`。2022 password 必须是精确 16/32 字节的 base64 PSK；AES 可使用 `identityPSK:...:userPSK`，最多 8 个身份密钥，TCP/原生 UDP 均生成 SIP023 EIH。ChaCha 不接受身份链，UDP 使用 XChaCha20-Poly1305。超长密钥不做哈希兼容，TLS 配置拒绝。
+`ss`（实现目录 `shadowsocks/`）配置采用 `server`、`port`、`encrypt-method`、`password`、可选布尔字段 `udp-over-tcp`，启用 UoT 时必须同时给出 `udp-over-tcp-version=2`。当前支持三种 AEAD 2017 方法（AES-128/256-GCM、ChaCha20-IETF-Poly1305）、两种 SS2022 BLAKE3/AES-GCM 方法和 `2022-blake3-chacha20-poly1305`。2022 password 必须是精确 16/32 字节的 base64 PSK；AES 可使用 `identityPSK:...:userPSK`，最多 8 个身份密钥，TCP/原生 UDP 均生成 SIP023 EIH。ChaCha 不接受身份链，UDP 使用 XChaCha20-Poly1305。超长密钥不做哈希兼容，TLS 配置拒绝。
 
-`plugin` / `plugin-opts` 预留 [中立 stream plugin provider](../../src/contracts/io/plugin.h)，本轮没有内置插件或外部进程启动器。缺少注入 provider 的实例创建返回 ENOTSUP；binding 必须提供 carrier、retire 和 destroy，并通过 scope 持有异步资源。插件模式只支持 stream 或 UoT，原生 UDP 明确拒绝，不能绕过插件直接联网。
+[中立 stream plugin provider](../../src/contracts/io/plugin.h) 只是预留接口：SS 不接受 `plugin` / `plugin-opts` 节点字段，也没有内置插件或外部进程启动器。
 
 TCP 复用 record filter。2022 preface 将 salt、固定头、含非零随机 padding 的可变头合并为一次下层写入；响应校验 type、30 秒时间差和请求 salt。AEAD 2017 单记录上限 16,383，2022 为 65,535；空 payload 的鉴权记录也会被消费，未完整的 header/record EOF 明确失败。与 VLESS 一样，open 只说明请求已写出，不能替代往返连通性验证。
 
@@ -161,7 +161,7 @@ UoT payload 协议上限为 65,535 字节，队列配置仍可限制单次接纳
 
 子流取消后，尚未开始的 DATA 从队列移除；已开始的分包必须完成当前帧，再发送全关闭标记。已接纳 write 恰好完成一次，scope 保留到 carrier 的迟到完成。session 故障关闭所有子流，不自动重放数据。模块退休停止新 admission、立即回收空闲 session，活动子流排空后再关闭 carrier；engine stop 则取消全部 scope。AnyTLS 按配置周期清理过期空闲 session，并保留最新的 min-idle-session 数量；两次检查之间仍可复用空闲 session。共享 pool 未启用周期检查时，选择 session 才即时检查空闲截止时间。
 
-`anytls` 配置要求 `server`、`port`、`password`、`tls: true`、`ca-pem` 和 identity，支持公共 dialer 字段、`idle-session-timeout-ms`（默认 60,000，范围 1–3,600,000）、`idle-session-check-interval-ms`（默认 30,000，同范围）、`min-idle-session`（默认 0，不超过 session-limit）和 `session-limit`（默认 64，范围 1–1,024）。客户端声明 v2，未收到 ServerSettings 时按 v1 处理；收到 v2 或更高版本声明后使用 v2 能力，不因未来版本号直接拒绝；TLS 信任与身份校验沿用共用 transport。当前子流单次 write 最大 512 KiB，再按 65,535 字节的 PSH 帧分段；队列限制可以进一步降低接纳上限。
+`anytls` 配置要求 `server`、`port`、`password`，始终使用 TLS（身份为 `tls-server-name` 或 server，信任由 prepare 注入），支持 `idle-session-timeout-ms`（默认 30,000，范围 1–3,600,000）、`idle-session-check-interval-ms`（默认 30,000，同范围）和 `min-idle-session`（默认 0，范围 0–64）；每节点会话上限固定为 64。客户端声明 v2，未收到 ServerSettings 时按 v1 处理；收到 v2 或更高版本声明后使用 v2 能力，不因未来版本号直接拒绝；TLS 信任与身份校验沿用共用 transport。当前子流单次 write 最大 512 KiB，再按 65,535 字节的 PSH 帧分段；队列限制可以进一步降低接纳上限。
 
 已协商 v2 的 session 上，TCP open 等待请求写入和成功 SYNACK；v1 不等待不存在的 SYNACK。SYNACK 错误关闭该子流；复用 session 的 SYNACK 超时会移除整个失效 session，且不重放应用数据。HeartRequest 返回 HeartResponse，不引入参考实现没有的主动心跳。UoT 的目的地址还在应用 preface 内，对端读取该 preface 后才可能确认，所以其 carrier open 只等待请求写入，后续错误仍传播到 datagram。AnyTLS FIN 是整个子流关闭，不发布 HALF_CLOSE 能力，shutdown_write 返回 ENOTSUP；不能把它伪装成 TCP 半关闭。
 
@@ -207,7 +207,7 @@ HTTPS 使用 URL identity 和显式 CA，TLS 模块关闭时拒绝 HTTPS、保�
 ## SOCKS5 outbound
 
 `adapters/outbound/socks5/` 独立持有配置、握手 codec、TCP wrapper 与 UDP ASSOCIATE 生命周期。
-配置为 `server`、`port`、公共 dialer 字段及成对提供的 `username`/`password`（每项 1–255 字节）。
+配置为 `server`、`port` 及成对提供的 `username`/`password`（每项 1–255 字节）。
 无凭据时只提供 no-auth，有凭据时只提供用户名密码认证，拒绝服务端降级到其他 method。
 支持 CONNECT/UDP ASSOCIATE、IPv4/IPv6/domain；不支持 BIND、UDP FRAG、TLS 配置或认证方法扩展。
 

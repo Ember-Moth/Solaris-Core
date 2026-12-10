@@ -1,3 +1,4 @@
+#include "support/outbound/view.h"
 #include "contracts/module/module.h"
 #include "support/runtime/event.h"
 #include <stdatomic.h>
@@ -209,17 +210,16 @@ static void start(void *context, solaris_status_t status)
     solaris_test_event_signal(&env->ready);
 }
 static void cancel(void *context, solaris_status_t status) { environment_t *env = context; CHECK(status == SOLARIS_OK && solaris_stream_close(env->stream) == SOLARIS_OK); }
-static solaris_config_field_t field(const char *name, const char *text)
-{ solaris_config_field_t f = {.name = name, .value = {.kind = SOLARIS_CONFIG_STRING}}; f.value.value.string.data = text; f.value.value.string.length = strlen(text); return f; }
 static void run(int mode, int failure)
 {
     environment_t env = {.mode = mode, .failure = failure}; atomic_init(&env.opens, 0u); atomic_init(&env.closes, 0u); atomic_init(&env.clock, 0u);
     solaris_runtime_services_t services; solaris_runtime_services_init(&services); services.context = &env; services.allocate = allocate; services.now_ns = now_ns;
     CHECK(solaris_budget_create(4u * 1024u * 1024u, &services, &env.budget) == SOLARIS_OK && solaris_budget_create(4096u, NULL, &env.fixture_budget) == SOLARIS_OK);
     solaris_registry_t *registry; CHECK(solaris_builtin_registry_create(env.budget, &registry, NULL) == SOLARIS_OK);
-    solaris_config_field_t fields[] = {field("server", "127.0.0.1"), {.name = "port", .value = {.kind = SOLARIS_CONFIG_INTEGER, .value.integer = 1080}}, field("username", "solaris"), field("password", "password")};
-    solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP, .value.map = {fields, 4u}};
-    CHECK(solaris_registry_compile(registry, "socks5", &view, &env.config, NULL) == SOLARIS_OK); solaris_registry_destroy(registry);
+    solaris_test_view_t view; solaris_test_view_init(&view);
+    solaris_test_view_text(&view, "server", "127.0.0.1"); solaris_test_view_text(&view, "port", "1080");
+    solaris_test_view_text(&view, "username", "solaris"); solaris_test_view_text(&view, "password", "password");
+    CHECK(solaris_registry_compile(registry, "socks5", &view.view, NULL, &env.config, NULL) == SOLARIS_OK); solaris_registry_destroy(registry);
     solaris_test_event_t *events[] = {&env.ready, &env.pending, &env.cancelled, &env.complete};
     for (size_t i = 0u; i < 4u; ++i) CHECK(solaris_test_event_init(events[i], 0u) == 0);
     solaris_executor_options_t options = {.id = 0u, .queue_capacity = 2u, .resource_limit = 64u, .budget = env.budget, .services = &services};

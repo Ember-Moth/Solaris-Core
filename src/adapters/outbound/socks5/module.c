@@ -1,5 +1,4 @@
 #include "adapters/outbound/socks5/internal.h"
-#include "config/outbound/dialer.h"
 #include "contracts/module/module.h"
 #include <string.h>
 
@@ -7,7 +6,6 @@ enum { SOCKS5_CAPABILITIES = SOLARIS_OUTBOUND_STREAM | SOLARIS_OUTBOUND_STREAM_D
     SOLARIS_OUTBOUND_DATAGRAM | SOLARIS_OUTBOUND_DATAGRAM_MULTI | SOLARIS_OUTBOUND_DATAGRAM_DOMAIN };
 typedef struct socks5_config {
     solaris_address_t server;
-    solaris_dialer_config_t dialer;
     solaris_socks5_credentials_t credentials;
 } socks5_config_t;
 typedef struct socks5_outbound {
@@ -36,27 +34,33 @@ static solaris_status_t open_datagram(void *state, uint32_t family,
 }
 static void retire(void *state) { ((socks5_outbound_t *)state)->retired = 1; }
 static const solaris_outbound_ops_t operations = {capabilities, open_stream, open_datagram, retire};
-static solaris_status_t compile(const solaris_config_view_t *view, solaris_budget_t *budget, void **out, solaris_error_t *error)
+static solaris_status_t compile(const solaris_config_view_t *view, const solaris_config_sink_t *sink,
+                                solaris_budget_t *budget, void **out)
 {
-    static const char *const fields[] = {"server", "port", "username", "password", SOLARIS_DIALER_CONFIG_FIELDS};
-    solaris_status_t rc = solaris_config_check_fields(view, fields, sizeof(fields) / sizeof(fields[0]), error);
-    if (rc != SOLARIS_OK) return rc;
+    static const char *const fields[] = {"server", "port", "username", "password"};
+    solaris_status_t rc = solaris_config_check_fields(view, fields, sizeof(fields) / sizeof(fields[0]), sink);
     socks5_config_t *config = solaris_memory_allocate(budget, sizeof(*config)); if (config == NULL) return SOLARIS_ENOMEM;
     memset(config, 0, sizeof(*config)); *out = config;
-    char server[256]; uint64_t port;
-    rc = solaris_config_string(view, "server", 1, server, sizeof(server), error); if (rc != SOLARIS_OK) return rc;
-    if (solaris_config_get(view, "port") == NULL) return solaris_config_error(view, "port", "required field is missing", error);
-    rc = solaris_config_uint(view, "port", 1080u, 1u, 65535u, &port, error); if (rc != SOLARIS_OK) return rc;
-    if (solaris_address_parse(server, (uint16_t)port, &config->server) != SOLARIS_OK) return solaris_config_error(view, "server", "invalid address", error);
-    rc = solaris_config_string(view, "username", 0, (char *)config->credentials.username, sizeof(config->credentials.username), error);
-    if (rc != SOLARIS_OK) return rc;
-    rc = solaris_config_string(view, "password", 0, (char *)config->credentials.password, sizeof(config->credentials.password), error);
-    if (rc != SOLARIS_OK) return rc;
+    char server[256]; uint64_t port = 0u;
+    rc = solaris_config_first(rc, solaris_config_string(view, "server", SOLARIS_CONFIG_REQUIRED, server, sizeof(server), sink));
+    if (solaris_config_get(view, "port") == NULL)
+        rc = solaris_config_first(rc, solaris_config_fail(sink, view, "port", SOLARIS_EINVAL, "required field is missing"));
+    else rc = solaris_config_first(rc, solaris_config_uint(view, "port", 1080u, 1u, 65535u, &port, sink));
+    if (rc == SOLARIS_OK && solaris_address_parse(server, (uint16_t)port, &config->server) != SOLARIS_OK)
+        rc = solaris_config_fail(sink, solaris_config_get(view, "server"), "server", SOLARIS_EINVAL, "invalid address");
+    solaris_status_t user = solaris_config_string(view, "username", 0u, (char *)config->credentials.username,
+        sizeof(config->credentials.username), sink);
+    solaris_status_t password = solaris_config_string(view, "password", 0u, (char *)config->credentials.password,
+        sizeof(config->credentials.password), sink);
+    rc = solaris_config_first(solaris_config_first(rc, user), password);
+    if (user != SOLARIS_OK || password != SOLARIS_OK) return rc;
     config->credentials.username_length = (uint8_t)strlen((const char *)config->credentials.username);
     config->credentials.password_length = (uint8_t)strlen((const char *)config->credentials.password);
     if ((config->credentials.username_length == 0u) != (config->credentials.password_length == 0u))
-        return solaris_config_error(view, config->credentials.username_length == 0u ? "username" : "password", "username and password must both be provided", error);
-    return solaris_dialer_config_compile(view, &config->dialer, error);
+        rc = solaris_config_first(rc, solaris_config_fail(sink, view,
+            config->credentials.username_length == 0u ? "username" : "password", SOLARIS_EINVAL,
+            "username and password must both be provided"));
+    return rc;
 }
 static void free_config(void *state)
 { if (state != NULL) { solaris_socks5_clear(state, sizeof(socks5_config_t)); solaris_memory_free(state); } }
@@ -66,12 +70,13 @@ static solaris_status_t create(const void *compiled, const solaris_module_servic
     (void)error; const socks5_config_t *config = compiled;
     socks5_outbound_t *node = solaris_memory_allocate(solaris_executor_budget(services->owner), sizeof(*node)); if (node == NULL) return SOLARIS_ENOMEM;
     memset(node, 0, sizeof(*node)); *state = node;
-    solaris_status_t rc = solaris_dialer_config_apply(&config->dialer, &services->dialer, &node->dialer); if (rc != SOLARIS_OK) return rc;
+    solaris_status_t rc = solaris_dialer_options_normalize(&services->dialer, &node->dialer); if (rc != SOLARIS_OK) return rc;
     node->dialer.lookup_view.role = SOLARIS_DNS_PROXY_SERVER;
     node->server = config->server; node->credentials = config->credentials; node->carrier = services->carrier;
     node->outbound = (solaris_outbound_t){&operations, node, services->owner}; *out = &node->outbound; return SOLARIS_OK;
 }
 static void destroy(void *state) { solaris_socks5_clear(state, sizeof(socks5_outbound_t)); solaris_memory_free(state); }
 const solaris_outbound_module_t solaris_socks5_module = {
-    "socks5", NULL, 0u, NULL, 0u, SOCKS5_CAPABILITIES, compile, free_config, create, retire, destroy
+    .name = "socks5", .address = 1, .udp_default = 0, .capabilities = SOCKS5_CAPABILITIES,
+    .compile = compile, .free_config = free_config, .create = create, .retire = retire, .destroy = destroy
 };

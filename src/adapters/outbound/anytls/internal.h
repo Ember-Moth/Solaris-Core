@@ -1,9 +1,18 @@
 #ifndef SOLARIS_ANYTLS_INTERNAL_H
 #define SOLARIS_ANYTLS_INTERNAL_H
 #include "transport/session/pool.h"
+#include "config/outbound/proxy.h"
 #include "contracts/runtime/crypto.h"
 #include "contracts/runtime/diagnostic.h"
 #define SOLARIS_ANYTLS_POLICY_ROWS 32u
+/* Sessions per node are fixed; min-idle-session is bounded by it. */
+#define SOLARIS_ANYTLS_SESSION_LIMIT 64u
+/* Compiled node configuration (immutable, shared; password kept only as hash). */
+typedef struct solaris_anytls_config {
+    solaris_proxy_config_t proxy;
+    uint8_t password_hash[32];
+    uint64_t idle_ms, idle_check_ms, min_idle;
+} solaris_anytls_config_t;
 #define SOLARIS_ANYTLS_POLICY_PARTS 16u
 typedef struct solaris_anytls_range { uint16_t low, high; int check; } solaris_anytls_range_t;
 typedef struct solaris_anytls_policy {

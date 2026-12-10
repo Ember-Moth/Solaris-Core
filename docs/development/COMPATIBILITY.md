@@ -9,7 +9,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | 共享/静态安装包与 `Solaris::core` | 已实现；macOS arm64 全模块共享/静态独立 C/C++ 与纯 C 消费，x86_64 基础共享包经 Rosetta 运行 | M0-04 / G-BUILD |
 | 多个 engine 内 I/O workers | 已实现 1–32 配置，双 worker 本机验证 | M1-01 / G-WORKER |
 | stream/datagram、buffer/scope、Direct/Block | 内部接口已实现，双栈受控对端验证 | M1-02/M1-04 / G-LIFE |
-| 模块 registry/配置工厂 | 内部接口已实现；离线 `.conf` 可生成模块私有 view，双 worker 配置/plan 交接已验证；每 worker 运行时 bundle、宿主 trust 注入、失败整批回收与延后退休已接入 | M1-03 / M2-03 |
+| 模块 registry/配置工厂 | 内部接口已实现；离线 `.conf` 编译时由各模块 compile 一次性生成节点配置并带行列号诊断，image 持有配置；prepare 只创建一个共享 TLS 信任对象并按 image 配置建实例；双 worker 配置/plan 交接、每 worker 运行时 bundle、失败整批回收与延后退休已接入 | M1-03 / M2-03 |
 | 单 datagram 多目的复用、空包/真实 source | Direct socket 路径已验证 | M1-02/M1-04 / G-UDP 子项 |
 | UDP association、目的映射/reply endpoint 服务 | 已实现；命名空间隔离、固定 worker/plan、双栈/域名、deadline/关闭本机验证；映射模式可查询 | M1-05 / G-UDP 基础子集 |
 | DNAT/Fake-IP 回复恢复、公网 NAT/设备行为 | 尚未实现/验证，不从本地端口复用推导 | M3 / G-UDP/G-DEVICE |
