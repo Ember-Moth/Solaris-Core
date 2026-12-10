@@ -4,10 +4,9 @@
 #include "transport/socket/socket.h"
 #include "transport/tls/tls.h"
 
-/* HTTPS is a resolver-view transport served by the DoH client, never by a
- * one-shot exchange. TLS here is the one-shot DoT form used by tests. */
-enum { SOLARIS_DNS_TRANSPORT_UDP = 1, SOLARIS_DNS_TRANSPORT_TCP = 2, SOLARIS_DNS_TRANSPORT_TLS = 3,
-       SOLARIS_DNS_TRANSPORT_HTTPS = 4 };
+/* One-shot exchange transports. TLS is the unpooled DoT form used by tests;
+ * resolver upstreams use the transport modules (contracts/dns/transport.h). */
+enum { SOLARIS_DNS_TRANSPORT_UDP = 1, SOLARIS_DNS_TRANSPORT_TCP = 2, SOLARIS_DNS_TRANSPORT_TLS = 3 };
 typedef struct solaris_dns_exchange solaris_dns_exchange_t;
 typedef struct solaris_dns_exchange_options {
     solaris_address_t upstream; /* numeric, nonzero port; never OS resolution */

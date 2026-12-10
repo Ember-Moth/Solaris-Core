@@ -91,34 +91,19 @@ static char *domain_name(cfg_context_t *c, uint32_t kind, const char *text);
  * status and sets *message, or SOLARIS_OK. Names never trigger DNS here. */
 static solaris_status_t parse_upstream(cfg_context_t *c, const char *text, solaris_dns_upstream_t *out,
                                        const char **message) {
-    const char *host = text;
-    uint16_t port = 53;
-    out->transport = SOLARIS_DNS_TRANSPORT_UDP;
-    if (!strncmp(host, "udp://", 6))
-        host += 6;
-    else if (!strncmp(host, "tcp://", 6)) {
-        host += 6;
-        out->transport = SOLARIS_DNS_TRANSPORT_TCP;
-    } else if (!strncmp(host, "tls://", 6)) {
-        host += 6;
-        port = 853;
-        out->transport = SOLARIS_DNS_TRANSPORT_TLS;
-        if (!SOLARIS_HAS_DNS_DOT) {
-            *message = "DNS-over-TLS is disabled in this build";
-            return SOLARIS_ENOTSUP;
-        }
-    } else if (!strncmp(host, "https://", 8)) {
-        host += 8;
-        port = 443;
-        out->transport = SOLARIS_DNS_TRANSPORT_HTTPS;
-        if (!SOLARIS_HAS_DNS_DOH) {
-            *message = "DNS-over-HTTPS is disabled in this build";
-            return SOLARIS_ENOTSUP;
-        }
-    } else if (strstr(host, "://")) {
-        *message = "unsupported DNS upstream scheme";
+    /* The scheme names a registered transport module; its flags decide which
+     * of path, server-name, method and egress the URI may carry. */
+    const char *host = text, *separator = strstr(text, "://");
+    out->transport = separator ? solaris_dns_transport_find(text, (size_t)(separator - text))
+                               : solaris_dns_transport_find("udp", 3);
+    if (!out->transport) {
+        *message = "DNS upstream scheme is unknown or its transport module is disabled in this build";
         return SOLARIS_ENOTSUP;
     }
+    if (separator)
+        host = separator + 3;
+    uint32_t flags = out->transport->flags;
+    uint16_t port = out->transport->default_port;
     if (strchr(host, '#') || strchr(host, '@') || strchr(host, '%') || strchr(host, ' ')) {
         *message = "DNS upstream URI must not contain userinfo, fragment, percent-encoding or spaces";
         return SOLARIS_EINVAL;
@@ -127,17 +112,12 @@ static solaris_status_t parse_upstream(cfg_context_t *c, const char *text, solar
     size_t size = query ? (size_t)(query - host) : strlen(host);
     char address[64];
     const char *path = memchr(host, '/', size);
-    if (path && out->transport == SOLARIS_DNS_TRANSPORT_HTTPS) {
+    if (path && (flags & SOLARIS_DNS_HTTP)) {
         size_t length = (size_t)(host + size - path);
         if (length > 1024) {
-            *message = "DNS-over-HTTPS path exceeds 1024 bytes";
+            *message = "DNS upstream path exceeds 1024 bytes";
             return SOLARIS_EINVAL;
         }
-        for (size_t i = 0; i < length; ++i)
-            if (path[i] <= 0x20 || path[i] >= 0x7f || path[i] == '"' || path[i] == '\\') {
-                *message = "DNS-over-HTTPS path requires printable ASCII without quotes";
-                return SOLARIS_EINVAL;
-            }
         out->path = cfg_string(&c->image->arena, path, length);
         if (!out->path) {
             *message = "configuration memory budget exhausted";
@@ -146,7 +126,7 @@ static solaris_status_t parse_upstream(cfg_context_t *c, const char *text, solar
         size = (size_t)(path - host);
     }
     if (!size || memchr(host, '/', size)) {
-        *message = "DNS upstream requires a numeric address; only https:// accepts a path";
+        *message = "DNS upstream requires a numeric address; this scheme accepts no path";
         return SOLARIS_EINVAL;
     }
     const char *authority_end = host + size;
@@ -191,7 +171,6 @@ static solaris_status_t parse_upstream(cfg_context_t *c, const char *text, solar
         return out->address.scope_id ? SOLARIS_EINVAL : SOLARIS_ENOTSUP;
     }
     int egress_seen = 0, name_seen = 0, method_seen = 0;
-    int secure = out->transport == SOLARIS_DNS_TRANSPORT_TLS || out->transport == SOLARIS_DNS_TRANSPORT_HTTPS;
     for (const char *p = query ? query + 1 : NULL; p;) {
         const char *amp = strchr(p, '&'), *end = amp ? amp : p + strlen(p), *eq = memchr(p, '=', (size_t)(end - p));
         if (!eq || eq == p || eq + 1 == end) {
@@ -199,7 +178,7 @@ static solaris_status_t parse_upstream(cfg_context_t *c, const char *text, solar
             return SOLARIS_EINVAL;
         }
         size_t key = (size_t)(eq - p), length = (size_t)(end - eq - 1);
-        if (secure && key == 11 && !memcmp(p, "server-name", 11)) {
+        if ((flags & SOLARIS_DNS_IDENTITY) && key == 11 && !memcmp(p, "server-name", 11)) {
             char name[256];
             solaris_address_t literal;
             if (name_seen++ || length >= sizeof(name)) {
@@ -217,17 +196,17 @@ static solaris_status_t parse_upstream(cfg_context_t *c, const char *text, solar
                 *message = "DNS upstream server-name requires a DNS name or an unscoped IP literal";
                 return SOLARIS_EINVAL;
             }
-        } else if (out->transport == SOLARIS_DNS_TRANSPORT_HTTPS && key == 6 && !memcmp(p, "method", 6)) {
+        } else if ((flags & SOLARIS_DNS_HTTP) && key == 6 && !memcmp(p, "method", 6)) {
             if (method_seen++) {
                 *message = "duplicate DNS upstream parameter";
                 return SOLARIS_EINVAL;
             }
             if (length == 4 && !memcmp(eq + 1, "post", 4))
-                out->https_method = SOLARIS_DNS_HTTPS_POST;
+                out->method = SOLARIS_DNS_HTTPS_POST;
             else if (length == 3 && !memcmp(eq + 1, "get", 3))
-                out->https_method = SOLARIS_DNS_HTTPS_GET;
+                out->method = SOLARIS_DNS_HTTPS_GET;
             else {
-                *message = "DNS-over-HTTPS method must be post or get";
+                *message = "DNS upstream method must be post or get";
                 return SOLARIS_EINVAL;
             }
         } else if (key == 6 && !memcmp(p, "egress", 6)) {
@@ -255,11 +234,11 @@ static solaris_status_t parse_upstream(cfg_context_t *c, const char *text, solar
         }
         p = amp ? amp + 1 : NULL;
     }
-    if (out->egress_id && out->transport == SOLARIS_DNS_TRANSPORT_UDP) {
-        *message = "UDP DNS upstreams cannot use a proxy egress; use tcp://, tls:// or https://";
+    if (out->egress_id && !(flags & SOLARIS_DNS_CARRIER)) {
+        *message = "this DNS upstream transport cannot use a proxy egress (it does not run over a stream)";
         return SOLARIS_ENOTSUP;
     }
-    if (secure && !out->server_name) {
+    if ((flags & SOLARIS_DNS_IDENTITY) && !out->server_name) {
         /* The numeric address itself is the TLS identity unless named. */
         out->server_name = cfg_string(&c->image->arena, address, strlen(address));
         if (!out->server_name) {
@@ -267,9 +246,7 @@ static solaris_status_t parse_upstream(cfg_context_t *c, const char *text, solar
             return SOLARIS_ENOMEM;
         }
     }
-    if (out->transport == SOLARIS_DNS_TRANSPORT_HTTPS && !out->path)
-        out->path = "/dns-query";
-    return SOLARIS_OK;
+    return out->transport->compile ? out->transport->compile(out, message) : SOLARIS_OK;
 }
 static size_t upstream_list(cfg_context_t *c, cfg_node_t *first, size_t count, const char *base,
                             const solaris_dns_upstream_t **out, cfg_node_t **sources) {

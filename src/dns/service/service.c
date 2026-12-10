@@ -1,27 +1,20 @@
 #include "dns/service/internal.h"
-#include "solaris_builtin_modules.h"
-#if SOLARIS_HAS_DNS_DOT
-#include "dns/dot/client.h"
-#endif
-#if SOLARIS_HAS_DNS_DOH
-#include "dns/doh/client.h"
-#endif
 #include <assert.h>
+#include <stdio.h>
 #include <string.h>
 #include <uv.h>
 
 typedef struct dns_group dns_group_t;
-#define DNS_ENCRYPTED (SOLARIS_HAS_DNS_DOT || SOLARIS_HAS_DNS_DOH)
 #define DNS_CLIENT_LIMIT 64u
-/* A pooled encrypted upstream client, owned by the service owner. Its key is
- * transport, endpoint, identity/path, trust object, egress target and current
+/* A transport module client, owned by the service owner. Its key is the
+ * module, endpoint, identity/path, trust object, egress target and current
  * member, resolver and network revisions; any change creates a new client and
  * the superseded one closes as soon as its in-flight queries are gone. */
 typedef struct dns_client dns_client_t;
 struct dns_client {
     dns_client_t *next;
     solaris_dns_service_t *service;
-    uint32_t transport;
+    const solaris_dns_transport_module_t *module;
     solaris_address_t address;
     char server_name[254], path[1025];
     const solaris_tls_context_t *trust;
@@ -59,12 +52,11 @@ struct dns_group {
     const solaris_dns_role_options_t *servers; /* Inside view. */
     const solaris_dns_wire_t *query;
     const solaris_dns_wire_t *response, *fallback;
-    solaris_dns_egress_lease_t egress; /* Held until the exchange using it is gone. */
-    void *secure_query;          /* DoT/DoH query on secure_client. */
-    dns_client_t *secure_client;
+    solaris_dns_egress_lease_t egress; /* Until a client takes it or the attempt ends. */
+    void *request;                     /* Transport query on client. */
+    dns_client_t *client;
     solaris_dns_lookup_view_t identity;
     solaris_dns_cache_key_t key;
-    solaris_dns_exchange_t *exchange;
     dns_group_t *next;
     solaris_dns_request_t *waiters;
     size_t waiter_count, next_upstream;
@@ -463,13 +455,11 @@ static solaris_status_t fakeip(solaris_dns_request_t *r, solaris_dns_wire_t **re
         rc == SOLARIS_OK || rc == SOLARIS_ENOTSUP ? 0u : 2u, &record, rc == SOLARIS_OK ? 1u : 0u, &buffer);
     return rc == SOLARIS_OK ? parse_buffer(r->binding->service, buffer, response) : rc;
 }
-static void secure_cancel(dns_group_t *g);
 static void group_cancelled(void *context)
 {
     dns_group_t *g = context;
     if (!g->settled) { g->settled = 1; g->status = SOLARIS_ECANCELLED; }
-    if (g->exchange) (void)solaris_dns_exchange_cancel(g->exchange);
-    if (g->secure_query) secure_cancel(g);
+    if (g->request) (void)g->client->module->cancel(g->request);
 }
 static void group_settle(dns_group_t *g, solaris_status_t status)
 {
@@ -483,7 +473,7 @@ static void egress_release(dns_group_t *g)
 }
 static void group_done(void *context)
 {
-    dns_group_t *g = context; solaris_dns_service_t *s = g->service; assert(!g->exchange && !g->secure_query);
+    dns_group_t *g = context; solaris_dns_service_t *s = g->service; assert(!g->request);
     egress_release(g);
     uv_mutex_lock(&s->mutex);
     if (s->closing) g->status = SOLARIS_ECANCELLED;
@@ -531,13 +521,6 @@ static void group_answer(dns_group_t *g, solaris_status_t status, const solaris_
         solaris_executor_now_ns(g->scope.owner) < g->deadline) group_next(g);
     else group_finish(g, status);
 }
-static void exchanged(void *context, solaris_dns_exchange_t *exchange, const solaris_dns_exchange_result_t *result)
-{
-    dns_group_t *g = context; (void)exchange; g->exchange = NULL;
-    egress_release(g);
-    group_answer(g, result->status, result->response);
-}
-#if DNS_ENCRYPTED
 static void client_closed(void *context)
 {
     dns_client_t *c = context; solaris_dns_service_t *s = c->service;
@@ -550,132 +533,87 @@ static void client_closed(void *context)
 static void client_close(dns_client_t *c, solaris_status_t reason)
 {
     if (c->closing) return;
-    c->closing = 1;
-#if SOLARIS_HAS_DNS_DOT
-    if (c->transport == SOLARIS_DNS_TRANSPORT_TLS) (void)solaris_dot_client_close(c->client, reason);
-#endif
-#if SOLARIS_HAS_DNS_DOH
-    if (c->transport == SOLARIS_DNS_TRANSPORT_HTTPS) (void)solaris_doh_client_close(c->client, reason);
-#endif
+    c->closing = 1; (void)c->module->close(c->client, reason);
 }
-static int same_endpoint(const dns_client_t *c, const solaris_dns_upstream_t *u, uint64_t egress_id)
+static int same_endpoint(const dns_client_t *c, const dns_client_t *d)
 {
-    return c->transport == u->transport && solaris_address_equal(&c->address, &u->address) &&
-        c->egress_id == egress_id && !strcmp(c->server_name, u->server_name) &&
-        !strcmp(c->path, u->path ? u->path : "");
-}
-static int same_key(const dns_client_t *c, const solaris_dns_upstream_t *u, const solaris_tls_context_t *trust,
-    const solaris_dns_lookup_view_t *view)
-{
-    return !c->closing && same_endpoint(c, u, u->egress_id) && c->trust == trust &&
-        c->view.resolver_revision == view->resolver_revision && c->view.network_revision == view->network_revision &&
-        c->view.selection_revision == view->selection_revision;
+    return c->module == d->module && solaris_address_equal(&c->address, &d->address) && c->egress_id == d->egress_id &&
+        !strcmp(c->server_name, d->server_name) && !strcmp(c->path, d->path);
 }
 /* Older keys for the same endpoint never receive new queries; close them as
- * soon as their in-flight queries are gone. */
+ * soon as their in-flight queries are gone. New clients are linked at the
+ * head, so a newer key always precedes the client it superseded. */
 static void client_settle_idle(solaris_dns_service_t *s)
 {
-    /* New clients are linked at the head, so a newer key for the same
-     * endpoint always precedes the client it superseded. */
     for (dns_client_t *c = s->clients; c; c = c->next) {
         if (c->closing || c->active) continue;
         for (dns_client_t *d = s->clients; d != c; d = d->next)
-            if (!d->closing && c->transport == d->transport && solaris_address_equal(&c->address, &d->address) &&
-                c->egress_id == d->egress_id && !strcmp(c->server_name, d->server_name) && !strcmp(c->path, d->path)) {
-                client_close(c, SOLARIS_ECLOSED); break;
-            }
+            if (!d->closing && same_endpoint(c, d)) { client_close(c, SOLARIS_ECLOSED); break; }
     }
 }
-static solaris_status_t client_create(dns_group_t *g, const solaris_dns_upstream_t *u,
-    const solaris_dns_lookup_view_t *view, dns_client_t **out)
+static void client_key(dns_client_t *c, const dns_group_t *g, const solaris_dns_upstream_t *u,
+    const solaris_dns_lookup_view_t *view)
+{
+    memset(c, 0, sizeof(*c)); c->service = g->service; c->module = u->transport; c->address = u->address;
+    (void)snprintf(c->server_name, sizeof(c->server_name), "%s", u->server_name ? u->server_name : "");
+    (void)snprintf(c->path, sizeof(c->path), "%s", u->path ? u->path : "");
+    c->trust = u->server_name ? g->view->options.tls_trust : NULL; c->view = *view; c->egress_id = u->egress_id;
+}
+static dns_client_t *client_find(solaris_dns_service_t *s, const dns_client_t *key)
+{
+    for (dns_client_t *c = s->clients; c; c = c->next)
+        if (!c->closing && same_endpoint(c, key) && c->trust == key->trust &&
+            c->view.resolver_revision == key->view.resolver_revision &&
+            c->view.network_revision == key->view.network_revision &&
+            c->view.selection_revision == key->view.selection_revision) return c;
+    return NULL;
+}
+static solaris_status_t client_create(dns_group_t *g, const dns_client_t *key, dns_client_t **out)
 {
     solaris_dns_service_t *s = g->service; *out = NULL;
     if (s->client_count >= DNS_CLIENT_LIMIT)
-        for (dns_client_t *c = s->clients; c && s->client_count >= DNS_CLIENT_LIMIT; c = c->next)
+        for (dns_client_t *c = s->clients; c; c = c->next)
             if (!c->active && !c->closing) client_close(c, SOLARIS_ECLOSED);
     if (s->client_count >= DNS_CLIENT_LIMIT) return SOLARIS_EAGAIN;
     dns_client_t *c = solaris_memory_allocate(s->options.budget, sizeof(*c));
     if (!c) return SOLARIS_ENOMEM;
-    memset(c, 0, sizeof(*c)); c->service = s; c->transport = u->transport; c->address = u->address;
-    (void)snprintf(c->server_name, sizeof(c->server_name), "%s", u->server_name);
-    (void)snprintf(c->path, sizeof(c->path), "%s", u->path ? u->path : "");
-    c->trust = g->view->options.tls_trust; c->view = *view; c->egress_id = u->egress_id;
-    solaris_dialer_options_t dialer = s->options.dialer; dialer.parent_scope = NULL;
-    solaris_status_t rc = SOLARIS_ENOTSUP;
-#if SOLARIS_HAS_DNS_DOT
-    if (u->transport == SOLARIS_DNS_TRANSPORT_TLS) {
-        solaris_dot_options_t o; solaris_dot_options_init(&o);
-        o.peer = u->address; o.trust = g->view->options.tls_trust; o.identity = u->server_name; o.view = *view;
-        o.egress_id = u->egress_id; o.dialer = dialer; o.carrier = g->egress.factory;
-        o.parent_scope = &s->scope; o.on_close = client_closed; o.context = c;
-        rc = solaris_dot_client_create(s->options.owner, &o, (solaris_dot_client_t **)&c->client);
-    }
-#endif
-#if SOLARIS_HAS_DNS_DOH
-    if (u->transport == SOLARIS_DNS_TRANSPORT_HTTPS) {
-        solaris_doh_options_t o; solaris_doh_options_init(&o);
-        o.peer = u->address; o.trust = g->view->options.tls_trust; o.identity = u->server_name; o.path = u->path;
-        o.view = *view; o.egress_id = u->egress_id; o.dialer = dialer; o.carrier = g->egress.factory;
-        o.parent_scope = &s->scope; o.on_close = client_closed; o.context = c;
-        rc = solaris_doh_client_create(s->options.owner, &o, (solaris_doh_client_t **)&c->client);
-    }
-#endif
+    *c = *key;
+    solaris_dns_transport_options_t o = {.peer = c->address, .trust = (solaris_tls_context_t *)c->trust,
+        .identity = c->server_name[0] ? c->server_name : NULL, .path = c->path[0] ? c->path : NULL, .view = c->view,
+        .egress_id = c->egress_id, .dialer = s->options.dialer, .carrier = g->egress.factory,
+        .parent_scope = &s->scope, .on_close = client_closed, .context = c};
+    o.dialer.parent_scope = NULL;
+    solaris_status_t rc = c->module->create(s->options.owner, &o, &c->client);
     if (rc != SOLARIS_OK) { solaris_memory_free(c); return rc; }
-    /* The pooled client now owns the egress carrier for its whole lifetime. */
+    /* The client now owns the egress carrier for its whole lifetime. */
     c->egress = g->egress; memset(&g->egress, 0, sizeof(g->egress));
     c->next = s->clients; s->clients = c; s->client_count++;
     *out = c; return SOLARIS_OK;
 }
-static void secure_finished(dns_group_t *g, solaris_status_t status, const solaris_dns_wire_t *response)
+static void answered(void *context, solaris_status_t status, const solaris_dns_wire_t *response)
 {
-    dns_client_t *c = g->secure_client; g->secure_client = NULL; g->secure_query = NULL;
+    dns_group_t *g = context; dns_client_t *c = g->client;
+    g->client = NULL; g->request = NULL;
     assert(c && c->active); c->active--;
     client_settle_idle(g->service);
     group_answer(g, status, response);
 }
-#if SOLARIS_HAS_DNS_DOT
-static void dot_done(void *context, solaris_dot_query_t *query, const solaris_dot_result_t *result)
-{ (void)query; secure_finished(context, result->status, result->response); }
-#endif
-#if SOLARIS_HAS_DNS_DOH
-static void doh_done(void *context, solaris_doh_query_t *query, const solaris_doh_result_t *result)
-{ (void)query; secure_finished(context, result->status, result->response); }
-#endif
-static void secure_cancel(dns_group_t *g)
-{
-#if SOLARIS_HAS_DNS_DOT
-    if (g->secure_client->transport == SOLARIS_DNS_TRANSPORT_TLS) (void)solaris_dot_query_cancel(g->secure_query);
-#endif
-#if SOLARIS_HAS_DNS_DOH
-    if (g->secure_client->transport == SOLARIS_DNS_TRANSPORT_HTTPS) (void)solaris_doh_query_cancel(g->secure_query);
-#endif
-}
-static solaris_status_t secure_start(dns_group_t *g, const solaris_dns_upstream_t *u)
+static solaris_status_t transport_start(dns_group_t *g, const solaris_dns_upstream_t *u)
 {
     solaris_dns_service_t *s = g->service;
     /* The connection is role independent; its selection revision is the
      * egress group's current member, not the requesting flow's selection. */
     solaris_dns_lookup_view_t view = g->identity; view.selection_revision = g->egress.selection_revision;
-    dns_client_t *c = s->clients;
-    while (c && !same_key(c, u, g->view->options.tls_trust, &view)) c = c->next;
+    dns_client_t key; client_key(&key, g, u, &view);
+    dns_client_t *c = client_find(s, &key);
     solaris_status_t rc = SOLARIS_OK;
     if (c) egress_release(g); /* The existing client keeps its own carrier. */
-    else rc = client_create(g, u, &view, &c);
+    else rc = client_create(g, &key, &c);
     if (rc != SOLARIS_OK) return rc;
-#if SOLARIS_HAS_DNS_DOT
-    if (u->transport == SOLARIS_DNS_TRANSPORT_TLS) {
-        solaris_dot_query_options_t o = {.deadline_ns = g->deadline, .view = view, .parent_scope = &g->scope};
-        rc = solaris_dot_query_start(c->client, g->query, &o, dot_done, g, (solaris_dot_query_t **)&g->secure_query);
-    }
-#endif
-#if SOLARIS_HAS_DNS_DOH
-    if (u->transport == SOLARIS_DNS_TRANSPORT_HTTPS) {
-        solaris_doh_query_options_t o = {.method = u->https_method, .deadline_ns = g->deadline, .view = view,
-            .parent_scope = &g->scope};
-        rc = solaris_doh_query_start(c->client, g->query, &o, doh_done, g, (solaris_doh_query_t **)&g->secure_query);
-    }
-#endif
-    if (rc == SOLARIS_OK) { c->active++; g->secure_client = c; }
+    solaris_dns_transport_query_t o = {.method = u->method, .deadline_ns = g->deadline, .view = view,
+        .parent_scope = &g->scope};
+    rc = c->module->query(c->client, g->query, &o, answered, g, &g->request);
+    if (rc == SOLARIS_OK) { c->active++; g->client = c; }
     else client_settle_idle(s);
     return rc;
 }
@@ -684,13 +622,6 @@ static void clients_close(solaris_dns_service_t *s, uint64_t keep_network, solar
     for (dns_client_t *c = s->clients; c; c = c->next)
         if (!keep_network || c->view.network_revision != keep_network) client_close(c, reason);
 }
-#else
-static void secure_cancel(dns_group_t *g) { (void)g; }
-static solaris_status_t secure_start(dns_group_t *g, const solaris_dns_upstream_t *u)
-{ (void)g; (void)u; return SOLARIS_ENOTSUP; }
-static void clients_close(solaris_dns_service_t *s, uint64_t keep_network, solaris_status_t reason)
-{ (void)s; (void)keep_network; (void)reason; }
-#endif
 /* The role is the dependency level carried through the whole resolution:
  * proxy-server/bootstrap lookups must never reach an egress whose own server
  * name needs proxy-server lookups again, whatever the group selected now. */
@@ -716,16 +647,8 @@ static void group_next(dns_group_t *g)
     while (!g->settled && g->next_upstream < role->upstream_count) {
         const solaris_dns_upstream_t *u = &role->upstreams[g->next_upstream++]; g->upstream_id = u->id;
         status = acquire_egress(g, u);
-        if (status == SOLARIS_OK && (u->transport == SOLARIS_DNS_TRANSPORT_TLS || u->transport == SOLARIS_DNS_TRANSPORT_HTTPS)) {
-            status = secure_start(g, u);
-            if (status == SOLARIS_OK) return;
-            egress_release(g);
-        } else if (status == SOLARIS_OK) {
-            solaris_dns_exchange_options_t o; solaris_dns_exchange_options_init(&o);
-            o.upstream = u->address; o.transport = u->transport; o.deadline_ns = g->deadline; o.view = g->identity;
-            o.dialer = g->service->options.dialer; o.parent_scope = &g->scope; o.dialer.parent_scope = NULL;
-            o.carrier = g->egress.factory;
-            status = solaris_dns_exchange_start(g->scope.owner, g->query, &o, exchanged, g, &g->exchange);
+        if (status == SOLARIS_OK) {
+            status = transport_start(g, u);
             if (status == SOLARIS_OK) return;
             egress_release(g);
         }

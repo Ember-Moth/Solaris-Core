@@ -38,7 +38,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | REALITY/ShadowTLS/Restls/JLS/ECH/XHTTP/指纹等额外组合 | 生产出站/配置尚未接入；[五个 TLS 库补丁](TLS_BACKEND.md) 已实现，四种认证握手经独立对端验证；Vision 已在 M1-06d 验证 | M2-03/M5-02 / G-INTEROP |
 | Windows/Linux/OpenHarmony | M0 Windows/Linux CI 已通过；本批 Windows MinGW 32/64 位基础库与 C 宿主交叉链接通过，x64 DLL 仅导出 56 个公开 API；本批无 Windows/Linux 原生运行或远端 CI | M0-05/M5-03 / G-BUILD/G-DEVICE |
 | QUIC/Hysteria2/TUIC/DoQ/HTTP3 | 尚未实现 | M6-01 / G-INTEROP |
-| DNS-over-TLS / DNS-over-HTTPS（h2） | 已接入原生 `tls://`、`https://` 上游；独立 Python TLS 与 Go HTTP/2 对端、`.conf` → SDK → 代理流量与安装宿主验证；nghttp2 1.71.0 私有静态依赖，可随 `SOLARIS_ENABLE_ENCRYPTED_DNS=OFF` 裁剪 | M3-02 / M3-D05 |
+| DNS-over-TLS / DNS-over-HTTPS（h2） | 已接入原生 `tls://`、`https://` 上游；独立 Python TLS 与 Go HTTP/2 对端、`.conf` → SDK → 代理流量与安装宿主验证；nghttp2 1.71.0 私有静态依赖，`udp`/`tcp`/`tls`/`https` 各为独立 DNS 传输模块，可分别裁剪（`SOLARIS_ENABLE_DNS_UDP/TCP/DOT/DOH`） | M3-02 / M3-D05 |
 | 多核吞吐、尾延迟、能耗改善 | 未测量 | M6-03–M6-04 / G-PERF |
 
 当前实现不接受旧项目的原 schema，也不提供 mihomo HTTP 控制器。原协议代码/探针保存在 Git 历史和文档归档中，其通过记录不计为新实现的支持状态。

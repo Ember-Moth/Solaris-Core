@@ -131,15 +131,16 @@ static void next_step(environment_t *e)
     solaris_dns_request_t *request;
     CHECK(solaris_dns_service_query(e->bindings[step->view], &options, query, done, e, &request) == SOLARIS_OK);
 }
-static solaris_dns_upstream_t upstream(environment_t *e, uint64_t id, unsigned peer, uint32_t transport, uint64_t egress)
+static solaris_dns_upstream_t upstream(environment_t *e, uint64_t id, unsigned peer, const char *scheme, uint64_t egress)
 {
-    solaris_dns_upstream_t u; memset(&u, 0, sizeof(u)); u.id = id; u.transport = transport; u.egress_id = egress;
+    solaris_dns_upstream_t u; memset(&u, 0, sizeof(u)); u.id = id; u.egress_id = egress;
+    u.transport = solaris_dns_transport_find(scheme, strlen(scheme)); CHECK(u.transport);
     CHECK(solaris_address_parse("127.0.0.1", e->ports[peer - 1u], &u.address) == SOLARIS_OK); return u;
 }
 static void setup(void *context, solaris_status_t status)
 {
     environment_t *e = context; CHECK(status == SOLARIS_OK);
-    const uint32_t udp = SOLARIS_DNS_TRANSPORT_UDP, tcp = SOLARIS_DNS_TRANSPORT_TCP;
+    const char *udp = "udp", *tcp = "tcp";
     solaris_dns_upstream_t base[] = {upstream(e, 1, 1, udp, 0)}, proxy[] = {upstream(e, 1, 3, tcp, 0)},
         corp[] = {upstream(e, 1, 2, udp, 0)}, api[] = {upstream(e, 1, 3, udp, 0)},
         fail[] = {upstream(e, 1, 2, udp, 0), upstream(e, 2, 1, tcp, 0)},

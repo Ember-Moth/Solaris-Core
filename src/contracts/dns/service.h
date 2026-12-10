@@ -2,7 +2,7 @@
 #define SOLARIS_DNS_SERVICE_H
 
 #include "contracts/dns/cache.h"
-#include "contracts/dns/exchange.h"
+#include "contracts/dns/transport.h"
 #include "contracts/dns/hosts.h"
 #include "core/domain/domain.h"
 
@@ -14,21 +14,22 @@ typedef struct solaris_dns_binding solaris_dns_binding_t;
 typedef struct solaris_dns_request solaris_dns_request_t;
 #define SOLARIS_DNS_MAX_POLICIES 1024u
 #define SOLARIS_DNS_MAX_FAKEIP_FILTERS 1024u
-enum { SOLARIS_DNS_HTTPS_POST = 0, SOLARIS_DNS_HTTPS_GET = 1 };
-typedef struct solaris_dns_upstream {
+struct solaris_dns_upstream {
     uint64_t id;
     solaris_address_t address; /* Numeric, nonzero port. */
-    uint32_t transport; /* SOLARIS_DNS_TRANSPORT_UDP, TCP, TLS (pooled DoT) or HTTPS (DoH/h2). */
+    /* Registered transport module (solaris_dns_transport_find). Its flags
+     * decide which fields below may be set. */
+    const solaris_dns_transport_module_t *transport;
     /* Zero selects the protected physical dialer. Otherwise an opaque target
      * that the view's egress provider turns into a stream carrier on the
-     * service owner. UDP upstreams require zero. */
+     * service owner; requires SOLARIS_DNS_CARRIER. */
     uint64_t egress_id;
-    /* TLS/HTTPS only (NULL otherwise): TLS identity (DNS name or IP text,
-     * independent of the numeric address) and, for HTTPS, the request path
-     * and method. Copied by view creation. */
+    /* SOLARIS_DNS_IDENTITY: TLS identity (DNS name or IP text, independent of
+     * the numeric address). SOLARIS_DNS_HTTP: request path and method.
+     * NULL/zero otherwise. Copied by view creation. */
     const char *server_name, *path;
-    uint32_t https_method;
-} solaris_dns_upstream_t;
+    uint32_t method;
+};
 typedef struct solaris_dns_role_options {
     uint64_t policy_id, upstream_set_id;
     const solaris_dns_upstream_t *upstreams;

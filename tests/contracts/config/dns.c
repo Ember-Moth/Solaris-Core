@@ -147,10 +147,10 @@ static void policy_contract(void) {
     CHECK(dns->failover_rcodes == (SOLARIS_DNS_FAILOVER_SERVFAIL | SOLARIS_DNS_FAILOVER_REFUSED | SOLARIS_DNS_FAILOVER_NOTIMP));
     CHECK(dns->policy_count == 3 && dns->policies[0].kind == SOLARIS_DOMAIN_SUFFIX);
     CHECK(!strcmp(dns->policies[0].name, "corp.example") && dns->policies[0].servers.upstream_count == 2);
-    CHECK(dns->policies[0].servers.upstreams[0].transport == SOLARIS_DNS_TRANSPORT_TCP &&
+    CHECK(!strcmp(dns->policies[0].servers.upstreams[0].transport->scheme, "tcp") &&
           dns->policies[0].servers.upstreams[0].address.port == 5354 && !dns->policies[0].servers.upstreams[0].egress_id);
     CHECK(dns->policies[0].servers.upstreams[1].address.family == SOLARIS_ADDRESS_IPV6 &&
-          dns->policies[0].servers.upstreams[1].transport == SOLARIS_DNS_TRANSPORT_UDP);
+          !strcmp(dns->policies[0].servers.upstreams[1].transport->scheme, "udp"));
     CHECK(dns->policies[1].kind == SOLARIS_DOMAIN_EXACT && !strcmp(dns->policies[1].name, "api.example") &&
           dns->policies[1].servers.upstreams[0].address.port == 53);
     CHECK(dns->policies[2].servers.upstreams[0].address.port == 53 && dns->policies[2].kind == SOLARIS_DOMAIN_EXACT);
@@ -239,18 +239,18 @@ static void policy_contract(void) {
 }
 static void encrypted_contract(void) {
 #define ENC DIRECT "[DNS]\nenabled=true\nupstream="
-#if SOLARIS_HAS_DNS_DOT && SOLARIS_HAS_DNS_DOH
+#if SOLARIS_HAS_DNS_DOT && SOLARIS_HAS_DNS_DOH && SOLARIS_HAS_DNS_UDP && SOLARIS_HAS_DNS_TCP
     solaris_config_t *image = valid(ENC "tls://127.0.0.1?server-name=DNS.Example.,tls://[::1]:8853,"
                                         "https://127.0.0.2/custom/path?method=get&server-name=doh.example,"
                                         "https://[::1]:8443,https://127.0.0.3?method=post&server-name=127.0.0.9\n");
     const solaris_dns_upstream_t *u = solaris_config_dns(image)->upstreams[SOLARIS_DNS_CLIENT_QUERY - 1];
-    CHECK(u[0].transport == SOLARIS_DNS_TRANSPORT_TLS && u[0].address.port == 853 && !strcmp(u[0].server_name, "dns.example"));
-    CHECK(!u[0].path && !u[0].https_method);
-    CHECK(u[1].transport == SOLARIS_DNS_TRANSPORT_TLS && u[1].address.port == 8853 && !strcmp(u[1].server_name, "::1"));
-    CHECK(u[2].transport == SOLARIS_DNS_TRANSPORT_HTTPS && u[2].address.port == 443 && !strcmp(u[2].path, "/custom/path"));
-    CHECK(u[2].https_method == SOLARIS_DNS_HTTPS_GET && !strcmp(u[2].server_name, "doh.example"));
+    CHECK(!strcmp(u[0].transport->scheme, "tls") && u[0].address.port == 853 && !strcmp(u[0].server_name, "dns.example"));
+    CHECK(!u[0].path && !u[0].method);
+    CHECK(!strcmp(u[1].transport->scheme, "tls") && u[1].address.port == 8853 && !strcmp(u[1].server_name, "::1"));
+    CHECK(!strcmp(u[2].transport->scheme, "https") && u[2].address.port == 443 && !strcmp(u[2].path, "/custom/path"));
+    CHECK(u[2].method == SOLARIS_DNS_HTTPS_GET && !strcmp(u[2].server_name, "doh.example"));
     CHECK(u[3].address.port == 8443 && !strcmp(u[3].path, "/dns-query") && !strcmp(u[3].server_name, "::1"));
-    CHECK(u[4].https_method == SOLARIS_DNS_HTTPS_POST && !strcmp(u[4].server_name, "127.0.0.9"));
+    CHECK(u[4].method == SOLARIS_DNS_HTTPS_POST && !strcmp(u[4].server_name, "127.0.0.9"));
     solaris_config_release(image);
     static const char *bad[] = {
         ENC "tls://127.0.0.1?server-name=\n",
@@ -350,7 +350,7 @@ int main(void) {
     CHECK(dns->host_count == 2 && dns->upstream_count[SOLARIS_DNS_ROUTE_TARGET - 1] == 2);
     CHECK(dns->upstreams[0][0].address.port == 5353 && dns->upstreams[0][1].address.family == SOLARIS_ADDRESS_IPV6);
     CHECK(dns->upstreams[SOLARIS_DNS_PROXY_SERVER - 1][0].address.port == 5355);
-    CHECK(dns->upstreams[SOLARIS_DNS_DIRECT_TARGET - 1][0].transport == SOLARIS_DNS_TRANSPORT_TCP);
+    CHECK(!strcmp(dns->upstreams[SOLARIS_DNS_DIRECT_TARGET - 1][0].transport->scheme, "tcp"));
     CHECK(dns->upstreams[SOLARIS_DNS_BOOTSTRAP - 1][0].address.port == 53);
     solaris_hosts_result_t result;
     CHECK(solaris_hosts_lookup(dns->validated_hosts, "ALIAS.TEST.", 0, &result) == SOLARIS_OK &&
@@ -361,8 +361,8 @@ int main(void) {
     dns = solaris_config_dns(image);
     const solaris_dns_upstream_t *routes = dns->upstreams[SOLARIS_DNS_ROUTE_TARGET - 1];
     CHECK(dns->upstream_count[SOLARIS_DNS_ROUTE_TARGET - 1] == 2);
-    CHECK(routes[0].transport == SOLARIS_DNS_TRANSPORT_TCP && routes[0].address.port == 5354);
-    CHECK(routes[1].transport == SOLARIS_DNS_TRANSPORT_UDP && routes[1].address.port == 5355);
+    CHECK(!strcmp(routes[0].transport->scheme, "tcp") && routes[0].address.port == 5354);
+    CHECK(!strcmp(routes[1].transport->scheme, "udp") && routes[1].address.port == 5355);
     CHECK(dns->upstream_count[SOLARIS_DNS_CLIENT_QUERY - 1] == 1 &&
           dns->upstreams[SOLARIS_DNS_CLIENT_QUERY - 1][0].address.port == 5353);
     solaris_config_release(image);

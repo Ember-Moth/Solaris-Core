@@ -1522,10 +1522,14 @@ static solaris_status_t prepare_dns_view(request_t *request)
     if (request->network && !network.ipv6_available) options.ipv6 = 0u;
     if (config) options.ipv6_wait_ms = config->ipv6_wait_ms;
     options.allow_system_lookup = !network.strict_dns && (!config || !config->enabled);
+    /* Host-snapshot DNS servers are plain UDP; without the udp module they
+     * are unusable rather than silently replaced by another transport. */
+    const solaris_dns_transport_module_t *udp = solaris_dns_transport_find("udp", 3);
+    if (!udp) server_count = 0;
     solaris_dns_upstream_t system_upstreams[SOLARIS_DNS_MAX_UPSTREAMS];
     if (server_count > SOLARIS_DNS_MAX_UPSTREAMS) rc = SOLARIS_EOVERFLOW;
     for (size_t i = 0; rc == SOLARIS_OK && i < server_count; ++i)
-        system_upstreams[i] = (solaris_dns_upstream_t){.id = i + 1u, .address = servers[i], .transport = SOLARIS_DNS_TRANSPORT_UDP};
+        system_upstreams[i] = (solaris_dns_upstream_t){.id = i + 1u, .address = servers[i], .transport = udp};
     if (config && config->enabled && config->fakeip) {
         options.fakeip = (solaris_dns_fakeip_t){.context = request->manager, .retain = manager_retain_hook,
             .release = manager_release_hook, .synthesize = fakeip_synthesize};

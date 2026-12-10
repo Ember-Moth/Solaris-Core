@@ -109,7 +109,7 @@ https://github.com/nodejs/llhttp
 
 ## nghttp2 HTTP/2 library
 
-Enabling encrypted DNS over HTTPS (`dns_doh`, with `SOLARIS_ENABLE_ENCRYPTED_DNS`
+Enabling encrypted DNS over HTTPS (`dns_doh`, with `SOLARIS_ENABLE_DNS_DOH`
 and TLS) links nghttp2 1.71.0, commit `80dcb8140af050fac91a7e6af4fc6dd013404bd1`,
 under its MIT license. The release archive checksum is locked in
 `dependencies/lock.json`, and `third_party/nghttp2/manifest.json` pins the library

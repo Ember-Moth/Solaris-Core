@@ -15,20 +15,18 @@ static size_t bounded(const char *text, size_t limit)
     while (n <= limit && text[n]) n++;
     return n > limit ? 0 : n;
 }
-/* Strings of one upstream, including terminators; 0 on invalid shape. */
+/* Strings of one upstream, including terminators; 0 on invalid shape. The
+ * transport's flags decide which optional fields may be present. */
 static size_t upstream_text(const solaris_dns_upstream_t *u)
 {
-    int secure = u->transport == SOLARIS_DNS_TRANSPORT_TLS || u->transport == SOLARIS_DNS_TRANSPORT_HTTPS;
-    if (!secure) return u->server_name || u->path || u->https_method ? 0 : 1u;
-    size_t name = bounded(u->server_name, 253u), path = 0;
-    if (!name) return 0;
-    if (u->transport == SOLARIS_DNS_TRANSPORT_HTTPS) {
-        path = bounded(u->path, 1024u);
-        if (!path || u->path[0] != '/' || u->https_method > SOLARIS_DNS_HTTPS_GET) return 0;
-        for (size_t i = 0; i < path; i++)
-            if (u->path[i] <= 0x20 || u->path[i] >= 0x7f || u->path[i] == '?' || u->path[i] == '#') return 0;
-    } else if (u->path || u->https_method) return 0;
-    return name + 1u + (path ? path + 1u : 0u);
+    uint32_t flags = u->transport ? u->transport->flags : 0u;
+    size_t name = 0, path = 0;
+    if (!u->transport || (!(flags & SOLARIS_DNS_IDENTITY) && u->server_name) ||
+        (!(flags & SOLARIS_DNS_HTTP) && (u->path || u->method))) return 0;
+    if ((flags & SOLARIS_DNS_IDENTITY) && !(name = bounded(u->server_name, 253u))) return 0;
+    if ((flags & SOLARIS_DNS_HTTP) &&
+        (!(path = bounded(u->path, 1024u)) || u->path[0] != '/' || u->method > SOLARIS_DNS_HTTPS_GET)) return 0;
+    return 1u + (name ? name + 1u : 0u) + (path ? path + 1u : 0u);
 }
 static int valid_servers(const solaris_dns_role_options_t *role, int egress, int trust, size_t *text)
 {
@@ -39,9 +37,8 @@ static int valid_servers(const solaris_dns_role_options_t *role, int egress, int
         size_t size = upstream_text(u);
         if (!u->id || !u->address.port || u->address.host[0] || !size ||
             (u->address.family != SOLARIS_ADDRESS_IPV4 && u->address.family != SOLARIS_ADDRESS_IPV6) ||
-            (u->transport < SOLARIS_DNS_TRANSPORT_UDP || u->transport > SOLARIS_DNS_TRANSPORT_HTTPS) ||
-            ((u->transport == SOLARIS_DNS_TRANSPORT_TLS || u->transport == SOLARIS_DNS_TRANSPORT_HTTPS) && !trust) ||
-            (u->egress_id && (u->transport == SOLARIS_DNS_TRANSPORT_UDP || !egress))) return 0;
+            ((u->transport->flags & SOLARIS_DNS_IDENTITY) && !trust) ||
+            (u->egress_id && (!(u->transport->flags & SOLARIS_DNS_CARRIER) || !egress))) return 0;
         for (size_t j = 0; j < i; j++) if (role->upstreams[j].id == u->id) return 0;
         *text += size;
     }

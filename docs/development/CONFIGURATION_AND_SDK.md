@@ -206,7 +206,9 @@ GOAWAY 只在新连接上按原期限重试一次被证明未处理的流；RST_
 任何失败都不会降级为明文、HTTP/1.1 或改用其他地址，只按上面的失败转移进入下一个上游。TC 置位的答复视为传输错误。
 同一池键（传输、上游端点、`server-name`、HTTPS 路径、trust 对象、出口及其当前组成员、resolver/network revision）的查询复用连接，每条连接最多 16 个流水查询或并发流，空闲 30 秒关闭，建连与握手最长 5 秒且不超过等待查询的期限；
 任一键值变化后，新查询建立新连接，旧连接只为已经发出的旧查询排空，空闲后由服务关闭；网络代际变化与 engine 停止关闭全部连接。取消或超时的查询不打断同连接上的其他查询。
-加密 DNS 模块关闭（`SOLARIS_ENABLE_ENCRYPTED_DNS=OFF` 或关闭 TLS）的构建对 `tls://`、`https://` 返回 ENOTSUP，且不下载、不链接 nghttp2。
+每种 scheme 是一个独立的 DNS 传输模块（`udp`、`tcp`、`tls`、`https`，选项 `SOLARIS_ENABLE_DNS_UDP/TCP/DOT/DOH`，后两者在关闭 TLS 时随之关闭）。
+模块在 [modules/builtin.json](../../modules/builtin.json) 以 `dns_transport` 描述符登记：scheme、缺省端口、能力（可走出口、TLS 身份、HTTP 路径/方法）、可选的编译期补全，以及创建客户端、查询、取消、关闭。
+上面的 URI 解析与 DNS 服务只使用这一描述符，不按 scheme 分支；裁掉的模块使对应 scheme 返回 ENOTSUP，`dns_doh` 关闭时不下载、不链接 nghttp2；没有 `udp` 模块时宿主网络快照里的系统 DNS 服务器不可用。
 
 **DNS Policy。** 每行为 `DOMAIN,名称,上游[,上游...]` 或 `DOMAIN-SUFFIX,后缀,上游[,上游...]`，上游 1–16 个，语法同上。
 名称与匹配和 `[Rule]` 的 DOMAIN/DOMAIN-SUFFIX 完全相同（共享同一域名组件）：ASCII `[A-Za-z0-9_-]` label、折叠大小写、去除一个尾点（SUFFIX 另去除一个前导点）、总长不超过 255，不支持通配与非 ASCII。
