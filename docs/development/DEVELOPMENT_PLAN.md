@@ -22,7 +22,7 @@ Solaris Conf v1 与 M3 基础组件已合入 main。M3-01 当前验证安装宿�
 | 协议补全与 TUN | XUDP 恢复、SS2022 ChaCha/EIH、多用户与 AnyTLS 协商/会话已补齐；TUN 内部数据面提前实现 | lwIP/system、平台设备层及边界见 [TUN 用法](TUN.md)；插件仅预留接口 |
 | M2 | 按原阶段范围完成实现与本机功能验收 | SDK、控制/观测与配置事务保留；YAML 差分记录见 5.11；原生 `.conf` 单列 CFG 任务 |
 | CFG 原生配置迁移 | CFG-01–04 已完成实现与本机验收 | 原生编译、统一模型、SDK/宿主、29 个模型/路由样本；旧 parser/libyaml 移除、参考工具归档 |
-| M3 | DNS/Fake-IP/bridge/platform 基础已合入，M3-01 已验证安装宿主解析角色 | 原生配置与本批宿主验收见 6.11，完整 VPN 接线与平台验收仍在后续工作包 |
+| M3 | DNS/Fake-IP/bridge/platform 基础已合入；域名策略、DNS 出口与依赖环、DoT、DoH（h2）、Fake-IP 答复与代理入站恢复已经安装宿主验证 | 原生配置与本批宿主验收见 6.11；Fake-IP 公开检查点、DoH HTTP/1.1、strict TUN、DNS 劫持与平台验收仍在后续工作包 |
 | M4–M6 | 未开始，按需求排期 | 策略/资源管理、协议/平台、性能；不以补齐第三方功能清单为目标 |
 | 新 SDK/生命周期/安装消费验收 | macOS arm64 原生配置验收通过 | 本次共享 99 项、静态安装/配置 6 项、裁剪 47 项、相关 ASan/UBSan 21 项；更早记录保留在对应阶段 |
 | 远端 CI | `32a4163` 的 Solaris SDK 矩阵 12/12 通过 | 包含 macOS、Windows、Ubuntu 共享和静态 SDK、两种 sanitizer、三种裁剪及 fuzz。[运行记录](https://github.com/Ember-Moth/Solaris-Core/actions/runs/43556328869) |
@@ -1016,6 +1016,14 @@ allocator 计入 engine 预算，只在 `dns_doh` 模块启用时下载与编译
 验收入口：`dns_doh_contract`（组件：独立 Go HTTP/2 对端约 200 个用例，含 POST/GET、ID 0、Age/负答复、状态码/media type/长度/trailer/push/重定向、GOAWAY 重试规则、RST_STREAM、PING、取消、逐点分配失败，ASan 通过）、
 `nghttp2_private_symbols`、`solaris_doh_fuzz`（Age/media type/路径/authority/base64url/Age 重写解析）、`config_dns_encrypted_contract` 与 `installed_consumer`（DNS 监听经 DoH 答复、POST/GET、Age 扣除、不跟随重定向、连接复用、经 SOCKS5 节点出口及经 DoH 解析的真实代理流量）。
 HTTP/1.1 兼容、fallback 的网络代际与宿主系统 DNS 更新仍未实现；M3-D05 的“显式 H1 互通”因此未覆盖。
+
+本批 DNS 补完的本机验证（macOS arm64，Homebrew clang，提交见各段）：共享构建全量 107/107、静态构建全量 107/107、
+`SOLARIS_ENABLE_ENCRYPTED_DNS=OFF` 构建全量 102/103（失败项为与 DNS 无关的 sing-box `socks5_interop_contract`，并行负载下一次超时，单独重跑 3/3 通过；该构建 `_deps`、配置日志与 `libsolaris.dylib` 均无 nghttp2/sfparse/DoT/DoH 痕迹）、
+`SOLARIS_SANITIZER=address` 的 `sdk_smoke|*_contract` 99/99；按 CI 配方构建 `solaris_parser_fuzz`、`solaris_config_fuzz`、`solaris_doh_fuzz`，
+配置与 DoH fuzz 各运行 60 秒（571,881 与 4,806,152 次），无崩溃。验收 ID 对应：M3-D03（`dns_policy_contract`、`dns_cache_contract`、`dns_service_contract`）、
+M3-D04（`dns_policy_contract`、`config_dns_contract`、`config_dns_roles_contract`）、M3-D05（`dns_dot_contract`、`dns_doh_contract`、`config_dns_encrypted_contract`，不含 H1）、
+M3-F01/F03（`config_dns_fakeip_contract`、`route_contract`、`fakeip_pool_contract`）、M3-F02（仅 Direct 共享 lane，见上）、M3-F04（仅组件，公开检查点未提供）。
+未验证：Linux/Windows、TSan、远端 CI；DoT/DoH 的 strict TUN 保护路径（M3-D06）不在本批范围。
 
 后续 M3-01 优先项为严格网络模式下各角色的集成验收。
 
