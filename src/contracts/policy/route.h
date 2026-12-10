@@ -22,9 +22,27 @@ typedef struct solaris_flow_metadata {
     uint32_t network, resolved_valid;
     uint64_t inbound_id, connection_id, config_revision, selection_revision;
 } solaris_flow_metadata_t;
+/* An owned, thread-safe reference (e.g. a Fake-IP mapping pin). release may
+ * run on any thread exactly once; a zero lease has no release. */
+typedef struct solaris_route_lease {
+    void *context;
+    void (*release)(void *context);
+} solaris_route_lease_t;
+void solaris_route_lease_release(solaris_route_lease_t *lease);
+/* Restore callback: name is borrowed until return (normalized ASCII); lease is
+ * transferred to the callee on SOLARIS_OK and is zero otherwise. EACCESS means
+ * a synthetic address without a mapping: never dial it. */
+typedef void (*solaris_restore_fn)(void *user, solaris_status_t status, const char *name,
+    solaris_route_lease_t lease);
 typedef struct solaris_route_result {
     solaris_dial_plan_t plan;
     solaris_flow_metadata_t metadata;
+    /* Client-visible synthetic destination when restore replaced a numeric
+     * destination by its name (metadata.destination). The lease pins that
+     * mapping; take it with solaris_route_result_take_lease. */
+    solaris_address_t synthetic;
+    uint32_t synthetic_valid;
+    solaris_route_lease_t lease;
     /* Original destination unless the selected adapter requests local numeric
      * resolution reuse; never overwrite metadata.destination. */
     solaris_address_t dial_target;
@@ -62,6 +80,15 @@ typedef struct solaris_route_options {
      * of a listener's older dispatcher context. It never reselects the plan. */
     solaris_dns_lookup_t dial_lookup;
     solaris_dns_lookup_view_t dial_lookup_view;
+    /* Optional synthetic-destination restore (Fake-IP), all or none. synthetic
+     * is pure and thread-safe. restore runs once, before rule evaluation, for
+     * a numeric destination that synthetic accepts; it follows the resolve
+     * contract (deferred exactly once on owner, including cancellation). Hooks
+     * are also used later by a UDP association for new destination mappings. */
+    int (*synthetic)(void *context, const solaris_address_t *address);
+    solaris_status_t (*restore)(void *context, solaris_executor_t *owner, const solaris_address_t *address,
+        solaris_restore_fn callback, void *user, void **request);
+    void (*cancel_restore)(void *context, void *request);
     /* Deferred, exactly once after accepted start, including cancel. result is
      * borrowed; move its owned plan with result_take_plan during this callback.
      * Unclaimed plans are released after callback. Job expires on return. */
@@ -76,4 +103,6 @@ solaris_status_t solaris_route_rule_compile(const char *kind, const char *value,
 solaris_status_t solaris_route_start(const solaris_route_options_t *options, solaris_route_job_t **out);
 void solaris_route_cancel(solaris_route_job_t *job);
 solaris_status_t solaris_route_result_take_plan(solaris_route_result_t *result, solaris_dial_plan_t *out);
+/* Moves the optional restore lease out of the result (zero if none). */
+void solaris_route_result_take_lease(solaris_route_result_t *result, solaris_route_lease_t *out);
 #endif

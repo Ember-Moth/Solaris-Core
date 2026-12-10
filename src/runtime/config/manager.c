@@ -7,6 +7,8 @@
 #include "runtime/config/control.h"
 #include "contracts/runtime/network.h"
 #include "contracts/config/dns.h"
+#include "contracts/dns/fakeip.h"
+#include "transport/tls/tls.h"
 #include "dns/listener/listener.h"
 #include "observe/log/service.h"
 #include "runtime/engine/internal.h"
@@ -23,6 +25,7 @@ typedef struct bundle bundle_t;
 typedef struct owner_state owner_state_t;
 typedef struct binding binding_t;
 typedef struct request request_t;
+typedef struct dns_egress dns_egress_t;
 enum { BUNDLE_PREPARING, BUNDLE_READY, BUNDLE_ACTIVE, BUNDLE_RETIRING, BUNDLE_ABORTING };
 enum { DNS_RUNTIME_OFF, DNS_RUNTIME_STARTING, DNS_RUNTIME_READY, DNS_RUNTIME_FAILED, DNS_RUNTIME_CLOSING };
 struct solaris_prepared_config {
@@ -71,9 +74,11 @@ struct bundle {
     solaris_dns_resolver_view_t *dns_view;
     solaris_dns_binding_t *dns_binding;
     solaris_dns_lookup_view_t dns_lookup_view;
+    dns_egress_t *dns_egress; /* borrowed through dns_view */
     size_t owner_count, binding_count, group_count;
     uint64_t base_revision, revision, runtime_generation;
     int state, detached, retirement_sent, dns_pending;
+    uint32_t fakeip_flags;
     request_t *request;
     solaris_prepared_config_t *prepared;
 };
@@ -86,6 +91,7 @@ struct request {
     size_t override_count;
     void *trust;
     size_t trust_length;
+    uint32_t fakeip_flags;
     uv_work_t work;
     int work_active, cancelled, kind;
     uint64_t operation_id;
@@ -95,6 +101,7 @@ struct request {
     solaris_network_snapshot_t *network;
     solaris_dns_resolver_view_t *dns_view;
     solaris_dns_lookup_view_t dns_lookup_view;
+    dns_egress_t *dns_egress; /* borrowed through dns_view */
     solaris_snapshot_ref_t base;
     bundle_t *bundle;
     solaris_prepared_config_t *prepared, *output;
@@ -132,6 +139,14 @@ struct solaris_config_manager {
     int dns_state; /* control-only */
     int dns_initialized; /* service owner only */
     int dns_close_pending; /* manager mutex */
+    /* Engine-lifetime Fake-IP pool owned by worker 0. The CIDRs below are
+     * written once before fakeip_published and are immutable afterwards. */
+    solaris_executor_t *fakeip_owner;
+    solaris_fakeip_store_t *fakeip_store; /* fakeip_owner only */
+    int fakeip_running, fakeip_started;    /* fakeip_owner only */
+    atomic_int fakeip_published;
+    uint32_t fakeip_prefix[2];
+    solaris_address_t fakeip_network[2];
 };
 static void manager_progress(solaris_config_manager_t *manager);
 static void manager_schedule(solaris_config_manager_t *manager);
@@ -367,6 +382,353 @@ solaris_status_t solaris_config_admission_acquire_plan(solaris_config_admission_
     return solaris_config_worker_acquire(bundle->owners[index].worker, target, admission->control->revision, plan,
                                          capabilities);
 }
+/* Fake-IP. The pool lives for the engine on worker 0; DNS synthesis runs
+ * there directly, while other owners restore through two reserved deferred
+ * nodes (pool owner, then requester), completing exactly once. */
+static void manager_retain_hook(void *context)
+{
+    manager_retain(context);
+}
+static void manager_release_hook(void *context)
+{
+    manager_release(context);
+}
+#if SOLARIS_HAS_PROXY_INBOUND
+static int fakeip_contains(solaris_config_manager_t *manager, const solaris_address_t *address)
+{
+    if (!atomic_load_explicit(&manager->fakeip_published, memory_order_acquire))
+        return 0;
+    solaris_config_dns_t ranges = {.fakeip = 1};
+    memcpy(ranges.fakeip_prefix, manager->fakeip_prefix, sizeof(ranges.fakeip_prefix));
+    memcpy(ranges.fakeip_network, manager->fakeip_network, sizeof(ranges.fakeip_network));
+    return solaris_config_dns_fakeip_contains(&ranges, address);
+}
+#endif
+static solaris_status_t fakeip_synthesize(void *context, solaris_executor_t *owner, const char *name, uint32_t family,
+                                          uint64_t ttl_ms, solaris_address_t *out)
+{
+    solaris_config_manager_t *manager = context;
+    if (owner != manager->fakeip_owner || !manager->fakeip_store || !manager->fakeip_running)
+        return SOLARIS_ECLOSED;
+    solaris_fakeip_lease_t *lease = NULL;
+    solaris_status_t rc = solaris_fakeip_acquire(manager->fakeip_store, name, family, &lease);
+    if (rc == SOLARIS_OK)
+        rc = solaris_fakeip_mark_visible(manager->fakeip_store, lease, ttl_ms);
+    if (rc == SOLARIS_OK)
+        *out = *solaris_fakeip_lease_address(lease);
+    solaris_fakeip_lease_release(lease);
+    return rc;
+}
+#if SOLARIS_HAS_PROXY_INBOUND
+typedef struct fakeip_restore {
+    solaris_config_manager_t *manager;
+    solaris_executor_t *owner;
+    solaris_address_t address;
+    solaris_restore_fn callback;
+    void *user;
+    solaris_fakeip_lease_t *lease;
+    solaris_status_t status;
+    atomic_int cancelled;
+    char name[254];
+    solaris_deferred_t to_pool, to_owner;
+} fakeip_restore_t;
+static void fakeip_lease_release(void *context)
+{
+    solaris_fakeip_lease_release(context);
+}
+static void fakeip_restore_deliver(void *context)
+{
+    fakeip_restore_t *request = context;
+    if (request->status == SOLARIS_OK && atomic_load_explicit(&request->cancelled, memory_order_acquire)) {
+        solaris_fakeip_lease_release(request->lease);
+        request->lease = NULL;
+        request->status = SOLARIS_ECANCELLED;
+    }
+    solaris_route_lease_t lease = {0};
+    if (request->status == SOLARIS_OK)
+        lease = (solaris_route_lease_t){.context = request->lease, .release = fakeip_lease_release};
+    request->callback(request->user, request->status, request->status == SOLARIS_OK ? request->name : NULL, lease);
+    solaris_config_manager_t *manager = request->manager;
+    solaris_memory_free(request);
+    manager_release(manager);
+}
+static void fakeip_restore_on_pool(void *context)
+{
+    fakeip_restore_t *request = context;
+    solaris_config_manager_t *manager = request->manager;
+    if (atomic_load_explicit(&request->cancelled, memory_order_acquire) || !manager->fakeip_store ||
+        !manager->fakeip_running)
+        request->status = SOLARIS_ECANCELLED;
+    else {
+        request->status = solaris_fakeip_reverse(manager->fakeip_store, &request->address, &request->lease);
+        if (request->status == SOLARIS_OK)
+            (void)snprintf(request->name, sizeof(request->name), "%s", solaris_fakeip_lease_name(request->lease));
+    }
+    solaris_status_t rc = solaris_executor_defer(request->owner, &request->to_owner);
+    assert(rc == SOLARIS_OK);
+    (void)rc;
+}
+static int fakeip_synthetic_hook(void *context, const solaris_address_t *address)
+{
+    return fakeip_contains(((solaris_config_admission_t *)context)->bundle->manager, address);
+}
+static solaris_status_t fakeip_restore_hook(void *context, solaris_executor_t *owner, const solaris_address_t *address,
+                                            solaris_restore_fn callback, void *user, void **out)
+{
+    *out = NULL;
+    solaris_config_manager_t *manager = ((solaris_config_admission_t *)context)->bundle->manager;
+    if (!fakeip_contains(manager, address) || !callback)
+        return SOLARIS_EINVAL;
+    fakeip_restore_t *request = solaris_memory_allocate(solaris_executor_budget(owner), sizeof(*request));
+    if (!request)
+        return SOLARIS_ENOMEM;
+    memset(request, 0, sizeof(*request));
+    request->manager = manager;
+    request->owner = owner;
+    request->address = *address;
+    static const uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    if (request->address.family == SOLARIS_ADDRESS_IPV6 && !memcmp(request->address.ip, mapped, sizeof(mapped))) {
+        memmove(request->address.ip, request->address.ip + 12, 4);
+        memset(request->address.ip + 4, 0, 12);
+        request->address.family = SOLARIS_ADDRESS_IPV4;
+    }
+    request->address.port = 0;
+    request->address.scope_id = 0;
+    request->callback = callback;
+    request->user = user;
+    atomic_init(&request->cancelled, 0);
+    request->to_pool = (solaris_deferred_t){.run = fakeip_restore_on_pool, .context = request};
+    request->to_owner = (solaris_deferred_t){.run = fakeip_restore_deliver, .context = request};
+    manager_retain(manager);
+    solaris_status_t rc = solaris_executor_defer(manager->fakeip_owner, &request->to_pool);
+    if (rc != SOLARIS_OK) {
+        solaris_memory_free(request);
+        manager_release(manager);
+        return rc;
+    }
+    *out = request;
+    return SOLARIS_OK;
+}
+static void fakeip_cancel_hook(void *context, void *request)
+{
+    (void)context;
+    atomic_store_explicit(&((fakeip_restore_t *)request)->cancelled, 1, memory_order_release);
+}
+#endif
+/* Worker 0 during prepare: create the engine pool once, keep its CIDRs fixed,
+ * and (re)start it under the host's durable-state attestations. */
+static solaris_status_t fakeip_activate(bundle_t *bundle, solaris_executor_t *owner, solaris_error_t *error)
+{
+    const solaris_config_dns_t *dns = solaris_config_dns(solaris_config_module_set_image(bundle->set));
+    solaris_config_manager_t *manager = bundle->manager;
+    if (!dns || !dns->fakeip)
+        return SOLARIS_OK;
+    if (!manager->fakeip_store) {
+        solaris_fakeip_options_t options = {.owner = owner, .budget = manager->budget, .quarantine_ms = 60000,
+                                            .pool_epoch = uv_hrtime() | 1u};
+        uint64_t total = 0;
+        for (size_t i = 0; i < 2; ++i) {
+            if (!dns->fakeip_prefix[i])
+                continue;
+            solaris_fakeip_range_t *range = i ? &options.ipv6 : &options.ipv4;
+            uint32_t host_bits = (i ? 128u : 32u) - dns->fakeip_prefix[i];
+            uint64_t size = host_bits >= 33 ? UINT64_MAX : (UINT64_C(1) << host_bits) - (i ? 1u : 2u);
+            range->count = size > UINT32_MAX ? UINT32_MAX : (uint32_t)size;
+            range->first = dns->fakeip_network[i];
+            range->first.port = 0;
+            for (size_t b = i ? 16 : 4; b > 0 && ++range->first.ip[b - 1] == 0; --b)
+                ;
+            total += range->count;
+        }
+        options.entry_limit = total > 65536 ? 65536u : (uint32_t)total;
+        solaris_status_t rc = solaris_fakeip_create(&options, &manager->fakeip_store);
+        if (rc != SOLARIS_OK)
+            return solaris_error_set(error, rc, 0, "Fake-IP pool creation failed");
+        memcpy(manager->fakeip_prefix, dns->fakeip_prefix, sizeof(manager->fakeip_prefix));
+        memcpy(manager->fakeip_network, dns->fakeip_network, sizeof(manager->fakeip_network));
+        manager->fakeip_owner = owner;
+        atomic_store_explicit(&manager->fakeip_published, 1, memory_order_release);
+    } else if (memcmp(manager->fakeip_prefix, dns->fakeip_prefix, sizeof(manager->fakeip_prefix)) ||
+               (dns->fakeip_prefix[0] && memcmp(manager->fakeip_network[0].ip, dns->fakeip_network[0].ip, 4)) ||
+               (dns->fakeip_prefix[1] && memcmp(manager->fakeip_network[1].ip, dns->fakeip_network[1].ip, 16)))
+        return solaris_error_set(error, SOLARIS_ENOTSUP, 0,
+                                 "Fake-IP pool ranges are fixed for this engine; changing them requires a new engine");
+    if (!manager->fakeip_running) {
+        int fresh = !manager->fakeip_started && (bundle->fakeip_flags & SOLARIS_FAKEIP_HOST_FRESH_POOL);
+        solaris_status_t rc = solaris_fakeip_start(manager->fakeip_store, fresh,
+                                                   (bundle->fakeip_flags & SOLARIS_FAKEIP_HOST_DIRTY_RECORDED) ? 1 : 0);
+        if (rc != SOLARIS_OK)
+            return solaris_error_set(error, rc, 0,
+                                     "Fake-IP pool start requires host dirty-marker and first-start fresh-pool flags");
+        manager->fakeip_running = manager->fakeip_started = 1;
+    }
+    return SOLARIS_OK;
+}
+/* DNS upstream egress. The resolver view of one generation names node/group
+ * targets of that generation's image, so a lease always comes from the bundle
+ * that compiled the view (weak pointer, cleared under policy_mutex before the
+ * bundle is freed) with that bundle's current selection. */
+struct dns_egress {
+    atomic_size_t references;
+    solaris_config_manager_t *manager;
+    bundle_t *bundle; /* policy_mutex */
+};
+typedef struct dns_egress_lease {
+    solaris_dial_plan_t plan;
+} dns_egress_lease_t;
+static void dns_egress_retain(void *context)
+{
+    atomic_fetch_add_explicit(&((dns_egress_t *)context)->references, 1, memory_order_relaxed);
+}
+static void dns_egress_release(void *context)
+{
+    dns_egress_t *egress = context;
+    if (atomic_fetch_sub_explicit(&egress->references, 1, memory_order_acq_rel) == 1) {
+        solaris_config_manager_t *manager = egress->manager;
+        assert(!egress->bundle);
+        solaris_memory_free(egress);
+        manager_release(manager);
+    }
+}
+/* Outbound channels have independent scopes, but a carrier must honor the
+ * caller's same-owner parent fence until its stream has closed. */
+typedef struct dns_egress_fence {
+    solaris_stream_callbacks_t callbacks;
+    void *context;
+    solaris_scope_t *parent;
+} dns_egress_fence_t;
+static void fence_open(void *context, solaris_stream_t *stream, solaris_status_t status)
+{
+    dns_egress_fence_t *fence = context;
+    fence->callbacks.on_open(fence->context, stream, status);
+}
+static void fence_data(void *context, solaris_stream_t *stream, const solaris_buffer_t *buffer)
+{
+    dns_egress_fence_t *fence = context;
+    fence->callbacks.on_data(fence->context, stream, buffer);
+}
+static void fence_eof(void *context, solaris_stream_t *stream)
+{
+    dns_egress_fence_t *fence = context;
+    if (fence->callbacks.on_eof)
+        fence->callbacks.on_eof(fence->context, stream);
+}
+static void fence_writable(void *context, solaris_stream_t *stream)
+{
+    dns_egress_fence_t *fence = context;
+    if (fence->callbacks.on_writable)
+        fence->callbacks.on_writable(fence->context, stream);
+}
+static void fence_close(void *context, solaris_stream_t *stream, solaris_status_t status)
+{
+    dns_egress_fence_t *fence = context;
+    solaris_scope_t *parent = fence->parent;
+    fence->callbacks.on_close(fence->context, stream, status);
+    solaris_memory_free(fence);
+    if (parent)
+        solaris_scope_release(parent);
+}
+static const solaris_stream_callbacks_t dns_egress_fence_callbacks = {fence_open, fence_data, fence_eof, fence_writable,
+                                                                      fence_close};
+static solaris_status_t dns_egress_open(void *context, solaris_executor_t *owner,
+    const solaris_dialer_options_t *options, const solaris_address_t *peer,
+    const solaris_stream_callbacks_t *callbacks, void *callback_context, solaris_stream_t **out)
+{
+    dns_egress_lease_t *lease = context;
+    if (lease->plan.outbound->owner != owner)
+        return SOLARIS_ETHREAD;
+    solaris_scope_t *parent = options ? options->parent_scope : NULL;
+    if (parent && (parent->owner != owner || parent->cancelled || parent->finishing))
+        return parent->owner != owner ? SOLARIS_ETHREAD : SOLARIS_ECLOSED;
+    dns_egress_fence_t *fence = solaris_memory_allocate(solaris_executor_budget(owner), sizeof(*fence));
+    if (!fence)
+        return SOLARIS_ENOMEM;
+    *fence = (dns_egress_fence_t){.callbacks = *callbacks, .context = callback_context, .parent = parent};
+    if (parent)
+        solaris_scope_retain(parent);
+    solaris_status_t rc =
+        solaris_outbound_open_stream(lease->plan.outbound, peer, &dns_egress_fence_callbacks, fence, out);
+    if (rc != SOLARIS_OK) {
+        solaris_memory_free(fence);
+        if (parent)
+            solaris_scope_release(parent);
+    }
+    return rc;
+}
+static void dns_egress_lease_release(void *context)
+{
+    dns_egress_lease_t *lease = context;
+    solaris_status_t rc = solaris_dial_plan_release(&lease->plan);
+    assert(rc == SOLARIS_OK);
+    (void)rc;
+    solaris_memory_free(lease);
+}
+static solaris_status_t dns_egress_acquire(void *context, solaris_executor_t *owner, uint64_t egress_id,
+                                           solaris_dns_egress_lease_t *out)
+{
+    dns_egress_t *egress = context;
+    memset(out, 0, sizeof(*out));
+    solaris_config_manager_t *manager = egress->manager;
+    solaris_control_view_t *control = NULL;
+    uv_mutex_lock(&manager->policy_mutex);
+    bundle_t *bundle = egress->bundle;
+    if (bundle) {
+        bundle_retain(bundle);
+        control = bundle->control;
+        solaris_control_view_retain(control);
+    }
+    uv_mutex_unlock(&manager->policy_mutex);
+    if (!bundle)
+        return SOLARIS_ECLOSED;
+    solaris_config_t *image = solaris_config_module_set_image(bundle->set);
+    size_t count;
+    const solaris_config_group_t *groups = solaris_config_groups(image, &count);
+    uint64_t target = egress_id, selection = 0;
+    for (size_t i = 0; i < count; ++i)
+        if (groups[i].id == egress_id) {
+            target = control->groups[i].selected;
+            selection = control->revision;
+            break;
+        }
+    solaris_status_t rc = SOLARIS_ECLOSED;
+    uint32_t index = solaris_executor_id(owner), capabilities = 0;
+    dns_egress_lease_t *lease = NULL;
+    if (index < bundle->owner_count && bundle->owners[index].owner == owner && bundle->owners[index].worker) {
+        lease = solaris_memory_allocate(manager->budget, sizeof(*lease));
+        rc = lease ? solaris_config_worker_acquire(bundle->owners[index].worker, target, control->revision,
+                                                   &lease->plan, &capabilities)
+                   : SOLARIS_ENOMEM;
+        if (rc == SOLARIS_OK && !(capabilities & SOLARIS_OUTBOUND_STREAM)) {
+            (void)solaris_dial_plan_release(&lease->plan);
+            rc = SOLARIS_ENOTSUP;
+        }
+    }
+    if (rc == SOLARIS_OK) {
+        out->factory = (solaris_stream_factory_t){.context = lease, .open = dns_egress_open};
+        out->selection_revision = selection;
+        out->server_lookup = (uint32_t)solaris_config_dns_egress_lookup(image, target);
+        out->context = lease;
+        out->release = dns_egress_lease_release;
+    } else
+        solaris_memory_free(lease);
+    solaris_control_view_release(control);
+    bundle_release(bundle);
+    return rc;
+}
+/* The final bundle reference may only be dropped by the manager; detach the
+ * egress weak pointer atomically with that observation. */
+static int dns_egress_detach(bundle_t *bundle)
+{
+    if (!bundle->dns_egress)
+        return 1;
+    solaris_config_manager_t *manager = bundle->manager;
+    uv_mutex_lock(&manager->policy_mutex);
+    int idle = atomic_load_explicit(&bundle->references, memory_order_acquire) == 1;
+    if (idle)
+        bundle->dns_egress->bundle = NULL;
+    uv_mutex_unlock(&manager->policy_mutex);
+    return idle;
+}
 #if SOLARIS_HAS_PROXY_INBOUND
 static void binding_retain(void *context)
 {
@@ -475,6 +837,11 @@ static solaris_status_t route(void *context, solaris_executor_t *owner, const so
     out->timeout_ms = 10000;
     out->metadata.config_revision = bundle->revision;
     out->metadata.selection_revision = admission->control->revision;
+    if (atomic_load_explicit(&bundle->manager->fakeip_published, memory_order_acquire)) {
+        out->synthetic = fakeip_synthetic_hook;
+        out->restore = fakeip_restore_hook;
+        out->cancel_restore = fakeip_cancel_hook;
+    }
     if (bundle->dns_binding) {
         out->resolve = admission_resolve;
         out->cancel_resolve = admission_cancel_resolve;
@@ -734,6 +1101,8 @@ static void owner_prepare(void *context, solaris_status_t status)
         options.services.diagnostic = solaris_log_service_diagnostic(bundle->manager->log);
         status = solaris_config_worker_create(&options, &owner->worker, &owner->error);
     }
+    if (status == SOLARIS_OK && owner->index == 0)
+        status = fakeip_activate(bundle, owner->owner, &owner->error);
     for (size_t i = 0; status == SOLARIS_OK && i < bundle->binding_count; ++i) {
         binding_t *binding = &bundle->bindings[i];
         if (binding->owner_index != owner->index)
@@ -913,6 +1282,11 @@ static void dns_start_owner(void *context, solaris_status_t status)
 static void dns_close_owner(void *context)
 {
     solaris_config_manager_t *manager = context;
+    if (manager->fakeip_store && manager->fakeip_running && manager->fakeip_owner == manager->dns_owner) {
+        /* Engine stop: close Fake-IP admission; mappings and leases remain. */
+        (void)solaris_fakeip_stop(manager->fakeip_store);
+        manager->fakeip_running = 0;
+    }
     if (manager->dns_initialized) solaris_scope_cancel(&manager->dns_scope);
     uv_mutex_lock(&manager->mutex); manager->dns_close_pending = 0; uv_mutex_unlock(&manager->mutex);
     manager_schedule(manager);
@@ -1106,7 +1480,7 @@ static void manager_progress(solaris_config_manager_t *manager)
         }
         if ((bundle->state == BUNDLE_ABORTING || bundle->state == BUNDLE_RETIRING) && drained &&
             atomic_load_explicit(&bundle->references, memory_order_acquire) == 1 &&
-            (!manager->stopping || solaris_config_slots_drained(manager->slots))) {
+            (!manager->stopping || solaris_config_slots_drained(manager->slots)) && dns_egress_detach(bundle)) {
             request_t *request = bundle->request;
             if (request) {
                 request->bundle = NULL;
@@ -1148,10 +1522,71 @@ static solaris_status_t prepare_dns_view(request_t *request)
     if (request->network && !network.ipv6_available) options.ipv6 = 0u;
     if (config) options.ipv6_wait_ms = config->ipv6_wait_ms;
     options.allow_system_lookup = !network.strict_dns && (!config || !config->enabled);
+    /* Host-snapshot DNS servers are plain UDP; without the udp module they
+     * are unusable rather than silently replaced by another transport. */
+    const solaris_dns_transport_module_t *udp = solaris_dns_transport_find("udp", 3);
+    if (!udp) server_count = 0;
     solaris_dns_upstream_t system_upstreams[SOLARIS_DNS_MAX_UPSTREAMS];
     if (server_count > SOLARIS_DNS_MAX_UPSTREAMS) rc = SOLARIS_EOVERFLOW;
     for (size_t i = 0; rc == SOLARIS_OK && i < server_count; ++i)
-        system_upstreams[i] = (solaris_dns_upstream_t){.id = i + 1u, .address = servers[i], .transport = SOLARIS_DNS_TRANSPORT_UDP};
+        system_upstreams[i] = (solaris_dns_upstream_t){.id = i + 1u, .address = servers[i], .transport = udp};
+    if (config && config->enabled && config->fakeip) {
+        options.fakeip = (solaris_dns_fakeip_t){.context = request->manager, .retain = manager_retain_hook,
+            .release = manager_release_hook, .synthesize = fakeip_synthesize};
+        options.fakeip_ttl = config->fakeip_ttl;
+        options.fakeip_filter = config->fakeip_filter;
+        options.fakeip_filter_count = config->fakeip_filter_count;
+    }
+    solaris_tls_context_t *trust = NULL;
+    if (config && config->enabled) {
+        options.policies = config->policies;
+        options.policy_count = config->policy_count;
+        options.failover_rcodes = config->failover_rcodes;
+        int egress = 0, secure = 0;
+        for (size_t role = 0; role < SOLARIS_DNS_ROLE_COUNT; ++role)
+            for (size_t i = 0; i < config->upstream_count[role]; ++i) {
+                egress |= config->upstreams[role][i].egress_id != 0;
+                secure |= config->upstreams[role][i].server_name != NULL;
+            }
+        for (size_t p = 0; p < config->policy_count; ++p)
+            for (size_t i = 0; i < config->policies[p].servers.upstream_count; ++i) {
+                egress |= config->policies[p].servers.upstreams[i].egress_id != 0;
+                secure |= config->policies[p].servers.upstreams[i].server_name != NULL;
+            }
+        if (secure) {
+            /* One shared, immutable trust object per prepare; its identity
+             * separates encrypted connection pools across trust changes. */
+#if SOLARIS_HAS_TLS
+            if (!request->trust_length)
+                rc = solaris_error_set(&request->error, SOLARIS_EINVAL, 0,
+                                       "encrypted DNS upstreams require a host TLS trust bundle");
+            else if ((rc = solaris_tls_context_create(request->manager->budget, request->trust, request->trust_length,
+                                                      &trust)) != SOLARIS_OK)
+                rc = solaris_error_set(&request->error, rc, 0, "invalid host TLS trust bundle for DNS upstreams");
+            options.tls_trust = trust;
+#else
+            rc = solaris_error_set(&request->error, SOLARIS_ENOTSUP, 0, "encrypted DNS is disabled in this build");
+#endif
+            if (rc != SOLARIS_OK) {
+                solaris_hosts_release(hosts);
+                return rc;
+            }
+        }
+        if (egress) {
+            dns_egress_t *provider = solaris_memory_allocate(request->manager->budget, sizeof(*provider));
+            if (!provider)
+                rc = SOLARIS_ENOMEM;
+            else {
+                memset(provider, 0, sizeof(*provider));
+                atomic_init(&provider->references, 0);
+                provider->manager = request->manager;
+                manager_retain(request->manager);
+                options.egress = (solaris_dns_egress_t){.context = provider, .retain = dns_egress_retain,
+                    .release = dns_egress_release, .acquire = dns_egress_acquire};
+                request->dns_egress = provider;
+            }
+        }
+    }
     for (size_t role = 0; rc == SOLARIS_OK && role < SOLARIS_DNS_ROLE_COUNT; ++role) {
         if (config && config->enabled && config->upstream_count[role]) {
             options.role[role].upstreams = config->upstreams[role];
@@ -1166,6 +1601,17 @@ static solaris_status_t prepare_dns_view(request_t *request)
     }
     if (rc == SOLARIS_OK)
         rc = solaris_dns_resolver_view_create(request->manager->budget, &options, &request->dns_view);
+#if SOLARIS_HAS_TLS
+    solaris_tls_context_release(trust); /* The view retained its own reference. */
+#else
+    (void)trust;
+#endif
+    if (request->dns_egress && !request->dns_view) {
+        /* The view never retained the provider; drop the creation hold. */
+        dns_egress_retain(request->dns_egress);
+        dns_egress_release(request->dns_egress);
+        request->dns_egress = NULL;
+    }
     solaris_hosts_release(hosts);
     if (rc != SOLARIS_OK)
         return solaris_error_set(&request->error, rc, 0, "DNS role has no supported protected numeric upstream path");
@@ -1223,6 +1669,13 @@ static void prepare_start_owners(request_t *request)
     bundle->manager = manager;
     bundle->network = request->network; request->network = NULL;
     bundle->dns_view = request->dns_view; request->dns_view = NULL;
+    bundle->dns_egress = request->dns_egress; request->dns_egress = NULL;
+    bundle->fakeip_flags = request->fakeip_flags;
+    if (bundle->dns_egress) {
+        uv_mutex_lock(&manager->policy_mutex);
+        bundle->dns_egress->bundle = bundle;
+        uv_mutex_unlock(&manager->policy_mutex);
+    }
     bundle->dns_lookup_view = request->dns_lookup_view;
     atomic_init(&bundle->references, 1);
     bundle->owner_count = owner_count;
@@ -1588,6 +2041,13 @@ static void manager_destroy(void *context)
     uv_mutex_unlock(&manager->mutex);
     solaris_publication_destroy(manager->publication);
     manager->publication = NULL;
+    if (manager->fakeip_store) {
+        /* Workers are quiescent here; every flow and its pins are gone. */
+        solaris_status_t destroyed = solaris_fakeip_destroy(manager->fakeip_store);
+        assert(destroyed == SOLARIS_OK);
+        (void)destroyed;
+        manager->fakeip_store = NULL;
+    }
     solaris_status_t rc = solaris_config_slots_destroy(manager->slots);
     assert(rc == SOLARIS_OK);
     (void)rc;
@@ -1684,7 +2144,8 @@ solaris_status_t solaris_engine_prepare_config(solaris_engine_t *engine, solaris
         *operation_id = 0;
     if (!engine || !image || !callback || !operation_id ||
         (options && ((options->trust_length && !options->trust_pem) || options->trust_length > 262144 ||
-                     (options->binding_count && !options->bindings))))
+                     (options->binding_count && !options->bindings) ||
+                     (options->fakeip_flags & ~(uint32_t)(SOLARIS_FAKEIP_HOST_DIRTY_RECORDED | SOLARIS_FAKEIP_HOST_FRESH_POOL)))))
         return solaris_error_set(error, SOLARIS_EINVAL, 0, "invalid configuration prepare inputs");
     size_t count;
     const solaris_config_listener_t *listeners = solaris_config_listeners(image, &count);
@@ -1742,6 +2203,7 @@ solaris_status_t solaris_engine_prepare_config(solaris_engine_t *engine, solaris
             }
         }
     }
+    request->fakeip_flags = options ? options->fakeip_flags : 0;
     request->trust_length = options ? options->trust_length : 0;
     if (request->trust_length) {
         request->trust = solaris_memory_allocate(manager->budget, request->trust_length);

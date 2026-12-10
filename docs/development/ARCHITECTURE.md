@@ -74,6 +74,7 @@ flowchart TD
 | `module descriptor` | 公开协议名与记录形态、离线配置编译与释放、宿主输入需求、实例工厂、依赖与能力声明 |
 
 接口采用 opaque state、C 结构体和 const vtable 组合。规则、DNS upstream、provider 使用各自的窄接口，不加入一个覆盖所有业务的巨型 vtable。
+DNS upstream 传输（udp/tcp/tls/https）与 outbound 一样以清单描述符登记并可单独裁剪（`src/contracts/dns/transport.h`）；域名规范化与 EXACT/SUFFIX/KEYWORD 匹配是路由与 DNS 共用的独立组件（`src/core/domain/`）。
 
 内部接口轮廓如下，类型细节由 M0/M1 的实现任务确定；它不是已发布头文件：
 

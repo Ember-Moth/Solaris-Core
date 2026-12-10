@@ -4,6 +4,8 @@
 #include "transport/socket/socket.h"
 #include "transport/tls/tls.h"
 
+/* One-shot exchange transports. TLS is the unpooled DoT form used by tests;
+ * resolver upstreams use the transport modules (contracts/dns/transport.h). */
 enum { SOLARIS_DNS_TRANSPORT_UDP = 1, SOLARIS_DNS_TRANSPORT_TCP = 2, SOLARIS_DNS_TRANSPORT_TLS = 3 };
 typedef struct solaris_dns_exchange solaris_dns_exchange_t;
 typedef struct solaris_dns_exchange_options {
@@ -19,6 +21,10 @@ typedef struct solaris_dns_exchange_options {
     solaris_tls_context_t *tls_trust;
     const char *tls_identity;
     int tls_require_alpn;
+    /* Optional egress carrier for TCP/TLS (null open = protected physical
+     * dialer). Context is borrowed until done; UDP rejects a carrier. The
+     * carrier opens the numeric upstream itself; no OS lookup is attempted. */
+    solaris_stream_factory_t carrier;
     /* Same-owner cleanup fence, including rejected start after scope creation. */
     solaris_scope_t *parent_scope;
 } solaris_dns_exchange_options_t;

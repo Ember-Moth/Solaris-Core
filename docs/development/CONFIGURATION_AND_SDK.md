@@ -30,7 +30,8 @@ Solaris Conf v1 是当前字节/文件入口的原生格式。下面第 1–2 �
 | `[Rule]` | 有序规则行 | 基础 matcher 与唯一且末尾的 FINAL |
 | `[Listener]` | 命名 HTTP/SOCKS5/mixed 监听 | 多监听、UDP 开关、独立认证选择 |
 | `[Authentication]` | 命名用户密码集合 | 可被 General/Listener 引用 |
-| `[DNS]` | 现有内部 DNS 服务配置 | 数值 UDP/TCP 上游、解析角色、hosts/cache；详见 1.7 |
+| `[DNS]` | 内部 DNS 服务配置 | 数值上游 URI、解析角色、出口、失败转移、hosts/cache；详见 1.7 |
+| `[DNS Policy]` | 有序域名策略 | 按域名/后缀选择有序上游列表；详见 1.7 |
 | `[Host]` | 数值地址集合或域名别名 | 双栈、多地址、别名与循环检测 |
 
 `[TUN]`、远程 include、脚本、MITM、托管 profile、Provider 与未列出的段不被接受。
@@ -124,7 +125,7 @@ Authentication 每个 profile 是逗号分隔的 `用户名=密码` 列表，至
 同一集合内的重复用户名拒绝。用户名中的等号、逗号可以整体引用；冒号是普通字符，不用于切分凭据。
 即使 profile 暂未被监听引用，其内容也进行完整校验。
 
-### 1.7 DNS 与 Host
+### 1.7 DNS、DNS Policy 与 Host
 
 ```ini
 [DNS]
@@ -133,16 +134,20 @@ use-system-hosts = false
 listen = 127.0.0.1:1053
 upstream = udp://127.0.0.1:5353, tcp://[::1]:5353
 proxy-upstream = 127.0.0.2
+failover-rcodes = servfail, refused
 ipv6 = true
 ipv6-wait-ms = 100
+
+[DNS Policy]
+DOMAIN-SUFFIX,corp.example,tcp://10.0.0.53?egress=Office,udp://10.0.0.54
+DOMAIN,api.example,udp://127.0.0.1:5354
 
 [Host]
 api.example = 127.0.0.2, ::1
 alias.example = api.example
 ```
 
-DNS 的所有上游必须是数字 IP，裸地址默认 UDP/53；也接受 `udp://`、`tcp://` 与显式端口。
-多个上游按顺序作传输故障切换。启用时必须显式设置 upstream，不内置公网 DNS，也不在该模式下回退系统查询。
+启用时必须显式设置 upstream，不内置公网 DNS，也不在该模式下回退系统查询。
 `enabled=false` 且宿主未要求 strict DNS 时，运行时可以使用系统 resolver；strict DNS 要求宿主提供网络快照、保护回调与有效上游。
 启用 DNS 且保留 `use-system-hosts=true` 时，prepare 要求显式宿主网络快照；没有该快照可设置 `use-system-hosts=false`。
 
@@ -151,13 +156,75 @@ DNS 的所有上游必须是数字 IP，裸地址默认 UDP/53；也接受 `udp:
 | `enabled` / `ipv6` | false / false |
 | `use-hosts` / `use-system-hosts` | true / true；系统 hosts 来自宿主快照 |
 | `ipv6-wait-ms` | 100 毫秒，0–10000 |
-| `upstream` | 客户端查询的上游列表，也是各角色的缺省值。每份列表最多 16 个数值端点 |
+| `upstream` | 客户端查询的上游列表，也是各角色的缺省值。每份列表 1–16 个上游 URI |
 | `route-upstream` | 目的 IP 路由规则触发域名解析时使用的有序列表。省略时使用 upstream。Direct 可复用本次路由选中的数值地址 |
 | `direct-upstream` / `proxy-upstream` / `bootstrap-upstream` | 独立角色列表；缺省使用显式 upstream 集合，不添加其他服务器 |
-| `mode` | 缺省或 normal；Fake-IP 答复尚未接线 |
+| `failover-rcodes` | 缺省为空：只有传输失败才尝试下一个上游。可列出 `servfail`、`refused`、`notimp`（不重复），收到这些 RCODE 时也尝试下一个上游 |
+| `mode` | `normal`（缺省）或 `fake-ip`。fake-ip 要求 `enabled=true` 且至少声明一个地址池 |
+| `fake-ip-range` / `fake-ip6-range` | Fake-IP 的 IPv4（前缀 8–30）/ IPv6（前缀 64–126）CIDR，缺省不启用该地址族。分配范围为 CIDR 去掉首地址（IPv4 另去掉末地址），每族最多 2^32−1 个、两族合计最多 65536 个活动映射 |
+| `fake-ip-filter` | 不使用 Fake-IP 的名称列表，最多 1024 项：`名称` 只匹配该名称，`+.名称` 匹配该名称及其子域；规范化同 DNS Policy |
+| `fake-ip-ttl` | 合成答复的 TTL，秒，1–3600，缺省 1 |
 | `cache-algorithm` | 缺省或 lru |
 | `cache-size` | 缺省/0 使用现有 4096 项上限，也可显式 4096；其他值暂不支持 |
 | `listen` | 缺省、空字符串或 `off` 关闭监听。启用时填写数字 IPv4:port 或 [IPv6]:port，端口 1–65535，同时设置 `enabled=true` |
+
+**上游 URI。** 写法为 `[scheme://]地址[:端口][?参数]`，列表在引号外的逗号处分隔。
+地址必须是数字 IPv4 或带方括号的 IPv6，不带 scope；主机名返回 ENOTSUP（上游主机名的 bootstrap 解析尚未实现），不经过 DNS 或系统查询。
+
+| scheme | 缺省端口 | 可用参数 |
+| --- | --- | --- |
+| 省略、`udp://` | 53 | 无。`egress` 只能是 DIRECT |
+| `tcp://` | 53 | `egress` |
+| `tls://` | 853 | `server-name`、`egress` |
+| `https://` | 443 | 路径（缺省 `/dns-query`，可打印 ASCII，最多 1024 字节）、`server-name`、`method`（`post` 缺省或 `get`）、`egress` |
+
+参数写成 `键=值`，以 `&` 分隔，键不能重复，未知或不适用于该 scheme 的键返回 ENOTSUP。不接受 userinfo、片段 `#`、百分号编码和路径（`https://` 除外）。
+`egress` 缺省为 DIRECT，即使用宿主网络策略保护的物理 socket；也可以填写 `[Proxy]` 节点或 `[Proxy Group]`/GLOBAL 组名，此时 DNS 连接经该出站建立。
+名称必须已定义，不能是 REJECT，不能含 `&`。经组出口时，每次新建上游连接使用该组当前选中的成员。
+多个上游按顺序尝试。传输失败（含连接、出口、协议校验错误）和 `failover-rcodes` 列出的 RCODE 进入下一个上游；NOERROR、NXDOMAIN 与 NODATA 是最终答复。
+全部失败时，若收到过 DNS 答复则返回最后一个，否则返回最后的传输错误。单个上游超时会耗尽同一请求的总期限（缺省 5 秒），不会再尝试后续上游。
+
+**Fake-IP。** 只有客户端查询角色（DNS 监听）的 IN A/AAAA 查询会得到合成地址；路由目的、Direct、代理服务器与 bootstrap 角色始终查询真实上游。
+Host 命中、`fake-ip-filter` 命中及其他类型（含 HTTPS/SVCB）照常解析。查询地址族没有地址池时返回无答案的 NOERROR，不向上游补查真实地址；
+地址池耗尽返回 SERVFAIL。合成答复不设 AA/AD、不进入 DNS 缓存，每次答复都把该地址的可见期延长到本次 TTL 结束。
+地址池范围不得与配置中的 DNS 上游、监听、Host 地址或数字节点服务器地址重叠，编译时报 EINVAL。
+
+HTTP/SOCKS5/mixed 代理入站连接或发送到地址池内的数字地址时，路由前先在 worker 0 的地址池按地址恢复域名：
+规则按该域名匹配（IP 规则仍可触发一次真实解析），出站拨号使用域名而非合成地址。TCP 流在整个生命周期持有该映射的租约；
+UDP association 的每个目的映射各自持有租约，回复报文的来源报告为客户端发送时使用的合成地址与端口。
+地址落在池内但没有映射时以 EACCESS 拒绝（fail-closed），不会把合成地址当作真实目的拨出。
+共享 lane 的出站（如 Direct UDP）上，若两个映射解析到同一个真实 IP:port，后出现的映射在首次发送前改用独立 lane，回复不会被归到错误的合成地址；lane 资源不足时该报文明确失败。
+
+地址池属于 engine，在第一次启用 Fake-IP 的 prepare 时创建，数值范围在 engine 生命周期内固定；之后 prepare 不同范围返回 ENOTSUP，需要新 engine。
+reload（包括关闭 Fake-IP 或修改 filter/TTL）不删除、不改绑已有映射，旧映射仍可恢复；同一 engine 的 stop/start 保留映射、可见期与隔离期，新分配从上次位置继续，不从池头重新分配。
+映射的地址在没有租约、最后一次可见期结束且再经过 60 秒隔离期后才可能复用给其他名称。宿主须在 prepare 选项中提供持久化声明，见 [SDK](SDK.md)。
+
+**加密上游。** 连接地址仍是数字 IP；`server-name` 是 TLS 身份（SNI 与证书校验名），可为 DNS 名称或不带方括号的 IP 字面量，缺省为该数字地址本身。
+证书链与身份按 prepare 的宿主 PEM 验证：每次 prepare 由该 PEM 创建一个共享、不可变的 trust 对象，配置了加密上游而没有 PEM 时 prepare 返回 EINVAL；不读取系统信任，没有关闭校验的开关。
+`tls://` 是 DNS-over-TLS（RFC 7858）：TLS 1.2 及以上，提供 ALPN `dot` 但不要求对方选择（对方选了其他协议则该连接失败），使用两字节长度帧并以连接内唯一的 ID 流水发送，回交时恢复原 ID。
+`https://` 是 DNS-over-HTTPS（RFC 8484），只用 HTTP/2：ALPN `h2` 与 TLS 1.2 的 ECDHE+AEAD 套件，不支持 HTTP/1.1。缺省 POST `application/dns-message`，`method=get` 改用 `?dns=` 的无填充 base64url；
+上游看到的 DNS ID 为 0，回交时恢复。`:authority` 为 `server-name`（非 443 端口时带端口）。只接受最终 200、无参数的 `application/dns-message`、与 content-length 一致且完整匹配的 DNS 答复，
+1xx 跳过（101 失败），3xx 视为失败且不跟随，拒绝 server push、trailer 与内容编码；`Age` 严格解析后从答复 TTL 中扣除（负答复的 SOA 先取 TTL 与 MINIMUM 的较小值）。
+GOAWAY 只在新连接上按原期限重试一次被证明未处理的流；RST_STREAM 与连接中断只结束受影响的查询。
+任何失败都不会降级为明文、HTTP/1.1 或改用其他地址，只按上面的失败转移进入下一个上游。TC 置位的答复视为传输错误。
+同一池键（传输、上游端点、`server-name`、HTTPS 路径、trust 对象、出口及其当前组成员、resolver/network revision）的查询复用连接，每条连接最多 16 个流水查询或并发流，空闲 30 秒关闭，建连与握手最长 5 秒且不超过等待查询的期限；
+任一键值变化后，新查询建立新连接，旧连接只为已经发出的旧查询排空，空闲后由服务关闭；网络代际变化与 engine 停止关闭全部连接。取消或超时的查询不打断同连接上的其他查询。
+每种 scheme 是一个独立的 DNS 传输模块（`udp`、`tcp`、`tls`、`https`，选项 `SOLARIS_ENABLE_DNS_UDP/TCP/DOT/DOH`，后两者在关闭 TLS 时随之关闭）。
+模块在 [modules/builtin.json](../../modules/builtin.json) 以 `dns_transport` 描述符登记：scheme、缺省端口、能力（可走出口、TLS 身份、HTTP 路径/方法）、可选的编译期补全，以及创建客户端、查询、取消、关闭。
+上面的 URI 解析与 DNS 服务只使用这一描述符，不按 scheme 分支；裁掉的模块使对应 scheme 返回 ENOTSUP，`dns_doh` 关闭时不下载、不链接 nghttp2；没有 `udp` 模块时宿主网络快照里的系统 DNS 服务器不可用。
+
+**DNS Policy。** 每行为 `DOMAIN,名称,上游[,上游...]` 或 `DOMAIN-SUFFIX,后缀,上游[,上游...]`，上游 1–16 个，语法同上。
+名称与匹配和 `[Rule]` 的 DOMAIN/DOMAIN-SUFFIX 完全相同（共享同一域名组件）：ASCII `[A-Za-z0-9_-]` label、折叠大小写、去除一个尾点（SUFFIX 另去除一个前导点）、总长不超过 255，不支持通配与非 ASCII。
+DOMAIN 只匹配该名称；DOMAIN-SUFFIX 匹配该名称及其按 label 对齐的子域。规则按文件顺序匹配，第一条命中生效，最多 1024 条；
+规范化后类型与名称相同的重复规则报 EINVAL。声明本段要求 `[DNS]` 中 `enabled=true`。
+策略只作用于客户端查询、路由目的和 Direct 目的三个角色，匹配名称是 Host 别名改写后真正发往上游的查询名；未命中时使用该角色的列表。
+代理服务器与 bootstrap 角色始终只使用各自的列表，不受策略影响。缓存按命中的策略与上游列表分别保存，不在不同列表间复用答案。
+
+**出口与依赖环。** 节点自身的服务器域名用代理服务器角色（`proxy-upstream`，缺省继承 upstream）解析。
+若某个上游的出口展开后包含以域名作为服务器地址的节点，它依赖代理服务器角色；编译时拒绝把这样的上游放进代理服务器或 bootstrap 角色的实际列表（含继承来的缺省列表），报 EINVAL 并指出上游位置。
+于是依赖关系只能由客户端/路由/Direct 角色单向指向代理服务器角色，后者只能使用 DIRECT 或数字服务器节点作为出口，不存在静态环。
+运行时再按查询角色检查：代理服务器与 bootstrap 角色的查询若在出口选到域名服务器节点（例如组切换后的成员），该上游以 EDEADLOCK 失败并转到下一个，不发起递归解析；
+请求的绝对期限贯穿出口连接、节点建连及其内部解析，重试不延长期限。网络代际变化仍按终止错误结束请求，不当作普通失败继续选路。
 
 示例在 IPv4 回环端口 1053 上提供 UDP 和 TCP，并使用端口 5353 上的独立上游。宿主只需一条名为 `dns`、协议为 `SOLARIS_LISTENER_DNS` 的监听记录。使用该 ID 在 prepare 时覆盖为端口 0，两个传输会绑定同一临时端口。prepared 与 active 的监听快照均报告真实端点。DNS 监听使用客户端查询角色的 `upstream`，并遵循 `use-hosts`。
 
@@ -173,7 +240,7 @@ Host 名称为 ASCII，折叠大小写、去除一个尾点；每个 label 最�
 不支持部分 label 通配、非 ASCII 或自动 IDNA。规范化后的重复模式（含 +. 展开重叠）与别名环拒绝。
 配置命中后不会因为地址族或别名结果缺失再落到系统 hosts；配置未命中才查询宿主系统层。内置 localhost 为 127.0.0.1，可由配置覆盖。
 别名在所属层内解析；外部终止别名保留为后续查询目标，编译时不联网。每项最多 16 个地址、别名最多 32 跳，配置与默认 hosts 合计最多 4096 项。
-加密 DNS URI、nameserver-policy、Fake-IP 答复及 TUN 自动接线不在当前原生配置范围，组件测试不能替代这些能力的验收。
+Fake-IP 检查点导入/导出、上游主机名的 bootstrap 解析及 TUN 自动接线不在当前原生配置范围，组件测试不能替代这些能力的验收。
 
 ### 1.8 输入预算
 

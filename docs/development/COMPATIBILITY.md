@@ -12,7 +12,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | 模块 registry/配置工厂 | 内部接口已实现；离线 `.conf` 编译时由各模块 compile 一次性生成节点配置并带行列号诊断，image 持有配置；prepare 只创建一个共享 TLS 信任对象并按 image 配置建实例；双 worker 配置/plan 交接、每 worker 运行时 bundle、失败整批回收与延后退休已接入 | M1-03 / M2-03 |
 | 单 datagram 多目的复用、空包/真实 source | Direct socket 路径已验证 | M1-02/M1-04 / G-UDP 子项 |
 | UDP association、目的映射/reply endpoint 服务 | 已实现；命名空间隔离、固定 worker/plan、双栈/域名、deadline/关闭本机验证；映射模式可查询 | M1-05 / G-UDP 基础子集 |
-| DNAT/Fake-IP 回复恢复、公网 NAT/设备行为 | 尚未实现/验证，不从本地端口复用推导 | M3 / G-UDP/G-DEVICE |
+| DNAT/Fake-IP 回复恢复、公网 NAT/设备行为 | 代理入站的 Fake-IP TCP/UDP 恢复、每映射租约、合成回复来源与 Direct 共享 lane 隔离已经 `.conf` → SDK 验证；其他 UDP 封装的同端点歧义、检查点公开导入导出、公网 NAT/设备行为未验证 | M3-F01–F04 / G-UDP/G-DEVICE |
 | 中立 TLS、裸 VLESS TCP/plain 或 TLS | 内部配置工厂已接入；固定 sing-box v1.12.12 双 worker/双栈/域名互通；显式 CA 与 identity 校验；encryption/flow 组合分别见下表，`.conf` → SDK 的 plain/TLS 与 XUDP 基线已验证 | M1-06a/b / G-INTEROP 子项 |
 | VLESS encryption | 已接入 `mlkem768x25519plus`，native/xorpub/random、1-RTT/0-RTT、X25519/ML-KEM 密钥及 relay 链；固定 Xray 的 TCP/XUDP/association 与独立 crypto fixture 本机通过 | M1-06c / G-INTEROP |
 | VLESS `xtls-rprx-vision` | 已接入 padding、内层 TLS 1.3 识别和双向 raw 切换；固定 Xray 的 TLS 1.3、三种 encryption 外观及 encryption-over-TLS 组合通过；基础 flow 拒绝 UDP 443，后缀 `-udp443` 放行 | M1-06d / G-INTEROP |
@@ -28,7 +28,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | 配置与控制 SDK | 离线编译、prepare/commit、模式/节点选择、owned 节点组/连接快照、连接关闭、流量、可取消测速与有界日志已公开；取消、乱序完成与回调屏障已实现 | M2-05a–d 已接通 |
 | prepare/commit/retire 配置事务 | 运行时 bundle、全局 revision CAS、物理监听复用/端口交换、失败回滚及旧连接/UDP lane 保活已接通；显式 stop 清空并排空全部代际 | M2-06 主配置/监听路径；完整配置差分与 M2-07 证据见开发计划 |
 | 最小系统域名解析 | TCP 与 UDP association 使用 getaddrinfo；底层 Direct UDP send 仍只接收数值地址 | M1-04/M1-05 |
-| DNS policy/DoH/DoT/Fake-IP | DNS/hosts/cache、UDP/TCP 服务和独立基础组件已有工作区实现；加密 URI、policy、Fake-IP 答复/TUN 接线未完成 | M3-01–M3-03 / G-UDP |
+| DNS policy/DoH/DoT/Fake-IP | DNS/hosts/cache、UDP/TCP 服务、原生域名策略、RCODE 失败转移、经节点/组的 TCP 上游出口与静态/运行时依赖环检查已接入并经 `.conf` → SDK 验证；Fake-IP 答复与代理入站恢复已接入；`tls://` DoT 与 `https://` DoH（仅 HTTP/2）连接池已接入；DoH HTTP/1.1、TUN 接线未完成 | M3-01–M3-03 / G-UDP |
 | 双栈 TUN 内部入站 | lwIP/system TCP、UDP association、宿主 packet/FD、Apple/Linux native 与 Wintun backend 已实现；合成 IP、回环 socket、模拟 ring 验证，真实系统路由/驱动未验收；[限制与用法](TUN.md) | M3-04 部分提前实现 / G-LIFE/G-UDP |
 | Android/Apple 系统 VPN 与薄绑定 | 尚未实现/真机未验证 | M3-05–M3-06 / G-DEVICE |
 | Provider、健康策略、Geo/RULE-SET、持久化 | 尚未实现 | M4 / G-CONFIG/G-RELOAD |
@@ -38,13 +38,14 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | REALITY/ShadowTLS/Restls/JLS/ECH/XHTTP/指纹等额外组合 | 生产出站/配置尚未接入；[五个 TLS 库补丁](TLS_BACKEND.md) 已实现，四种认证握手经独立对端验证；Vision 已在 M1-06d 验证 | M2-03/M5-02 / G-INTEROP |
 | Windows/Linux/OpenHarmony | M0 Windows/Linux CI 已通过；本批 Windows MinGW 32/64 位基础库与 C 宿主交叉链接通过，x64 DLL 仅导出 56 个公开 API；本批无 Windows/Linux 原生运行或远端 CI | M0-05/M5-03 / G-BUILD/G-DEVICE |
 | QUIC/Hysteria2/TUIC/DoQ/HTTP3 | 尚未实现 | M6-01 / G-INTEROP |
+| DNS-over-TLS / DNS-over-HTTPS（h2） | 已接入原生 `tls://`、`https://` 上游；独立 Python TLS 与 Go HTTP/2 对端、`.conf` → SDK → 代理流量与安装宿主验证；nghttp2 1.71.0 私有静态依赖，`udp`/`tcp`/`tls`/`https` 各为独立 DNS 传输模块，可分别裁剪（`SOLARIS_ENABLE_DNS_UDP/TCP/DOT/DOH`） | M3-02 / M3-D05 |
 | 多核吞吐、尾延迟、能耗改善 | 未测量 | M6-03–M6-04 / G-PERF |
 
 当前实现不接受旧项目的原 schema，也不提供 mihomo HTTP 控制器。原协议代码/探针保存在 Git 历史和文档归档中，其通过记录不计为新实现的支持状态。
 
 ## 原生配置边界
 
-支持 General、Proxy、Proxy Group、Rule、Listener、Authentication、DNS、Host；字段、单位、默认值和限额在[原生规范](CONFIGURATION_AND_SDK.md)统一维护。
+支持 General、Proxy、Proxy Group、Rule、Listener、Authentication、DNS、DNS Policy、Host；字段、单位、默认值和限额在[原生规范](CONFIGURATION_AND_SDK.md)统一维护。
 原生样本覆盖词法/凭据保真、完整消费、未知字段、源位置、内存预算、逐点分配失败、所有权与并发编译。
 `config_native_contract` 独立声明 owned 模型和真实 route job 的预期，覆盖 10 类规则、延迟 DNS、UDP 能力过滤与显式 FINAL。
 FINAL 所选节点缺少所需能力时拒绝，不回退 Direct；没有 Rule 的 direct/global 配置不能通过控制或模式继承进入 rule。

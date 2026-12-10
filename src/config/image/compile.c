@@ -262,6 +262,11 @@ static void node_compile(cfg_context_t *c, cfg_node_t *map, size_t index) {
         return;
     node->module = module_compile(c, module, view, path, map->line, map->column);
     node->requirements = solaris_module_config_requirements(node->module);
+    if (node->module && module->address) {
+        node->server = cfg_string(&c->image->arena, server->scalar, server->length);
+        if (!node->server)
+            cfg_fail(c, server, path, SOLARIS_ENOMEM, "configuration memory budget exhausted");
+    }
 }
 static void groups_compile(cfg_context_t *c, cfg_node_t *groups) {
     if (groups && !null_value(groups) && groups->kind != CFG_SEQUENCE) {

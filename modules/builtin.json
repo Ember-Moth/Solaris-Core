@@ -101,13 +101,38 @@
     {
       "name": "dns_exchange",
       "sources": [
-        "src/dns/exchange/exchange.c"
+        "src/dns/exchange/exchange.c",
+        "src/dns/transport/plain.c"
       ],
       "dependencies": [],
       "requires": [
         "dns_wire",
         "io",
         "runtime"
+      ]
+    },
+    {
+      "name": "dns_udp",
+      "option": "SOLARIS_ENABLE_DNS_UDP",
+      "dns_transport": "solaris_dns_udp_transport",
+      "sources": [
+        "src/dns/transport/udp.c"
+      ],
+      "dependencies": [],
+      "requires": [
+        "dns_exchange"
+      ]
+    },
+    {
+      "name": "dns_tcp",
+      "option": "SOLARIS_ENABLE_DNS_TCP",
+      "dns_transport": "solaris_dns_tcp_transport",
+      "sources": [
+        "src/dns/transport/tcp.c"
+      ],
+      "dependencies": [],
+      "requires": [
+        "dns_exchange"
       ]
     },
     {
@@ -122,8 +147,8 @@
       "requires": [
         "dns_cache",
         "dns_hosts",
-        "dns_exchange",
-        "runtime"
+        "runtime",
+        "domain_match"
       ]
     },
     {
@@ -147,6 +172,44 @@
         "boringssl"
       ],
       "requires": [
+        "io",
+        "runtime"
+      ]
+    },
+    {
+      "name": "dns_dot",
+      "option": "SOLARIS_ENABLE_DNS_DOT",
+      "dns_transport": "solaris_dns_tls_transport",
+      "sources": [
+        "src/dns/dot/client.c",
+        "src/dns/dot/connection.c",
+        "src/dns/dot/transport.c"
+      ],
+      "dependencies": [],
+      "requires": [
+        "dns_wire",
+        "tls",
+        "io",
+        "runtime"
+      ]
+    },
+    {
+      "name": "dns_doh",
+      "option": "SOLARIS_ENABLE_DNS_DOH",
+      "dns_transport": "solaris_dns_https_transport",
+      "sources": [
+        "src/dns/doh/parse.c",
+        "src/dns/doh/query.c",
+        "src/dns/doh/client.c",
+        "src/dns/doh/connection.c",
+        "src/dns/doh/transport.c"
+      ],
+      "dependencies": [
+        "nghttp2"
+      ],
+      "requires": [
+        "dns_wire",
+        "tls",
         "io",
         "runtime"
       ]
@@ -269,29 +332,29 @@
       "name": "direct",
       "option": "SOLARIS_ENABLE_DIRECT",
       "descriptor": "solaris_direct_module",
+      "sources": [
+        "src/adapters/outbound/direct/module.c"
+      ],
+      "dependencies": [],
       "requires": [
         "registry",
         "io",
         "runtime"
-      ],
-      "sources": [
-        "src/adapters/outbound/direct/module.c"
-      ],
-      "dependencies": []
+      ]
     },
     {
       "name": "block",
       "option": "SOLARIS_ENABLE_BLOCK",
       "descriptor": "solaris_block_module",
+      "sources": [
+        "src/adapters/outbound/block/module.c"
+      ],
+      "dependencies": [],
       "requires": [
         "registry",
         "io",
         "runtime"
-      ],
-      "sources": [
-        "src/adapters/outbound/block/module.c"
-      ],
-      "dependencies": []
+      ]
     },
     {
       "name": "session",
@@ -498,6 +561,13 @@
       ]
     },
     {
+      "name": "domain_match",
+      "sources": [
+        "src/core/domain/domain.c"
+      ],
+      "dependencies": []
+    },
+    {
       "name": "route_policy",
       "sources": [
         "src/policy/route/rule.c",
@@ -506,7 +576,8 @@
       "dependencies": [],
       "requires": [
         "flow_plan",
-        "runtime"
+        "runtime",
+        "domain_match"
       ]
     },
     {

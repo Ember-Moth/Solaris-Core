@@ -202,9 +202,10 @@ static void setup(void *context, solaris_status_t status)
         {"alias.test", SOLARIS_HOSTS_ALIAS, NULL, 0u, "upstream.test"}};
     CHECK(solaris_hosts_build(e->budget, entries, 2u, NULL, 0u, NULL, &e->hosts, NULL) == SOLARIS_OK);
     solaris_dns_upstream_t upstreams[2]; memset(upstreams, 0, sizeof(upstreams));
-    upstreams[0].id = 101u; upstreams[0].transport = mode(e, "tcp") || mode(e, "failover") ? SOLARIS_DNS_TRANSPORT_TCP : SOLARIS_DNS_TRANSPORT_UDP;
+    upstreams[0].id = 101u; upstreams[0].transport = mode(e, "tcp") || mode(e, "failover") ? solaris_dns_transport_find("tcp", 3) :
+        solaris_dns_transport_find("udp", 3);
     CHECK(solaris_address_parse("127.0.0.1", mode(e, "failover") ? e->bad_port : e->port, &upstreams[0].address) == SOLARIS_OK);
-    upstreams[1] = upstreams[0]; upstreams[1].id = 102u; upstreams[1].transport = SOLARIS_DNS_TRANSPORT_UDP; upstreams[1].address.port = e->port;
+    upstreams[1] = upstreams[0]; upstreams[1].id = 102u; upstreams[1].transport = solaris_dns_transport_find("udp", 3); upstreams[1].address.port = e->port;
     solaris_dns_resolver_view_options_t view; solaris_dns_resolver_view_options_init(&view);
     view.resolver_revision = 12u; view.network_revision = 13u; view.hosts = !strncmp(e->mode, "system", 6) ? NULL : e->hosts;
     view.wire_use_hosts = !(mode(e, "hosts_off") || mode(e, "lookup_hosts"));

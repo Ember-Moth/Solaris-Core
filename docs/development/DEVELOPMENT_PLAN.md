@@ -23,7 +23,7 @@ Solaris Conf v1 与 M3 基础组件已合入 main。M3-01 当前验证安装宿�
 | M2 | 按原阶段范围完成实现与本机功能验收 | SDK、控制/观测与配置事务保留；YAML 差分记录见 5.11；原生 `.conf` 单列 CFG 任务 |
 | CFG 原生配置迁移 | CFG-01–04 已完成实现与本机验收 | 原生编译、统一模型、SDK/宿主、29 个模型/路由样本；旧 parser/libyaml 移除、参考工具归档 |
 | CFG-05 出站字段归属模块 | 已实现并完成本机验收，记录见 2.1 之后的 CFG-05 小节 | 模块 compile 成为 `[Proxy]` 字段唯一来源并只在离线编译运行一次；prepare 只建一个共享 TLS 信任对象 |
-| M3 | DNS/Fake-IP/bridge/platform 基础已合入，M3-01 已验证安装宿主解析角色 | 原生配置与本批宿主验收见 6.11，完整 VPN 接线与平台验收仍在后续工作包 |
+| M3 | DNS/Fake-IP/bridge/platform 基础已合入；域名策略、DNS 出口与依赖环、DoT、DoH（h2）、Fake-IP 答复与代理入站恢复已经安装宿主验证 | 原生配置与本批宿主验收见 6.11；Fake-IP 公开检查点、DoH HTTP/1.1、strict TUN、DNS 劫持与平台验收仍在后续工作包 |
 | M4–M6 | 未开始，按需求排期 | 策略/资源管理、协议/平台、性能；不以补齐第三方功能清单为目标 |
 | 新 SDK/生命周期/安装消费验收 | macOS arm64 原生配置验收通过 | 本次共享 99 项、静态安装/配置 6 项、裁剪 47 项、相关 ASan/UBSan 21 项；更早记录保留在对应阶段 |
 | 远端 CI | `32a4163` 的 Solaris SDK 矩阵 12/12 通过 | 包含 macOS、Windows、Ubuntu 共享和静态 SDK、两种 sanitizer、三种裁剪及 fuzz。[运行记录](https://github.com/Ember-Moth/Solaris-Core/actions/runs/43556328869) |
@@ -1019,7 +1019,43 @@ M3-01 的 DNS 角色通过 `config_dns_roles_contract` 从文件编译、prepare
 
 本地 UDP/TCP DNS 监听已接入原生 `[DNS] listen` 与公开监听快照。验收入口 `dns_listener_contract` 和 `installed_consumer` 覆盖 UDP/TCP 同端口、候选接纳隔离、绑定失败回滚、EDNS/TC、TCP 流水、跨连接取消，以及热更新和停启排空。`config_slots_contract` 覆盖成对绑定期间的逐点分配失败与端口回收。
 
-后续 M3-01 优先项为域名与后缀策略、严格网络模式下各角色的集成验收。
+域名策略、RCODE 失败转移与 DNS 上游出口（M3-01d、M3-02d 的依赖环部分，M3-D04）已接入原生 `[DNS Policy]`、`failover-rcodes` 与上游 URI 的 `egress` 参数，规范见 [§1.7](CONFIGURATION_AND_SDK.md#17-dnsdns-policy-与-host)。
+策略只作用于客户端查询、路由目的与 Direct 目的，按别名改写后的查询名首条命中，缓存按策略/上游集合分开；代理服务器与 bootstrap 角色只用各自列表。
+出口经该代配置 bundle 在 worker 0 上取得节点或组当前成员的 plan 租约，经保持调用方 parent scope 的 carrier 建立 TCP 上游连接；UDP 上游不能走代理出口。
+编译期拒绝代理服务器/bootstrap 角色（含继承列表）经域名服务器节点出口的上游；运行时按查询角色再次检查组当前成员，命中则以 EDEADLOCK 跳过该上游，原始绝对期限贯穿出口建连与节点自身解析。
+验收入口：`dns_policy_contract`（三个独立 UDP/TCP 对端：名称/后缀、角色隔离、缓存键、SERVFAIL 转移与耗尽、出口租约释放、角色环检查、已退休出口）、
+`config_dns_contract`（URI/参数/策略/RCODE/环的诊断与逐点分配失败）、`config_dns_roles_contract` 与 `installed_consumer`（`.conf` → 公开 SDK → SOCKS5 入站真实流量：策略后缀解析、DNS-over-TCP 经 SOCKS5 节点出口、重载时环配置被拒且旧配置保留）。
+
+Fake-IP 答复与恢复（M3-03a–c）已接入原生 `mode=fake-ip`、`fake-ip-range`/`fake-ip6-range`、`fake-ip-filter`、`fake-ip-ttl`，规范见 §1.7，宿主声明见 [SDK](SDK.md)。
+地址池属于 engine，固定在 worker 0，第一次启用时按 CIDR 创建，范围在 engine 生命周期内不可改；DNS 监听的客户端查询角色从池中合成 A/AAAA，其他角色始终真实解析。
+代理入站的 route job 在规则前经两个预留 deferred 节点跨 owner 恢复名称，结果携带映射租约；TCP 连接持有到关闭，UDP association 每个目的映射各自持有，回复来源恢复为合成地址。
+共享 lane 的出站上，与已翻译映射端点冲突的映射在首次发送前改用独立 lane；池内未映射地址以 EACCESS 拒绝。reload 不回收映射，stop 只关闭分配，同一 engine 重启后继续使用原池。
+验收入口：`config_dns_fakeip_contract`（安装宿主样式的 C host：池答复/TTL/AA-AD、filter/Host/其他类型、无声明拒绝、SOCKS5 TCP 恢复与保活、UDP 三映射同一真实端点的来源恢复与隔离、fail-closed、reload 关闭 Fake-IP 后旧映射仍可恢复、范围变更拒绝、stop/start 不重分配）、
+`route_contract`（恢复阶段、租约转移/释放、取消与未知地址）、`config_dns_contract`（字段、CIDR、重叠与逐点分配失败）、`fakeip_pool_contract`（组件）。
+M3-F04 的公开检查点导入/导出尚未提供：组件 `solaris_fakeip_seal/import` 及其失败样本已有契约测试，但宿主无法通过 SDK 取得或安装 sealed checkpoint，因此 M3-F04 仍未完成。
+M3-F02 只在 Direct 等共享 lane 出站上证明了发送前隔离；native SS、UoT、XUDP 等封装下的同端点歧义尚未分别验证。
+
+DoT（M3-02b 的 DoT 部分）已接入原生 `tls://` 上游：`src/dns/dot/` 提供按池键复用的客户端（流水查询、连接内唯一 ID、每查询取消/期限、未写出查询在原期限内重试一次、最多一条活动加一条排空连接、空闲关闭），
+DNS 服务按传输、端点、身份、trust 对象、出口及当前组成员、resolver/network revision 持有客户端，键变化后旧客户端在空闲时关闭，网络代际变化与停止关闭全部客户端。
+prepare 用宿主 PEM 为本次候选创建一个共享 trust 对象。验收入口：`dns_dot_contract`（组件：约 40 个场景 × 双栈，含错误 CA/SNI、明文对端、TC、拆粘包、乱序、取消、重试、逐点分配失败，ASan 通过）、
+`config_dns_encrypted_contract` 与 `installed_consumer`（示例宿主：连接复用、IP/名称身份、经 SOCKS5 节点出口、身份不符与明文对端不降级、更换 trust 后新查询不复用旧连接且旧连接被关闭）。
+
+DoH（M3-02a 的 HTTP/2 codec 与 M3-02b 的 DoH 部分）已接入原生 `https://` 上游：nghttp2 1.71.0（revision `80dcb81`、源码与许可证哈希锁定于 [lock](../../dependencies/lock.json) 与 manifest）以 `solaris_private_nghttp2_` 前缀私有静态链接，
+allocator 计入 engine 预算，只在 `dns_doh` 模块启用时下载与编译；`SOLARIS_ENABLE_DNS_DOH=OFF` 的构建不下载、不链接 nghttp2。`src/dns/doh/` 提供按池键复用的 HTTP/2 客户端，DNS 服务与 DoT 共用同一客户端登记与关闭规则。
+验收入口：`dns_doh_contract`（组件：独立 Go HTTP/2 对端约 200 个用例，含 POST/GET、ID 0、Age/负答复、状态码/media type/长度/trailer/push/重定向、GOAWAY 重试规则、RST_STREAM、PING、取消、逐点分配失败，ASan 通过）、
+`nghttp2_private_symbols`、`solaris_doh_fuzz`（Age/media type/路径/authority/base64url/Age 重写解析）、`config_dns_encrypted_contract` 与 `installed_consumer`（DNS 监听经 DoH 答复、POST/GET、Age 扣除、不跟随重定向、连接复用、经 SOCKS5 节点出口及经 DoH 解析的真实代理流量）。
+HTTP/1.1 兼容、fallback 的网络代际与宿主系统 DNS 更新仍未实现；M3-D05 的“显式 H1 互通”因此未覆盖。
+
+本批 DNS 补完的本机验证（macOS arm64，Homebrew clang；最终以模块化后的 `acd555f` 为准）：DNS 上游传输已拆为 `dns_udp`/`dns_tcp`/`dns_dot`/`dns_doh` 四个清单模块，
+域名规范化与匹配由路由与 DNS 共用 `core/domain`。共享构建全量 107/107；静态构建全量 106/107（失败项为与 DNS 无关的 sing-box `shadowsocks_interop_contract`，与 ASan 构建和 fuzz 并行时失败，单独重跑 3/3 通过）；
+`SOLARIS_ENABLE_DNS_DOT=OFF`、`SOLARIS_ENABLE_DNS_DOH=OFF` 构建全量 103/103（`_deps`、配置日志与 `libsolaris.dylib` 均无 nghttp2/sfparse/DoT/DoH 痕迹）；四个传输全部关闭时库可构建且生成的传输登记为空；
+`SOLARIS_SANITIZER=address` 的 `sdk_smoke|*_contract` 99/99；按 CI 配方构建 `solaris_parser_fuzz`、`solaris_config_fuzz`、`solaris_doh_fuzz`，配置 fuzz 60 秒 467,983 次、DoH fuzz 30 秒 3,310,313 次，无崩溃。
+验收 ID 对应：M3-D03（`dns_policy_contract`、`dns_cache_contract`、`dns_service_contract`）、
+M3-D04（`dns_policy_contract`、`config_dns_contract`、`config_dns_roles_contract`）、M3-D05（`dns_dot_contract`、`dns_doh_contract`、`config_dns_encrypted_contract`，不含 H1）、
+M3-F01/F03（`config_dns_fakeip_contract`、`route_contract`、`fakeip_pool_contract`）、M3-F02（仅 Direct 共享 lane，见上）、M3-F04（仅组件，公开检查点未提供）。
+未验证：Linux/Windows、TSan、远端 CI；DoT/DoH 的 strict TUN 保护路径（M3-D06）不在本批范围。
+
+后续 M3-01 优先项为严格网络模式下各角色的集成验收。
 
 ## 7. M4：按需策略与资源管理
 

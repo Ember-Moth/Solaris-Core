@@ -23,16 +23,23 @@ def main():
     # Mach-O emits this with an extra ABI underscore; normalize only this
     # exact compiler symbol so dependency functions still require a prefix.
     instrumentation = 'asan_globals_registered'
+    # ASan adds a "__odr_asan_gen_<global>" twin for every instrumented data
+    # global (nghttp2's static tables). Judge the wrapped name, so the vendor
+    # variable it shadows must still carry the private prefix.
+    odr_twin = 'odr_asan_gen_'
     # MSVC emits these UCRT inline definitions into objects using fprintf.
     # They are runtime symbols, not llhttp entry points. Keep the COFF list exact.
     crt_symbols = {'?_OptionsStorage@?1??__local_stdio_printf_options@@9@9',
                    '_local_stdio_printf_options', 'fprintf', 'vfprintf_l'} if sys.platform == 'win32' else set()
+    def judged(symbol):
+        stripped = symbol.lstrip('_')
+        return stripped[len(odr_twin):] if stripped.startswith(odr_twin) else symbol
     unexpected = sorted(symbol for symbol in symbols
-                        if not symbol.startswith(args.prefix + '_') and symbol.lstrip('_') != instrumentation
+                        if not judged(symbol).startswith(args.prefix + '_') and symbol.lstrip('_') != instrumentation
                         and symbol not in crt_symbols)
     if unexpected:
         raise SystemExit('Unprefixed dependency globals: ' + ', '.join(unexpected))
-    count = sum(symbol.startswith(args.prefix + '_') for symbol in symbols)
+    count = sum(judged(symbol).startswith(args.prefix + '_') for symbol in symbols)
     print(f'{count} dependency globals use {args.prefix}_')
 
 

@@ -17,6 +17,10 @@ typedef struct solaris_config_node {
      * prepare checks them against host input (the TLS trust bundle) without
      * ever recompiling the node. */
     uint32_t requirements;
+    /* The configured server text (numeric address or name) of a module that
+     * takes an address positional; NULL for local modules. Owned by the image
+     * and used only by protocol-neutral checks such as DNS dependency cycles. */
+    const char *server;
     uint32_t line, column;
 } solaris_config_node_t;
 typedef struct solaris_config_group {

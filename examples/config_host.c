@@ -17,6 +17,10 @@ typedef struct host {
     size_t trust_length;
     char *configuration;
     int ephemeral;
+    /* Fake-IP host attestations. This example keeps no durable state, so the
+     * operator asserts them on the command line; a real host records a dirty
+     * marker before every start and knows whether the range was ever used. */
+    uint32_t fakeip_flags;
 } host_t;
 typedef struct completion {
     atomic_int done;
@@ -70,6 +74,34 @@ static FILE *open_file(const char *path)
     file = fopen(path, "rb");
 #endif
     return file;
+}
+/* Reads a bounded PEM trust bundle; NULL on failure. Caller frees. */
+static void *read_trust(const char *path, size_t *length_out)
+{
+    FILE *file = open_file(path);
+    long length = -1;
+    if (file && !fseek(file, 0, SEEK_END))
+        length = ftell(file);
+    void *data = NULL;
+    if (file && length > 0 && length <= 262144 && !fseek(file, 0, SEEK_SET)) {
+        data = malloc((size_t)length);
+        if (data && fread(data, 1, (size_t)length, file) != (size_t)length) {
+            free(data);
+            data = NULL;
+        }
+    }
+    if (file)
+        fclose(file);
+    *length_out = data ? (size_t)length : 0;
+    return data;
+}
+static void replace_trust(host_t *host, void *trust, size_t length)
+{
+    for (size_t i = 0; i < host->trust_length; ++i)
+        ((volatile unsigned char *)host->trust)[i] = 0;
+    free(host->trust);
+    host->trust = trust;
+    host->trust_length = length;
 }
 static int number(const char *text, uint64_t *out)
 {
@@ -237,6 +269,7 @@ static solaris_status_t activate(host_t *host, solaris_config_t *image, solaris_
     solaris_config_prepare_options_init(&options);
     options.trust_pem = host->trust;
     options.trust_length = host->trust_length;
+    options.fakeip_flags = host->fakeip_flags;
     options.bindings = bindings;
     options.binding_count = bindings ? info.listener_count : 0;
     completion_t completion;
@@ -513,6 +546,13 @@ static int command(host_t *host, int count, char **words)
             response("logs", SOLARIS_EINVAL, NULL);
         else
             logs(host, cursor);
+    } else if (count == 2 && !strcmp(words[0], "trust")) {
+        /* Later prepares (load/start) use this host trust bundle. */
+        size_t length = 0;
+        void *trust = read_trust(words[1], &length);
+        if (trust)
+            replace_trust(host, trust, length);
+        response("trust", trust ? SOLARIS_OK : SOLARIS_EINVAL, trust ? NULL : "cannot read bounded trust file");
     } else if (count == 2 && !strcmp(words[0], "load")) {
         solaris_error_t error = {0};
         solaris_status_t rc = load(host, words[1], &error);
@@ -576,7 +616,7 @@ static int command(host_t *host, int count, char **words)
     } else if (count == 1 && !strcmp(words[0], "help"))
         response("help", SOLARIS_OK,
                  "status | listeners | nodes | mode rule|global|direct | select GROUP NODE | probe TARGET URL [MS] | "
-                 "connections | close GENERATION ID | close all | traffic | logs [CURSOR] | load PATH | stop | start | "
+                 "connections | close GENERATION ID | close all | traffic | logs [CURSOR] | trust PATH | load PATH | stop | start | "
                  "quit");
     else
         response(words[0], SOLARIS_EINVAL, "unknown command or invalid arguments; use help");
@@ -585,15 +625,23 @@ static int command(host_t *host, int count, char **words)
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s CONFIG.conf [--trust CA.pem] [--workers N] [--ephemeral] [--check]\n", argv[0]);
+        fprintf(stderr,
+                "usage: %s CONFIG.conf [--trust CA.pem] [--workers N] [--ephemeral] [--check] "
+                "[--fakeip-dirty] [--fakeip-fresh]\n",
+                argv[0]);
         return 2;
     }
     const char *path = argv[1], *trust_file = NULL;
     uint64_t workers = 2;
     int ephemeral = 0, check = 0;
+    uint32_t fakeip_flags = 0;
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--ephemeral"))
             ephemeral = 1;
+        else if (!strcmp(argv[i], "--fakeip-dirty"))
+            fakeip_flags |= SOLARIS_FAKEIP_HOST_DIRTY_RECORDED;
+        else if (!strcmp(argv[i], "--fakeip-fresh"))
+            fakeip_flags |= SOLARIS_FAKEIP_HOST_DIRTY_RECORDED | SOLARIS_FAKEIP_HOST_FRESH_POOL;
         else if (!strcmp(argv[i], "--check"))
             check = 1;
         else if (!strcmp(argv[i], "--trust") && i + 1 < argc)
@@ -617,7 +665,7 @@ int main(int argc, char **argv)
         solaris_config_release(image);
         return rc == SOLARIS_OK ? 0 : 2;
     }
-    host_t host = {.ephemeral = ephemeral};
+    host_t host = {.ephemeral = ephemeral, .fakeip_flags = fakeip_flags};
     atomic_init(&host.completed, 0);
     host.configuration = copy_string(path);
     if (!host.configuration) {

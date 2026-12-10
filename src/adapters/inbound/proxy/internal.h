@@ -42,6 +42,8 @@ struct proxy_connection {
     void *callback_context;
     solaris_tcp_relay_t *relay;
     solaris_route_job_t *route_job;
+    /* Fake-IP mapping pin from routing; held until this flow is destroyed. */
+    solaris_route_lease_t restore_lease;
     int context_retained;
     solaris_proxy_context_t capture;
     solaris_tracked_flow_t *flow;
