@@ -2,6 +2,9 @@
 #include "support/runtime/files.h"
 #include "contracts/module/module.h"
 #include "support/runtime/event.h"
+#include "support/outbound/view.h"
+#include "transport/tls/tls.h"
+#include "solaris_builtin_modules.h"
 #include "observe/connections/tracker.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +15,8 @@
 typedef struct udp_case {
     solaris_executor_t *owner;
     solaris_module_config_t *config;
+    solaris_tls_context_t *trust;
+    size_t pending_bytes;
     solaris_replay_store_t *replay;
     solaris_datagram_t *channel;
     solaris_deadline_t *timer;
@@ -141,7 +146,8 @@ static void pump(udp_case_t *test)
 static void start(void *context, solaris_status_t status)
 {
     udp_case_t *test = context; CHECK(status == SOLARIS_OK);
-    solaris_module_services_t services = {.owner = test->owner, .replay = test->replay, .dialer = {.traffic = test->traffic}};
+    solaris_module_services_t services = {.owner = test->owner, .replay = test->replay, .trust = test->trust,
+        .dialer = {.traffic = test->traffic, .pending_byte_limit = test->pending_bytes, .pending_request_limit = 1u}};
     solaris_module_instance_t *instance;
     CHECK(solaris_module_create(test->config, &services, NULL, NULL, &instance, NULL) == SOLARIS_OK);
     solaris_dial_plan_t source, observed; CHECK(solaris_module_plan_acquire(instance, 7u, &source) == SOLARIS_OK);
@@ -154,16 +160,6 @@ static void start(void *context, solaris_status_t status)
     if (test->mode == 1) CHECK(solaris_datagram_close(test->channel) == SOLARIS_OK);
     solaris_test_event_signal(&test->ready);
 }
-static solaris_config_field_t string_field(const char *name, const char *value)
-{
-    solaris_config_field_t field = {.name = name, .value = {.kind = SOLARIS_CONFIG_STRING}};
-    field.value.value.string.data = value; field.value.value.string.length = strlen(value); return field;
-}
-static solaris_config_field_t integer_field(const char *name, int64_t value)
-{
-    solaris_config_field_t field = {.name = name, .value = {.kind = SOLARIS_CONFIG_INTEGER}};
-    field.value.value.integer = value; return field;
-}
 int main(int argc, char **argv)
 {
     CHECK(argc >= 10 && argc <= 14);
@@ -174,33 +170,38 @@ int main(int argc, char **argv)
     solaris_replay_store_t *replay; CHECK(solaris_replay_create(budget, 1024u, 0u, NULL, NULL, &replay) == SOLARIS_OK);
     solaris_tracker_t *tracker; CHECK(solaris_tracker_create(budget, 8u, 8u, &tracker) == SOLARIS_OK);
     solaris_registry_t *registry; CHECK(solaris_builtin_registry_create(budget, &registry, NULL) == SOLARIS_OK);
-    solaris_config_field_t fields[16]; size_t count = 0u;
-    fields[count++] = string_field("server", argv[9]); fields[count++] = integer_field("port", atoi(argv[2]));
+    solaris_test_view_t view; solaris_test_view_init(&view);
+    solaris_test_view_text(&view, "server", argv[9]); solaris_test_view_text(&view, "port", argv[2]);
     if (strcmp(argv[1], "socks5") == 0) {
         if (strcmp(argv[3], "-") != 0 || strcmp(argv[4], "-") != 0) {
-            fields[count++] = string_field("username", argv[4]); fields[count++] = string_field("password", argv[3]);
+            solaris_test_view_text(&view, "username", argv[4]); solaris_test_view_text(&view, "password", argv[3]);
         }
-    } else fields[count++] = string_field(strcmp(argv[1], "vless") == 0 ? "uuid" : "password", argv[3]);
-    fields[count++] = integer_field("pending-bytes", uot ? 65535 : 65000);
-    fields[count++] = integer_field("pending-requests", 1);
+    } else solaris_test_view_text(&view, strcmp(argv[1], "vless") == 0 ? "uuid" : "password", argv[3]);
     if (strcmp(argv[1], "socks5") != 0 && strcmp(argv[4], "-") != 0) {
-        fields[count++] = string_field("cipher", argv[4]);
-        fields[count++] = (solaris_config_field_t){.name = "udp-over-tcp", .value = {.kind = SOLARIS_CONFIG_BOOL, .value.boolean = uot}};
+        solaris_test_view_text(&view, "encrypt-method", argv[4]);
+        solaris_test_view_text(&view, "udp-over-tcp", uot ? "true" : "false");
+        if (uot) solaris_test_view_text(&view, "udp-over-tcp-version", "2");
     }
     char pem[16384];
+    solaris_tls_context_t *trust = NULL;
     if (argc >= 12 && strcmp(argv[11], "-") != 0) {
         FILE *file = solaris_test_fopen(argv[11], "rb"); CHECK(file != NULL);
         size_t size = fread(pem, 1u, sizeof(pem) - 1u, file); fclose(file); CHECK(size > 0u); pem[size] = '\0';
-        fields[count++] = (solaris_config_field_t){.name = "tls", .value = {.kind = SOLARIS_CONFIG_BOOL, .value.boolean = 1}};
-        fields[count++] = string_field("servername", "localhost"); fields[count++] = string_field("ca-pem", pem);
+        if (strcmp(argv[1], "vless") == 0) solaris_test_view_text(&view, "tls", "true");
+        solaris_test_view_text(&view, "tls-server-name", "localhost");
+#if SOLARIS_HAS_TLS
+        CHECK(solaris_tls_context_create(budget, pem, size, &trust) == SOLARIS_OK);
+#else
+        CHECK(0);
+#endif
     }
-    if (argc >= 13) fields[count++] = string_field("encryption", argv[12]);
-    if (argc == 14) fields[count++] = string_field("flow", argv[13]);
-    solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP, .value.map = {.fields = fields, .count = count}};
-    solaris_module_config_t *config; CHECK(solaris_registry_compile(registry, argv[1], &view, &config, NULL) == SOLARIS_OK);
+    if (argc >= 13) solaris_test_view_text(&view, "encryption", argv[12]);
+    if (argc == 14) solaris_test_view_text(&view, "flow", argv[13]);
+    solaris_module_config_t *config; CHECK(solaris_registry_compile(registry, argv[1], &view.view, NULL, &config, NULL) == SOLARIS_OK);
     solaris_registry_destroy(registry); udp_case_t cases[2] = {{0}};
     for (unsigned int i = 0u; i < 2u; ++i) {
-        udp_case_t *test = &cases[i]; test->config = config; test->replay = replay; test->mode = atoi(argv[8]) >= 4 ? 0 : atoi(argv[8]);
+        udp_case_t *test = &cases[i]; test->config = config; test->replay = replay; test->trust = trust;
+        test->pending_bytes = uot ? 65535u : 65000u; test->mode = atoi(argv[8]) >= 4 ? 0 : atoi(argv[8]);
         test->tracker = tracker;
         test->advance = (solaris_deferred_t){.run = advance, .context = test};
         CHECK(solaris_traffic_counter_create(budget, &test->traffic) == SOLARIS_OK);
@@ -244,6 +245,9 @@ int main(int argc, char **argv)
         solaris_test_event_destroy(&test->ready); solaris_test_event_destroy(&test->done);
     }
     solaris_replay_release(replay);
+#if SOLARIS_HAS_TLS
+    solaris_tls_context_release(trust);
+#endif
     solaris_tracker_totals_t totals; CHECK(solaris_tracker_totals(tracker, SOLARIS_FLOW_USER, &totals) == SOLARIS_OK && totals.closed == 2u && totals.active == 0u);
     if (cases[0].mode == 0) CHECK(totals.packets_read == 2u * PACKETS && totals.packets_written == 2u * PACKETS &&
         totals.bytes_read == cases[0].bytes + cases[1].bytes && totals.bytes_written == totals.bytes_read);

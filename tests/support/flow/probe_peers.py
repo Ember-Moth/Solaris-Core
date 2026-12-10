@@ -119,7 +119,9 @@ def main():
                 nonlocal expected
                 target = targets[("::1" if host == "[::1]" else "127.0.0.1", tls)]
                 base = f"{'https' if tls else 'http'}://{host}:{target}"
-                result = run_child([args.client, kind, str(port), credential, cipher, str(ca), str(cert) if tls else "-",
+                # Build modules use directory names; the probe takes the public protocol word.
+                word = {"block": "reject", "shadowsocks": "ss"}.get(kind, kind)
+                result = run_child([args.client, word, str(port), credential, cipher, str(ca), str(cert) if tls else "-",
                                          base + "/ok", base + "/fail", str(failure), *extra], capture_output=True, text=True, timeout=20)
                 if result.returncode:
                     logs = []

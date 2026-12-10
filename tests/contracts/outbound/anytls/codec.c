@@ -1,6 +1,7 @@
 #include "support/runtime/files.h"
 #include "adapters/outbound/anytls/internal.h"
 #include "contracts/module/module.h"
+#include "support/outbound/view.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,28 +50,45 @@ static void policy_tests(void)
     good = "stop=4294967295\n4000000000=17-17\n0=30-30";
     CHECK(solaris_anytls_policy_parse((const uint8_t *)good, strlen(good), &p) == SOLARIS_OK && p.stop == UINT32_MAX && p.packets[1] == 4000000000u);
 }
+typedef struct reports { unsigned count; const char *fields[8]; } reports_t;
+static void report(void *context, uint32_t line, uint32_t column, const char *field, solaris_status_t status, const char *message)
+{
+    reports_t *r = context; (void)status;
+    CHECK(line != 0u && column != 0u && strstr(message, "SECRET") == NULL);
+    if (r->count < 8u) r->fields[r->count] = field;
+    r->count++;
+}
 static void config_tests(solaris_budget_t *budget)
 {
-    solaris_config_field_t fields[] = {
-        {.name = "password", .value = {.kind = SOLARIS_CONFIG_STRING, .value.string = {"secret", 6u}}},
-        {.name = "server", .value = {.kind = SOLARIS_CONFIG_STRING, .value.string = {"localhost", 9u}}},
-        {.name = "port", .value = {.kind = SOLARIS_CONFIG_INTEGER, .value.integer = 443}},
-        {.name = "session-limit", .value = {.kind = SOLARIS_CONFIG_INTEGER, .value.integer = 2}},
-        {.name = "idle-session-check-interval-ms", .value = {.kind = SOLARIS_CONFIG_INTEGER, .value.integer = 20}},
-        {.name = "min-idle-session", .value = {.kind = SOLARIS_CONFIG_INTEGER, .value.integer = 2}}
-    };
-    solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP, .value.map = {fields, sizeof(fields)/sizeof(fields[0])}};
-    solaris_error_t error; void *compiled;
-    for (size_t i = 0u; i < 3u; ++i) {
-        fields[4].value.value.integer = i == 1u ? 0 : 20;
-        fields[5].value.value.integer = i == 2u ? 3 : 2;
-        compiled = NULL;
-        CHECK(solaris_anytls_module.compile(&view, budget, &compiled, &error) == SOLARIS_EINVAL);
-        /* Valid idle settings reach the independently required TLS check. */
-        const char *expected = i == 0u ? "tls at " : i == 1u ? "idle-session-check-interval-ms at " : "min-idle-session at ";
-        CHECK(strncmp(error.message, expected, strlen(expected)) == 0);
-        solaris_anytls_module.free_config(compiled);
-    }
+    solaris_test_view_t view; solaris_test_view_init(&view);
+    solaris_test_view_text(&view, "password", "SECRET-CREDENTIAL");
+    solaris_test_view_text(&view, "server", "localhost"); solaris_test_view_text(&view, "port", "443");
+    void *compiled = NULL;
+    CHECK(solaris_anytls_module.compile(&view.view, NULL, budget, &compiled) == SOLARIS_OK);
+    /* Defaults are the public ones; TLS is implied and needs host trust. */
+    const solaris_anytls_config_t *config = compiled;
+    CHECK(config->idle_ms == 30000u && config->idle_check_ms == 30000u && config->min_idle == 0u);
+    CHECK(config->proxy.tls && strcmp(config->proxy.identity, "localhost") == 0);
+    CHECK(solaris_anytls_module.requirements(compiled) == SOLARIS_MODULE_REQUIRES_TRUST);
+    solaris_anytls_module.free_config(compiled);
+    solaris_test_view_text(&view, "session-limit", "2");
+    solaris_test_view_text(&view, "idle-session-check-interval-ms", "0");
+    solaris_test_view_text(&view, "min-idle-session", "65");
+    solaris_test_view_text(&view, "tls-server-name", "a/b");
+    reports_t seen = {0}; solaris_config_sink_t sink = {&seen, report};
+    compiled = NULL;
+    CHECK(solaris_anytls_module.compile(&view.view, &sink, budget, &compiled) == SOLARIS_ENOTSUP);
+    solaris_anytls_module.free_config(compiled);
+    /* Every field error is reported, each naming its own field. */
+    CHECK(seen.count == 4u && strcmp(seen.fields[0], "unknown-field") == 0 &&
+          strcmp(seen.fields[1], "idle-session-check-interval-ms") == 0 && strcmp(seen.fields[2], "min-idle-session") == 0 &&
+          strcmp(seen.fields[3], "tls-server-name") == 0);
+    view.view.value.map.count = 2u; /* no port: required, like the password */
+    view.fields[0].name = "server"; view.fields[1].name = "tls-server-name";
+    seen.count = 0u; compiled = NULL;
+    CHECK(solaris_anytls_module.compile(&view.view, &sink, budget, &compiled) == SOLARIS_EINVAL);
+    solaris_anytls_module.free_config(compiled);
+    CHECK(seen.count == 2u && strcmp(seen.fields[0], "password") == 0 && strcmp(seen.fields[1], "port") == 0);
 }
 static void negotiation_tests(const char *root, solaris_anytls_parameters_t *parameters, solaris_budget_t *budget)
 {

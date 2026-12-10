@@ -337,12 +337,12 @@ static void failure_rollback(solaris_budget_t *budget, solaris_executor_t *owner
     solaris_config_module_set_release(set);
     printf("worker rollback: %zu allocation sites drained\n", count);
 }
-static solaris_status_t fake_compile(const solaris_config_view_t *view, solaris_budget_t *budget, void **out,
-                                     solaris_error_t *error)
+static solaris_status_t fake_compile(const solaris_config_view_t *view, const solaris_config_sink_t *sink,
+                                     solaris_budget_t *budget, void **out)
 {
     (void)view;
+    (void)sink;
     (void)budget;
-    (void)error;
     *out = NULL;
     return SOLARIS_OK;
 }
@@ -380,8 +380,12 @@ static void fake_closed(void *context)
 {
     ((fixture_t *)context)->fake_closed++;
 }
-static const solaris_outbound_module_t fake_module = {
-    "delayed-reject", NULL, 0, NULL, 0, 0, fake_compile, fake_free, fake_create, fake_retire, fake_destroy};
+static const solaris_outbound_module_t fake_module = {.name = "delayed-reject",
+                                                      .compile = fake_compile,
+                                                      .free_config = fake_free,
+                                                      .create = fake_create,
+                                                      .retire = fake_retire,
+                                                      .destroy = fake_destroy};
 static void reject_factory(void *context, solaris_status_t status)
 {
     fixture_t *f = context;
@@ -411,7 +415,7 @@ static void rejected_factory_barrier(solaris_budget_t *budget, solaris_executor_
     solaris_module_config_t *compiled;
     CHECK(solaris_registry_create(modules, 1, budget, &registry, NULL) == SOLARIS_OK);
     solaris_config_view_t empty = {.kind = SOLARIS_CONFIG_MAP};
-    CHECK(solaris_registry_compile(registry, "delayed-reject", &empty, &compiled, NULL) == SOLARIS_OK);
+    CHECK(solaris_registry_compile(registry, "delayed-reject", &empty, NULL, &compiled, NULL) == SOLARIS_OK);
     solaris_registry_destroy(registry);
     for (unsigned invalid = 0; invalid < 2; ++invalid) {
         fixture_t f;
@@ -480,7 +484,7 @@ static const char trust_pem[] = "-----BEGIN CERTIFICATE-----\n"
                                 "I8JAikiWK/KDV94L0DM=\n"
                                 "-----END CERTIFICATE-----\n";
 #endif
-static void tls_sets(solaris_budget_t *budget)
+static void tls_sets(solaris_budget_t *budget, allocations_t *a)
 {
 #if SOLARIS_HAS_ANYTLS
     solaris_config_t *image =
@@ -495,18 +499,54 @@ static void tls_sets(solaris_budget_t *budget)
     "FINAL,DIRECT\n");
     solaris_config_module_set_t *set = (void *)1;
     solaris_error_t error;
+    size_t baseline = solaris_budget_used(budget);
     CHECK(solaris_config_module_set_create(budget, image, NULL, 0, &set, &error) == SOLARIS_EINVAL && !set &&
-          strstr(error.message, "secured"));
-    CHECK(solaris_config_module_set_create(budget, image, "invalid trust", 13, &set, &error) == SOLARIS_EINVAL && !set);
+          strstr(error.message, "node secured at 6:") && strstr(error.message, "host TLS trust bundle is required"));
+    CHECK(solaris_config_module_set_create(budget, image, "invalid trust", 13, &set, &error) == SOLARIS_EINVAL && !set &&
+          strstr(error.message, "invalid"));
+    CHECK(solaris_budget_used(budget) == baseline);
+    atomic_store(&a->calls, 0);
     CHECK(solaris_config_module_set_create(budget, image, trust_pem, sizeof(trust_pem) - 1, &set, &error) ==
           SOLARIS_OK);
+    size_t one = atomic_load(&a->calls);
     size_t count;
     const solaris_config_node_t *nodes = solaris_config_nodes(image, &count);
-    CHECK(count == 3 && !solaris_config_get(nodes[2].fields, "ca-pem"));
+    /* Prepare reuses the image's compiled configurations; it never recompiles. */
+    CHECK(count == 3 && (nodes[2].requirements & SOLARIS_MODULE_REQUIRES_TRUST) && !nodes[0].requirements);
+    CHECK(solaris_config_module_set_count(set) == 3 && solaris_config_module_set_trust(set));
+    for (size_t i = 0; i < count; ++i)
+        CHECK(solaris_config_module_set_at(set, i) == nodes[i].module);
     solaris_config_release(image);
     solaris_config_module_set_release(set);
+    /* One immutable trust object per prepare, however many nodes use TLS. */
+    image = config("[General]\nconfig-version = 1\nmode = direct\n[Proxy]\n"
+                   "a = anytls, example.com, 443, password=secret\n"
+                   "b = anytls, example.net, 443, password=secret, tls-server-name=sni.example\n"
+#if SOLARIS_HAS_VLESS
+                   "c = vless, 127.0.0.1, 443, uuid=00000000-0000-0000-0000-000000000001, tls=true\n"
+                   "d = vless, 127.0.0.1, 443, uuid=00000000-0000-0000-0000-000000000001\n"
+#endif
+    );
+    atomic_store(&a->calls, 0);
+    CHECK(solaris_config_module_set_create(budget, image, trust_pem, sizeof(trust_pem) - 1, &set, &error) ==
+          SOLARIS_OK);
+    CHECK(atomic_load(&a->calls) == one && solaris_config_module_set_trust(set));
+#if SOLARIS_HAS_VLESS
+    nodes = solaris_config_nodes(image, &count);
+    CHECK(count == 6 && (nodes[4].requirements & SOLARIS_MODULE_REQUIRES_TRUST) && !nodes[5].requirements);
+#endif
+    solaris_config_module_set_release(set);
+    solaris_config_release(image);
+    /* No node needs trust: host PEM is ignored and no trust object exists. */
+    image = config("[General]\nconfig-version = 1\nmode = direct\n");
+    CHECK(solaris_config_module_set_create(budget, image, "unused", 6, &set, &error) == SOLARIS_OK);
+    CHECK(!solaris_config_module_set_trust(set));
+    solaris_config_module_set_release(set);
+    solaris_config_release(image);
+    CHECK(solaris_budget_used(budget) == baseline);
 #else
     (void)budget;
+    (void)a;
 #endif
 }
 int main(void)
@@ -523,7 +563,7 @@ int main(void)
     solaris_budget_t *budget;
     CHECK(solaris_budget_create(16 * 1024 * 1024, &services, &budget) == SOLARIS_OK);
     module_sets(budget, &allocations);
-    tls_sets(budget);
+    tls_sets(budget, &allocations);
     solaris_executor_t *owners[2];
     for (unsigned i = 0; i < 2; ++i) {
         solaris_executor_options_t options = {

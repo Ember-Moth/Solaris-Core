@@ -26,19 +26,60 @@ def main():
 
     minimal = run('explicit-direct', GENERAL + 'mode=direct\n')
     assert minimal['nodes'] == [
-        {'name': 'DIRECT', 'type': 'direct', 'udp': True, 'fields': {}},
-        {'name': 'REJECT', 'type': 'reject', 'udp': True, 'fields': {}}]
+        {'name': 'DIRECT', 'type': 'direct', 'udp': True, 'trust': False},
+        {'name': 'REJECT', 'type': 'reject', 'udp': True, 'trust': False}]
     assert minimal['groups'] == [{'name': 'GLOBAL', 'selected': 'DIRECT', 'members': ['DIRECT', 'REJECT']}]
     assert not minimal['listeners'] and not minimal['rules']
     spelling = run('literal-strings-decimal-port', GENERAL + 'mode=direct\n[Proxy]\n'
                    'p=socks5,x,0010,username=00123,password=08,udp-relay=false\n')
-    assert spelling['nodes'][2] == {'name': 'p', 'type': 'socks5', 'udp': False,
-                                   'fields': {'server': 'x', 'port': 10, 'username': '00123', 'password': '08'}}
+    assert spelling['nodes'][2] == {'name': 'p', 'type': 'socks5', 'udp': False, 'trust': False}
     # Two independent spellings normalize to the same non-source model.
     equivalent = run('quoted-decimal-port', GENERAL + 'mode="direct"\n[Proxy]\n'
                     '"p" = "socks5", "x", "10", username="00123", password="08", udp-relay="false"\n')
     for field in ('mode', 'nodes', 'groups', 'listeners', 'rules'):
         assert spelling[field] == equivalent[field], field
+
+    # Public protocol words are the module names; trust is marked offline.
+    caps = minimal['capabilities']
+    records = [('r=reject\n', {'name': 'r', 'type': 'reject', 'udp': True, 'trust': False})]
+    if caps['ss']:
+        records.append(('s=ss,example.com,443,encrypt-method=aes-128-gcm,password=secret\n',
+                        {'name': 's', 'type': 'ss', 'udp': False, 'trust': False}))
+    if caps['vless']:
+        records.append(('v=vless,example.com,443,uuid=00000000000000000000000000000001,tls=true,udp-relay=true\n',
+                        {'name': 'v', 'type': 'vless', 'udp': True, 'trust': True}))
+        records.append(('w=vless,127.0.0.1,443,uuid=00000000-0000-0000-0000-000000000001\n',
+                        {'name': 'w', 'type': 'vless', 'udp': False, 'trust': False}))
+    if caps['anytls']:
+        records.append(('a=anytls,example.com,443,password=secret\n',
+                        {'name': 'a', 'type': 'anytls', 'udp': False, 'trust': True}))
+    words = run('protocol-words', GENERAL + 'mode=direct\n[Proxy]\n' + ''.join(text for text, _ in records))
+    assert words['nodes'][2:] == [node for _, node in records], words['nodes']
+
+    # Node errors are offline diagnostics at the offending token; several per
+    # record are reported, without echoing values or unknown field names.
+    def diagnostics(name, record, expected):
+        actual = run(name, GENERAL + 'mode=direct\n[Proxy]\n' + record + '\n', status=expected[0][3])
+        assert [(d['path'], d['line'], d['column'], d['status']) for d in actual['diagnostics']] == expected, \
+            (name, actual['diagnostics'])
+        assert 'SECRET' not in json.dumps(actual), name
+    diagnostics('unknown-protocol', 'p=http,x,1', [('Proxy[0]', 5, 3, -3)])
+    if not caps['ss']:
+        diagnostics('disabled-protocol', 'p=ss,x,1,password=SECRET', [('Proxy[0]', 5, 3, -3)])
+    diagnostics('missing-pair', 'p=socks5,x,1,username=SECRET', [('Proxy[0].password', 5, 3, -1)])
+    diagnostics('port-range', 'p=socks5,x,99999', [('Proxy[0].port', 5, 12, -1)])
+    diagnostics('several-errors', 'p=socks5,x,0,SECRET=1,password=SECRET',
+                [('Proxy[0].unknown-field', 5, 14, -3), ('Proxy[0].port', 5, 12, -1),
+                 ('Proxy[0].username', 5, 3, -1)])
+    diagnostics('address-required', 'p=socks5,x', [('Proxy[0]', 5, 3, -1)])
+    diagnostics('address-forbidden', 'p=direct,127.0.0.1,80', [('Proxy[0]', 5, 10, -1)])
+    diagnostics('carrier', 'p=socks5,x,1,network=ws', [('Proxy[0].network', 5, 22, -3)])
+    if caps['vless']:
+        diagnostics('vision-needs-tls', 'p=vless,x,1,uuid=00000000000000000000000000000001,flow=xtls-rprx-vision',
+                    [('Proxy[0].flow', 5, 56, -1)])
+    if caps['anytls']:
+        diagnostics('anytls-timeout', 'p=anytls,x,1,password=SECRET,idle-session-timeout-ms=0',
+                    [('Proxy[0].idle-session-timeout-ms', 5, 54, -1)])
 
     cases = [
         ('domain', 'DOMAIN,API.EXAMPLE.COM.', ROUTE, 0),

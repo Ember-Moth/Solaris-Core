@@ -65,11 +65,41 @@ static void invalid_bytes(const char *text, size_t size, solaris_status_t expect
     solaris_diagnostics_release(d);
 }
 static void invalid(const char *text, solaris_status_t expected) { invalid_bytes(text, strlen(text), expected); }
-static const solaris_config_view_t *node_field(solaris_config_t *c, const char *name) {
+static const solaris_config_node_t *user_node(solaris_config_t *c) {
     size_t count;
     const solaris_config_node_t *nodes = solaris_config_nodes(c, &count);
-    CHECK(count == 3);
-    return solaris_config_get(nodes[2].fields, name);
+    CHECK(count == 3 && nodes[2].module);
+    return &nodes[2];
+}
+/* One [Proxy] record on line 5. `at` is the substring whose first byte the
+ * diagnostic must point at; NULL means the record (its type token). */
+static void expect_node_error(const char *record, const char *at, const char *path, solaris_status_t status) {
+    char text[2048];
+    (void)snprintf(text, sizeof(text), DIRECT "[Proxy]\n%s\n", record);
+    const char *anchor = at ? strstr(record, at) : strchr(record, '=') + 2;
+    CHECK(anchor);
+    uint32_t column = (uint32_t)(anchor - record) + 1u;
+    solaris_config_t *image = (void *)1;
+    solaris_diagnostics_t *d = NULL;
+    solaris_error_t e;
+    solaris_status_t rc = solaris_config_compile_bytes(text, strlen(text), NULL, &image, &d, &e);
+    int found = 0;
+    for (size_t i = 0; i < solaris_diagnostics_count(d); ++i) {
+        solaris_config_diagnostic_t x;
+        CHECK(solaris_diagnostics_get(d, i, &x) == SOLARIS_OK);
+        CHECK(x.stage == SOLARIS_CONFIG_NORMALIZE && !strstr(x.message, "SECRET") && !strstr(x.path, "SECRET"));
+        found |= x.line == 5u && x.column == column && x.status == status && !strcmp(x.path, path);
+    }
+    if (rc != status || !found) {
+        fprintf(stderr, "%s: expected %s %u:%u status %d, got %d\n", record, path, 5u, column, status, rc);
+        for (size_t i = 0; i < solaris_diagnostics_count(d); ++i) {
+            solaris_config_diagnostic_t x;
+            solaris_diagnostics_get(d, i, &x);
+            fprintf(stderr, "  %s %u:%u %d %s\n", x.path, x.line, x.column, x.status, x.message);
+        }
+    }
+    CHECK(rc == status && found && !image && !strstr(e.message, "SECRET"));
+    solaris_diagnostics_release(d);
 }
 static void basics(void) {
     solaris_config_t *c = valid(sample);
@@ -85,7 +115,7 @@ static void basics(void) {
     const solaris_route_rule_t *rules = solaris_config_rules(c, &count);
     CHECK(count == 3 && rules[0].target_id == groups[0].id && rules[1].no_resolve);
     CHECK(solaris_config_global_target(c) == groups[1].id);
-    CHECK(node_field(c, "port")->value.integer == 1080 && !node_field(c, "name") && !node_field(c, "udp-relay"));
+    CHECK(!strcmp(user_node(c)->type, "socks5") && !user_node(c)->requirements);
     solaris_config_retain(c);
     solaris_config_release(c);
     solaris_config_release(c);
@@ -95,7 +125,9 @@ static void basics(void) {
     c = valid(DIRECT "[Proxy]\na = direct\nb = reject\nc = direct, udp-relay=false\n");
     const solaris_config_node_t *nodes = solaris_config_nodes(c, &count);
     CHECK(count == 5 && nodes[2].udp_enabled && nodes[3].udp_enabled && !nodes[4].udp_enabled);
-    CHECK(!strcmp(nodes[2].type, "direct") && !strcmp(nodes[3].type, "block"));
+    CHECK(!strcmp(nodes[2].type, "direct") && !strcmp(nodes[3].type, "reject"));
+    CHECK(!strcmp(nodes[0].name, "DIRECT") && !strcmp(nodes[0].type, "direct") && nodes[0].module);
+    CHECK(!strcmp(nodes[1].name, "REJECT") && !strcmp(nodes[1].type, "reject") && nodes[1].module);
     solaris_config_release(c);
     invalid(GENERAL, SOLARIS_EINVAL);
     invalid(DIRECT "[Rule]\nDOMAIN,example.com,DIRECT\n", SOLARIS_EINVAL);
@@ -120,16 +152,11 @@ static void lexical(void) {
         "[Proxy] // nodes\r\n\"\xe9\xa6\x99\xe6\xb8\xaf,= #; //\" = socks5, x, 0010, username=00123, password=\"p,a=ss\\\"\\\\#; //\"\r\n"
         "[Proxy Group]\r\n\"\xe5\x87\xba\xe5\x8f\xa3,=\" = select, \"\xe9\xa6\x99\xe6\xb8\xaf,= #; //\", DIRECT\r\n"
         "[Rule]\r\nFINAL,\"\xe5\x87\xba\xe5\x8f\xa3,=\"\r\n");
-    CHECK(node_field(c, "port")->value.integer == 10);
-    CHECK(!strcmp(node_field(c, "username")->value.string.data, "00123"));
-    CHECK(!strcmp(node_field(c, "password")->value.string.data, "p,a=ss\"\\#; //"));
     size_t count;
     const solaris_config_node_t *nodes = solaris_config_nodes(c, &count);
     CHECK(!strcmp(nodes[2].name, "\xe9\xa6\x99\xe6\xb8\xaf,= #; //"));
     solaris_config_release(c);
     c = valid(DIRECT "[Proxy]\np = socks5, x, 1080, username=true, password=https://x/a#part;tail?x=a=b\n");
-    CHECK(!strcmp(node_field(c, "username")->value.string.data, "true"));
-    CHECK(!strcmp(node_field(c, "password")->value.string.data, "https://x/a#part;tail?x=a=b"));
     solaris_config_release(c);
     const char *bad[] = {"",
                          "{}",
@@ -168,48 +195,102 @@ static void lexical(void) {
 }
 static void protocols(void) {
     solaris_config_t *c;
+    /* Generic record rules owned by the compiler: lookup, positionals, carrier. */
+    expect_node_error("p = http, x, 1", "http", "Proxy[0]", SOLARIS_ENOTSUP);
+    expect_node_error("p = shadowsocks, x, 1", "shadowsocks", "Proxy[0]", SOLARIS_ENOTSUP);
+    expect_node_error("p = block", "block", "Proxy[0]", SOLARIS_ENOTSUP);
+    expect_node_error("p = socks5, x", NULL, "Proxy[0]", SOLARIS_EINVAL);
+    expect_node_error("p = reject, 127.0.0.1, 80", "127", "Proxy[0]", SOLARIS_EINVAL);
+    expect_node_error("p = socks5, x, 1, network=ws", "ws", "Proxy[0].network", SOLARIS_ENOTSUP);
+    expect_node_error("p = direct, network=tcp", "tcp", "Proxy[0].network", SOLARIS_ENOTSUP);
+    expect_node_error("p = socks5, x, 2, udp-relay=1", "1", "Proxy[0].udp-relay", SOLARIS_EINVAL);
+    {
+        /* An invalid node still resolves as a reference: no cascading diagnostics. */
+        const char *text = DIRECT "[Proxy]\np = socks5, x, 0\n[Proxy Group]\ng = select, p, DIRECT\n[Rule]\nFINAL,g\n";
+        solaris_config_t *image = (void *)1;
+        solaris_diagnostics_t *d = NULL;
+        CHECK(solaris_config_compile_bytes(text, strlen(text), NULL, &image, &d, NULL) == SOLARIS_EINVAL && !image);
+        CHECK(solaris_diagnostics_count(d) == 1u);
+        solaris_diagnostics_release(d);
+    }
+    /* direct / reject take no fields at all. */
+    expect_node_error("p = direct, SECRET-CREDENTIAL=1", "SECRET", "Proxy[0].unknown-field", SOLARIS_ENOTSUP);
+    expect_node_error("p = reject, udp-relay=false, mode=SECRET", "mode", "Proxy[0].unknown-field", SOLARIS_ENOTSUP);
+    /* socks5: bounded pair, endpoint, and no host dialer policy in node fields. */
+    c = valid(DIRECT "[Proxy]\np=socks5,x,1080,username=null,password=08\n");
+    CHECK(!user_node(c)->requirements);
+    solaris_config_release(c);
+    expect_node_error("p = socks5, x, 1, username=SECRET-CREDENTIAL", NULL, "Proxy[0].password", SOLARIS_EINVAL);
+    expect_node_error("p = socks5, x, 1, password=SECRET-CREDENTIAL", NULL, "Proxy[0].username", SOLARIS_EINVAL);
+    expect_node_error("p = socks5, x, 70000", "70000", "Proxy[0].port", SOLARIS_EINVAL);
+    expect_node_error("p = socks5, \"\", 1", "\"\"", "Proxy[0].server", SOLARIS_EINVAL);
+    expect_node_error("p = socks5, x, 1, bind-address=127.0.0.1", "bind", "Proxy[0].unknown-field", SOLARIS_ENOTSUP);
+    expect_node_error("p = socks5, x, 1, read-chunk-size=1", "read", "Proxy[0].unknown-field", SOLARIS_ENOTSUP);
 #if SOLARIS_HAS_SHADOWSOCKS
     c = valid(DIRECT "[Proxy]\np = ss, example.com, 443, encrypt-method=aes-128-gcm, password=secret, "
                      "udp-relay=true, udp-over-tcp=true, udp-over-tcp-version=2\n");
-    CHECK(node_field(c, "udp-over-tcp")->value.boolean && !node_field(c, "udp-over-tcp-version"));
+    CHECK(!strcmp(user_node(c)->type, "ss") && user_node(c)->udp_enabled &&
+          user_node(c)->requirements == SOLARIS_MODULE_REQUIRES_REPLAY);
     solaris_config_release(c);
-    invalid(DIRECT "[Proxy]\np = ss, x, 443, encrypt-method=wrong, password=SECRET-CREDENTIAL\n", SOLARIS_EINVAL);
-    invalid(DIRECT "[Proxy]\np = ss, x, 443, encrypt-method=aes-128-gcm, password=secret, udp-over-tcp=true\n",
-            SOLARIS_ENOTSUP);
+    expect_node_error("p = ss, x, 443, encrypt-method=wrong, password=SECRET-CREDENTIAL", "wrong",
+                      "Proxy[0].encrypt-method", SOLARIS_EINVAL);
+    expect_node_error("p = ss, x, 443, encrypt-method=2022-blake3-aes-128-gcm, password=SECRET-CREDENTIAL", "SECRET",
+                      "Proxy[0].password", SOLARIS_EINVAL);
+    expect_node_error("p = ss, x, 443, password=SECRET-CREDENTIAL", NULL, "Proxy[0].encrypt-method", SOLARIS_EINVAL);
+    expect_node_error("p = ss, x, 443, encrypt-method=aes-128-gcm, password=secret, udp-over-tcp=true", "true",
+                      "Proxy[0].udp-over-tcp-version", SOLARIS_ENOTSUP);
+    expect_node_error("p = ss, x, 444, encrypt-method=aes-128-gcm, password=secret, udp-over-tcp-version=3", "3",
+                      "Proxy[0].udp-over-tcp-version", SOLARIS_EINVAL);
+    expect_node_error("p = ss, x, 443, encrypt-method=aes-128-gcm, password=secret, tls=true", "tls",
+                      "Proxy[0].unknown-field", SOLARIS_ENOTSUP);
+    expect_node_error("p = ss, x, 443, encrypt-method=aes-128-gcm, password=secret, plugin=obfs", "plugin",
+                      "Proxy[0].unknown-field", SOLARIS_ENOTSUP);
 #endif
 #if SOLARIS_HAS_VLESS
     c = valid(DIRECT "[Proxy]\np = vless, x, 443, uuid=00000000-0000-0000-0000-000000000001, tls=true, "
                      "tls-server-name=sni.example, flow=xtls-rprx-vision, encryption=none, packet-encoding=xudp\n");
-    CHECK(node_field(c, "tls")->value.boolean && !node_field(c, "encryption"));
+    CHECK(user_node(c)->requirements & SOLARIS_MODULE_REQUIRES_TRUST);
     solaris_config_release(c);
     c = valid(DIRECT "[Proxy]\np = vless, x, 443, uuid=00000000-0000-0000-0000-000000000001, flow=xtls-rprx-vision, "
                      "encryption=mlkem768x25519plus.native.1rtt.hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo\n");
-    CHECK(node_field(c, "encryption") && !node_field(c, "tls")->value.boolean);
+    CHECK(!user_node(c)->requirements);
     solaris_config_release(c);
-    invalid(DIRECT "[Proxy]\np = vless, x, 443, uuid=invalid\n", SOLARIS_EINVAL);
-    invalid(DIRECT "[Proxy]\np = vless, x, 443, uuid=00000000-0000-0000-0000-000000000001, flow=xtls-rprx-vision\n",
-            SOLARIS_EINVAL);
-    invalid(DIRECT
-            "[Proxy]\np = vless, x, 443, uuid=00000000-0000-0000-0000-000000000001, packet-encoding=packetaddr\n",
-            SOLARIS_ENOTSUP);
+    c = valid(DIRECT "[Proxy]\np = vless, x, 443, uuid=00000000000000000000000000000001, flow=\"\"\n");
+    solaris_config_release(c);
+    expect_node_error("p = vless, x, 443, uuid=invalid", "invalid", "Proxy[0].uuid", SOLARIS_EINVAL);
+    expect_node_error("p = vless, x, 443", NULL, "Proxy[0].uuid", SOLARIS_EINVAL);
+    expect_node_error("p = vless, x, 443, uuid=00000000-0000-0000-0000-000000000001, flow=xtls-rprx-vision",
+                      "xtls", "Proxy[0].flow", SOLARIS_EINVAL);
+    expect_node_error("p = vless, x, 443, uuid=00000000-0000-0000-0000-000000000001, flow=xtls-rprx-direct, tls=true",
+                      "xtls", "Proxy[0].flow", SOLARIS_ENOTSUP);
+    expect_node_error("p = vless, x, 443, uuid=00000000-0000-0000-0000-000000000001, packet-encoding=packetaddr",
+                      "packetaddr", "Proxy[0].packet-encoding", SOLARIS_ENOTSUP);
+    expect_node_error("p = vless, x, 443, uuid=00000000-0000-0000-0000-000000000001, tls-server-name=sni.example",
+                      "sni", "Proxy[0].tls-server-name", SOLARIS_EINVAL);
+    expect_node_error("p = vless, x, 443, uuid=00000000-0000-0000-0000-000000000001, tls=yes", "yes",
+                      "Proxy[0].tls", SOLARIS_EINVAL);
+    expect_node_error("p = vless, x, 443, uuid=00000000-0000-0000-0000-000000000001, encryption=SECRET-CREDENTIAL",
+                      "SECRET", "Proxy[0].encryption", SOLARIS_EINVAL);
+    expect_node_error("p = vless, x, 443, uuid=00000000-0000-0000-0000-000000000001, tls=true, tls-server-name=a/b",
+                      "a/b", "Proxy[0].tls-server-name", SOLARIS_EINVAL);
 #endif
 #if SOLARIS_HAS_ANYTLS
     c = valid(DIRECT "[Proxy]\np = anytls, x, 443, password=secret, tls-server-name=sni.example, "
-                     "idle-session-timeout-ms=17000, idle-session-check-interval-ms=3000, min-idle-session=2\n");
-    CHECK(node_field(c, "tls")->value.boolean && node_field(c, "idle-session-timeout-ms")->value.integer == 17000 &&
-          node_field(c, "idle-session-check-interval-ms")->value.integer == 3000 &&
-          node_field(c, "min-idle-session")->value.integer == 2);
+                     "idle-session-timeout-ms=17000, idle-session-check-interval-ms=3000, min-idle-session=64\n");
+    CHECK(user_node(c)->requirements & SOLARIS_MODULE_REQUIRES_TRUST);
     solaris_config_release(c);
-    c = valid(DIRECT "[Proxy]\np = anytls, x, 443, password=secret\n");
-    CHECK(node_field(c, "idle-session-timeout-ms")->value.integer == 30000 &&
-          node_field(c, "idle-session-check-interval-ms")->value.integer == 30000);
-    solaris_config_release(c);
-    invalid(DIRECT "[Proxy]\np = anytls, x, 443, password=secret, idle-session-timeout-ms=0\n", SOLARIS_EINVAL);
+    expect_node_error("p = anytls, x, 443, password=secret, idle-session-timeout-ms=0", "0",
+                      "Proxy[0].idle-session-timeout-ms", SOLARIS_EINVAL);
+    expect_node_error("p = anytls, x, 443, password=secret, idle-session-check-interval-ms=3600001", "3600001",
+                      "Proxy[0].idle-session-check-interval-ms", SOLARIS_EINVAL);
+    expect_node_error("p = anytls, x, 443, password=secret, min-idle-session=65", "65", "Proxy[0].min-idle-session",
+                      SOLARIS_EINVAL);
+    expect_node_error("p = anytls, x, 443, password=secret, session-limit=8", "session", "Proxy[0].unknown-field",
+                      SOLARIS_ENOTSUP);
+    expect_node_error("p = anytls, x, 443, password=secret, tls=true", "tls=", "Proxy[0].unknown-field",
+                      SOLARIS_ENOTSUP);
+    expect_node_error("p = anytls, x, 443", NULL, "Proxy[0].password", SOLARIS_EINVAL);
 #endif
-    c = valid(DIRECT "[Proxy]\np=socks5,x,1080,username=null,password=08\n");
-    CHECK(!strcmp(node_field(c, "username")->value.string.data, "null") &&
-          !strcmp(node_field(c, "password")->value.string.data, "08"));
-    solaris_config_release(c);
 }
 static void listeners(void) {
 #if SOLARIS_HAS_PROXY_INBOUND

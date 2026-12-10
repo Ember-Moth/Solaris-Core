@@ -26,9 +26,9 @@ static solaris_status_t open_datagram(void *state, uint32_t family,
 }
 static void retire(void *state) { ((node_t *)state)->retired = 1; }
 static const solaris_outbound_ops_t node_ops = {capabilities, open_stream, open_datagram, retire};
-static solaris_status_t compile(const solaris_config_view_t *view, solaris_budget_t *budget, void **out, solaris_error_t *error)
+static solaris_status_t compile(const solaris_config_view_t *view, const solaris_config_sink_t *sink, solaris_budget_t *budget, void **out)
 {
-    uint64_t id; solaris_status_t rc = solaris_config_uint(view, "id", 1u, 1u, 2u, &id, error);
+    uint64_t id; solaris_status_t rc = solaris_config_uint(view, "id", 1u, 1u, 2u, &id, sink);
     if (rc != SOLARIS_OK) return rc;
     unsigned int *value = solaris_memory_allocate(budget, sizeof(*value)); if (value == NULL) return SOLARIS_ENOMEM;
     *value = (unsigned int)id; *out = value; return SOLARIS_OK;
@@ -132,9 +132,10 @@ int main(void)
     CHECK(solaris_registry_create(descriptors, 1u, budget, &registry, NULL) == SOLARIS_OK);
     solaris_module_config_t *configs[2];
     for (size_t i = 0u; i < 2u; ++i) {
-        solaris_config_field_t field = {.name = "id", .value = {.kind = SOLARIS_CONFIG_INTEGER, .value.integer = (int64_t)i + 1}};
+        solaris_config_field_t field = {.name = "id", .value = {.kind = SOLARIS_CONFIG_STRING}};
+        field.value.value.string.data = i == 0u ? "1" : "2"; field.value.value.string.length = 1u;
         solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP, .value.map = {.fields = &field, .count = 1u}};
-        CHECK(solaris_registry_compile(registry, "test-node", &view, &configs[i], NULL) == SOLARIS_OK);
+        CHECK(solaris_registry_compile(registry, "test-node", &view, NULL, &configs[i], NULL) == SOLARIS_OK);
     }
     solaris_registry_destroy(registry); worker_t workers[3] = {{0}};
     for (size_t i = 0u; i < 3u; ++i) {

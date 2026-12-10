@@ -16,26 +16,11 @@ static solaris_outbound_t *create_outbound(solaris_executor_t *owner, const char
     solaris_registry_t *registry;
     CHECK(solaris_builtin_registry_create(solaris_executor_budget(owner), &registry, NULL) == SOLARIS_OK);
     solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP};
-    solaris_config_field_t fields[3] = {
-        {.name = "pending-bytes", .value = {.kind = SOLARIS_CONFIG_INTEGER}},
-        {.name = "pending-requests", .value = {.kind = SOLARIS_CONFIG_INTEGER}},
-        {.name = "open-timeout-ms", .value = {.kind = SOLARIS_CONFIG_INTEGER}}
-    };
     solaris_module_services_t services = {.owner = owner};
-    if (options != NULL) {
-        fields[0].value.value.integer = (int64_t)options->pending_byte_limit;
-        fields[1].value.value.integer = (int64_t)options->pending_request_limit;
-        fields[2].value.value.integer = (int64_t)options->open_timeout_ms;
-        view.value.map.fields = fields; view.value.map.count = 3u;
-        services.dialer = *options;
-        /* The compiled config, rather than injected defaults, must supply
-         * the small queues and deadline exercised by these tests. */
-        services.dialer.pending_byte_limit = 0u;
-        services.dialer.pending_request_limit = 0u;
-        services.dialer.open_timeout_ms = 0u;
-    }
+    /* Queue sizes and deadlines are host dialer policy, injected as a service. */
+    if (options != NULL) services.dialer = *options;
     solaris_module_config_t *config;
-    CHECK(solaris_registry_compile(registry, type, &view, &config, NULL) == SOLARIS_OK);
+    CHECK(solaris_registry_compile(registry, type, &view, NULL, &config, NULL) == SOLARIS_OK);
     CHECK(solaris_module_create(config, &services, NULL, NULL, instance, NULL) == SOLARIS_OK);
     solaris_module_config_release(config);
     solaris_registry_destroy(registry);

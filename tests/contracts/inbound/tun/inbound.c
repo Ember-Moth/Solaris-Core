@@ -121,12 +121,9 @@ static void execute(void *context, solaris_status_t status)
             solaris_module_config_t *config;
             CHECK(solaris_builtin_registry_create(solaris_executor_budget(test->owner), &registry, NULL) ==
                   SOLARIS_OK);
-            solaris_config_field_t field = {.name = "read-chunk-size",
-                                            .value = {.kind = SOLARIS_CONFIG_INTEGER, .value.integer = 4096}};
-            solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP,
-                                          .value.map = {.fields = &field, .count = 1}};
-            CHECK(solaris_registry_compile(registry, "direct", &view, &config, NULL) == SOLARIS_OK);
-            solaris_module_services_t services = {.owner = test->owner};
+            solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP};
+            CHECK(solaris_registry_compile(registry, "direct", &view, NULL, &config, NULL) == SOLARIS_OK);
+            solaris_module_services_t services = {.owner = test->owner, .dialer = {.read_chunk_size = 4096u}};
             CHECK(solaris_module_create(config, &services, NULL, NULL, &test->module, NULL) == SOLARIS_OK);
             solaris_module_config_release(config);
             solaris_registry_destroy(registry);

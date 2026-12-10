@@ -1,3 +1,4 @@
+#include "support/outbound/view.h"
 #include "contracts/module/module.h"
 #include "support/runtime/event.h"
 #include <uv.h>
@@ -176,10 +177,9 @@ static void run(int mode, int failure, uint16_t port)
     CHECK(solaris_budget_create(4u * 1024u * 1024u, &services, &test.budget) == SOLARIS_OK && solaris_budget_create(4096u, NULL, &test.fixture_budget) == SOLARIS_OK);
     solaris_registry_t *registry; CHECK(solaris_builtin_registry_create(test.budget, &registry, NULL) == SOLARIS_OK);
     const char *server = mode == DOMAIN_SERVER || mode == CANCEL_DNS ? "localhost" : "127.0.0.1";
-    solaris_config_field_t fields[] = {{.name = "server", .value = {.kind = SOLARIS_CONFIG_STRING, .value.string = {server, strlen(server)}}},
-        {.name = "port", .value = {.kind = SOLARIS_CONFIG_INTEGER, .value.integer = 1080}}};
-    solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP, .value.map = {fields, 2u}};
-    CHECK(solaris_registry_compile(registry, "socks5", &view, &test.config, NULL) == SOLARIS_OK); solaris_registry_destroy(registry);
+    solaris_test_view_t view; solaris_test_view_init(&view);
+    solaris_test_view_text(&view, "server", server); solaris_test_view_text(&view, "port", "1080");
+    CHECK(solaris_registry_compile(registry, "socks5", &view.view, NULL, &test.config, NULL) == SOLARIS_OK); solaris_registry_destroy(registry);
     solaris_test_event_t *events[] = {&test.ready, &test.held, &test.complete}; for (unsigned i = 0u; i < 3u; ++i) CHECK(solaris_test_event_init(events[i], 0u) == 0);
     solaris_executor_options_t options = {.id = 0u, .queue_capacity = 2u, .resource_limit = 64u, .budget = test.budget, .services = &services};
     CHECK(solaris_executor_create(&options, &test.owner) == SOLARIS_OK && solaris_executor_activate(test.owner, 1u) == SOLARIS_OK);

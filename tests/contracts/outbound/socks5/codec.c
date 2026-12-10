@@ -1,3 +1,4 @@
+#include "support/outbound/view.h"
 #include "support/runtime/files.h"
 #include "adapters/outbound/socks5/codec.h"
 #include "contracts/module/module.h"
@@ -94,27 +95,35 @@ static void packets(environment_t *env, const char *directory)
     solaris_address_t target; CHECK(solaris_address_parse("127.0.0.1", 53u, &target) == SOLARIS_OK);
     CHECK(solaris_socks5_packet_encode(env->budget, &target, &slice, &out) == SOLARIS_EMSGSIZE && out == NULL); solaris_buffer_release(plain);
 }
-static solaris_config_field_t string(const char *name, const char *value)
-{ solaris_config_field_t f = {.name = name, .value = {.kind = SOLARIS_CONFIG_STRING}}; f.value.value.string.data = value; f.value.value.string.length = strlen(value); return f; }
+static void rename_field(solaris_test_view_t *view, size_t index, const char *name, const char *value)
+{ view->fields[index].name = name; view->fields[index].value.value.string.data = value; view->fields[index].value.value.string.length = strlen(value); }
 static void configurations(environment_t *env)
 {
     solaris_registry_t *registry; CHECK(solaris_builtin_registry_create(env->budget, &registry, NULL) == SOLARIS_OK);
-    solaris_config_field_t fields[] = {string("server", "localhost"), {.name = "port", .value = {.kind = SOLARIS_CONFIG_INTEGER, .value.integer = 1080}}, string("username", "solaris"), string("password", "password")};
-    solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP, .value.map = {.fields = fields, .count = 4u}};
-    solaris_module_config_t *config;
-    CHECK(solaris_registry_compile(registry, "socks5", &view, &config, NULL) == SOLARIS_OK); solaris_module_config_release(config);
-    view.value.map.count = 3u; CHECK(solaris_registry_compile(registry, "socks5", &view, &config, NULL) == SOLARIS_EINVAL && config == NULL);
-    view.value.map.count = 2u; CHECK(solaris_registry_compile(registry, "socks5", &view, &config, NULL) == SOLARIS_OK); solaris_module_config_release(config);
-    view.value.map.count = 1u; CHECK(solaris_registry_compile(registry, "socks5", &view, &config, NULL) == SOLARIS_EINVAL && config == NULL);
-    view.value.map.count = 4u; fields[2].name = "tls";
-    CHECK(solaris_registry_compile(registry, "socks5", &view, &config, NULL) == SOLARIS_EINVAL && config == NULL);
-    char long_user[257]; memset(long_user, 'a', 256u); long_user[256] = '\0'; fields[2] = string("username", long_user);
-    CHECK(solaris_registry_compile(registry, "socks5", &view, &config, NULL) == SOLARIS_EINVAL && config == NULL);
-    long_user[255] = '\0'; fields[2] = string("username", long_user);
-    CHECK(solaris_registry_compile(registry, "socks5", &view, &config, NULL) == SOLARIS_OK); solaris_module_config_release(config);
-    fields[2] = string("username", ""); CHECK(solaris_registry_compile(registry, "socks5", &view, &config, NULL) == SOLARIS_EINVAL && config == NULL);
-    fields[2] = string("username", "solaris"); env->fail = 1;
-    CHECK(solaris_registry_compile(registry, "socks5", &view, &config, NULL) == SOLARIS_ENOMEM && config == NULL);
+    solaris_test_view_t view; solaris_test_view_init(&view);
+    solaris_test_view_text(&view, "server", "localhost"); solaris_test_view_text(&view, "port", "1080");
+    solaris_test_view_text(&view, "username", "solaris"); solaris_test_view_text(&view, "password", "password");
+    solaris_module_config_t *config; solaris_error_t error;
+    CHECK(solaris_registry_compile(registry, "socks5", &view.view, NULL, &config, NULL) == SOLARIS_OK);
+    CHECK(solaris_module_config_requirements(config) == 0u); solaris_module_config_release(config);
+    view.view.value.map.count = 3u; CHECK(solaris_registry_compile(registry, "socks5", &view.view, NULL, &config, &error) == SOLARIS_EINVAL && config == NULL);
+    CHECK(strstr(error.message, "password at 1:1") != NULL);
+    view.view.value.map.count = 2u; CHECK(solaris_registry_compile(registry, "socks5", &view.view, NULL, &config, NULL) == SOLARIS_OK); solaris_module_config_release(config);
+    view.view.value.map.count = 1u; CHECK(solaris_registry_compile(registry, "socks5", &view.view, NULL, &config, NULL) == SOLARIS_EINVAL && config == NULL);
+    view.view.value.map.count = 4u; view.fields[2].name = "tls"; /* SOCKS5 has no TLS field */
+    CHECK(solaris_registry_compile(registry, "socks5", &view.view, NULL, &config, &error) == SOLARIS_ENOTSUP && config == NULL);
+    CHECK(strstr(error.message, "unknown-field at 4:1") != NULL);
+    rename_field(&view, 1u, "port", "1080x");
+    CHECK(solaris_registry_compile(registry, "socks5", &view.view, NULL, &config, &error) == SOLARIS_ENOTSUP && config == NULL);
+    rename_field(&view, 1u, "port", "1080");
+    char long_user[257]; memset(long_user, 'a', 256u); long_user[256] = '\0'; rename_field(&view, 2u, "username", long_user);
+    CHECK(solaris_registry_compile(registry, "socks5", &view.view, NULL, &config, &error) == SOLARIS_EINVAL && config == NULL);
+    CHECK(strstr(error.message, "username at 4:8") != NULL);
+    long_user[255] = '\0'; rename_field(&view, 2u, "username", long_user);
+    CHECK(solaris_registry_compile(registry, "socks5", &view.view, NULL, &config, NULL) == SOLARIS_OK); solaris_module_config_release(config);
+    rename_field(&view, 2u, "username", ""); CHECK(solaris_registry_compile(registry, "socks5", &view.view, NULL, &config, NULL) == SOLARIS_EINVAL && config == NULL);
+    rename_field(&view, 2u, "username", "solaris"); env->fail = 1;
+    CHECK(solaris_registry_compile(registry, "socks5", &view.view, NULL, &config, NULL) == SOLARIS_ENOMEM && config == NULL);
     solaris_registry_destroy(registry);
 }
 int main(int argc, char **argv)

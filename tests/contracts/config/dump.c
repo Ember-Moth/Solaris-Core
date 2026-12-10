@@ -3,6 +3,7 @@
  * inputs so matcher results have no network/environment drift. */
 #include "codec/address/socks.h"
 #include "contracts/config/image.h"
+#include "contracts/module/module.h"
 #include "runtime/executor/executor.h"
 #include "solaris_builtin_modules.h"
 #include "support/runtime/event.h"
@@ -38,10 +39,6 @@ static void string(const char *s) {
     }
     putchar('"');
 }
-static void key(const char *name) {
-    string(name);
-    putchar(':');
-}
 static const char *name_of(uint64_t id) {
     for (size_t i = 0; i < node_count; ++i)
         if (nodes[i].id == id)
@@ -51,35 +48,6 @@ static const char *name_of(uint64_t id) {
             return groups[i].name;
     abort();
 }
-static const char *field_text(const solaris_config_view_t *view, const char *name) {
-    const solaris_config_view_t *v = solaris_config_get(view, name);
-    if (!v)
-        return "";
-    CHECK(v->kind == SOLARIS_CONFIG_STRING);
-    return v->value.string.data;
-}
-static int64_t field_integer(const solaris_config_view_t *view, const char *name) {
-    const solaris_config_view_t *v = solaris_config_get(view, name);
-    if (!v)
-        return 0;
-    CHECK(v->kind == SOLARIS_CONFIG_INTEGER || v->kind == SOLARIS_CONFIG_BOOL);
-    return v->kind == SOLARIS_CONFIG_BOOL ? v->value.boolean : v->value.integer;
-}
-static void text_field(const solaris_config_view_t *view, const char *name) {
-    putchar(',');
-    key(name);
-    string(field_text(view, name));
-}
-static void bool_field(const solaris_config_view_t *view, const char *name) {
-    putchar(',');
-    key(name);
-    fputs(field_integer(view, name) ? "true" : "false", stdout);
-}
-static void int_field(const solaris_config_view_t *view, const char *name) {
-    putchar(',');
-    key(name);
-    printf("%" PRId64, field_integer(view, name));
-}
 static void address_text(const solaris_address_t *a, char *out, size_t size) {
     if (a->family == SOLARIS_ADDRESS_DOMAIN) {
         (void)snprintf(out, size, "%s", a->host);
@@ -88,55 +56,21 @@ static void address_text(const solaris_address_t *a, char *out, size_t size) {
     CHECK((a->family == SOLARIS_ADDRESS_IPV4 ? uv_inet_ntop(AF_INET, a->ip, out, size)
                                              : uv_inet_ntop(AF_INET6, a->ip, out, size)) == 0);
 }
+/* Field values are module-private once compiled; the image exposes only the
+ * common model plus what prepare must check (trust). Field-level semantics are
+ * covered by the module contracts. */
 static void dump_nodes(void) {
     fputs("\"nodes\":[", stdout);
     for (size_t i = 0; i < node_count; ++i) {
         const solaris_config_node_t *n = &nodes[i];
-        const solaris_config_view_t *v = n->fields;
         if (i)
             putchar(',');
         fputs("{\"name\":", stdout);
         string(n->name);
         fputs(",\"type\":", stdout);
-        string(!strcmp(n->type, "block") ? "reject" : !strcmp(n->type, "shadowsocks") ? "ss" : n->type);
-        printf(",\"udp\":%s,\"fields\":{", n->udp_enabled ? "true" : "false");
-        if (strcmp(n->type, "direct") && strcmp(n->type, "block")) {
-            fputs("\"server\":", stdout);
-            string(field_text(v, "server"));
-            int_field(v, "port");
-            if (!strcmp(n->type, "socks5")) {
-                text_field(v, "username");
-                text_field(v, "password");
-            } else if (!strcmp(n->type, "shadowsocks")) {
-                text_field(v, "cipher");
-                text_field(v, "password");
-                bool_field(v, "udp-over-tcp");
-                if (field_integer(v, "udp-over-tcp"))
-                    fputs(",\"udp-over-tcp-version\":2", stdout);
-            } else if (!strcmp(n->type, "vless")) {
-                char uuid[33] = {0};
-                const char *s = field_text(v, "uuid");
-                size_t k = 0;
-                for (; *s; ++s)
-                    if (*s != '-')
-                        uuid[k++] = *s >= 'A' && *s <= 'F' ? (char)(*s + 32) : *s;
-                fputs(",\"uuid\":", stdout);
-                string(uuid);
-                text_field(v, "flow");
-                text_field(v, "encryption");
-                text_field(v, "servername");
-                bool_field(v, "tls");
-                fputs(",\"packet-encoding\":\"xudp\"", stdout);
-            } else if (!strcmp(n->type, "anytls")) {
-                text_field(v, "password");
-                text_field(v, "servername");
-                bool_field(v, "tls");
-                int_field(v, "idle-session-timeout-ms");
-                int_field(v, "idle-session-check-interval-ms");
-                int_field(v, "min-idle-session");
-            }
-        }
-        fputs("}}", stdout);
+        string(n->type);
+        printf(",\"udp\":%s,\"trust\":%s}", n->udp_enabled ? "true" : "false",
+               n->requirements & SOLARIS_MODULE_REQUIRES_TRUST ? "true" : "false");
     }
     putchar(']');
 }
@@ -236,18 +170,6 @@ static void dump_representation(const solaris_config_t *config) {
             putchar(',');
         printf("{\"kind\":%u,\"no-resolve\":%s}", rules[i].kind, rules[i].no_resolve ? "true" : "false");
     }
-    fputs("],\"vless\":[", stdout);
-    size_t written = 0;
-    for (size_t i = 0; i < node_count; ++i)
-        if (!strcmp(nodes[i].type, "vless")) {
-            if (written++)
-                putchar(',');
-            fputs("{\"name\":", stdout);
-            string(nodes[i].name);
-            text_field(nodes[i].fields, "uuid");
-            text_field(nodes[i].fields, "flow");
-            putchar('}');
-        }
     putchar(']');
     if (route_original) {
         fputs(",\"route_metadata\":{\"input_host\":", stdout);

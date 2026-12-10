@@ -3,6 +3,7 @@
 #include "contracts/module/module.h"
 #include "runtime/executor/executor.h"
 #include "support/runtime/event.h"
+#include "support/outbound/view.h"
 #include "transport/tls/tls.h"
 #include "observe/connections/tracker.h"
 #include "solaris_builtin_modules.h"
@@ -18,7 +19,8 @@ typedef struct proxy_case {
     solaris_replay_store_t *replay;
     solaris_module_config_t *config;
     solaris_module_instance_t *instance;
-    solaris_tls_context_t *inner_trust;
+    solaris_tls_context_t *inner_trust, *trust;
+    solaris_dialer_options_t dialer;
     solaris_stream_callbacks_t carrier_callbacks;
     void *carrier_context;
     solaris_io_snapshot_t outer_snapshot;
@@ -166,7 +168,9 @@ static solaris_status_t open_next(proxy_case_t *test)
 static void start(void *context, solaris_status_t status)
 {
     proxy_case_t *test = context; CHECK(status == SOLARIS_OK);
-    solaris_module_services_t services = {.owner = test->owner, .replay = test->replay, .dialer = {.traffic = test->traffic}};
+    solaris_module_services_t services = {.owner = test->owner, .replay = test->replay, .dialer = test->dialer,
+                                          .trust = test->trust};
+    services.dialer.traffic = test->traffic;
     solaris_module_instance_t *instance;
     CHECK(solaris_module_create(test->config, &services, NULL, NULL, &instance, NULL) == SOLARIS_OK);
     solaris_outbound_t *outbound = solaris_module_outbound(instance);
@@ -179,16 +183,6 @@ static void start(void *context, solaris_status_t status)
     if (test->mode == PROXY_CANCEL) CHECK(solaris_stream_close(test->stream) == SOLARIS_OK);
     solaris_test_event_signal(&test->ready);
 }
-static solaris_config_field_t string_field(const char *name, const char *value)
-{
-    solaris_config_field_t field = {.name = name, .value = {.kind = SOLARIS_CONFIG_STRING}};
-    field.value.value.string.data = value; field.value.value.string.length = strlen(value); return field;
-}
-static solaris_config_field_t integer_field(const char *name, int64_t value)
-{
-    solaris_config_field_t field = {.name = name, .value = {.kind = SOLARIS_CONFIG_INTEGER}};
-    field.value.value.integer = value; return field;
-}
 int main(int argc, char **argv)
 {
     CHECK(argc >= 9 && argc <= 13);
@@ -196,39 +190,43 @@ int main(int argc, char **argv)
     CHECK(solaris_budget_create(16u * 1024u * 1024u, NULL, &budget) == SOLARIS_OK);
     solaris_registry_t *registry;
     CHECK(solaris_builtin_registry_create(budget, &registry, NULL) == SOLARIS_OK);
-    solaris_config_field_t fields[16]; size_t n = 0u;
-    char *server = solaris_test_env_copy("SOLARIS_TEST_SERVER");
-    fields[n++] = string_field("server", server != NULL ? server : "127.0.0.1");
-    fields[n++] = integer_field("port", atoi(argv[2]));
-    fields[n++] = integer_field("pending-bytes", PROXY_PAYLOAD);
-    fields[n++] = integer_field("pending-requests", 1);
-    fields[n++] = integer_field("read-chunk-size", 113);
+    /* Host dialer policy is a service, not a node field. */
+    solaris_dialer_options_t dialer = {.pending_byte_limit = PROXY_PAYLOAD, .pending_request_limit = 1u,
+                                       .read_chunk_size = 113u};
     char *timeout = solaris_test_env_copy("SOLARIS_TEST_OPEN_TIMEOUT_MS");
-    if (timeout != NULL) fields[n++] = integer_field("open-timeout-ms", atoi(timeout));
+    if (timeout != NULL) dialer.open_timeout_ms = (uint64_t)atoi(timeout);
+    solaris_test_view_t view; solaris_test_view_init(&view);
+    char *server = solaris_test_env_copy("SOLARIS_TEST_SERVER");
+    solaris_test_view_text(&view, "server", server != NULL ? server : "127.0.0.1");
+    solaris_test_view_text(&view, "port", argv[2]);
     if (strcmp(argv[1], "socks5") == 0) {
         if (strcmp(argv[5], "-") != 0 || strcmp(argv[6], "-") != 0) {
-            fields[n++] = string_field("username", argv[6]); fields[n++] = string_field("password", argv[5]);
+            solaris_test_view_text(&view, "username", argv[6]); solaris_test_view_text(&view, "password", argv[5]);
         }
     } else {
-        fields[n++] = string_field(strcmp(argv[1], "vless") == 0 ? "uuid" : "password", argv[5]);
-        if (strcmp(argv[6], "-") != 0) fields[n++] = string_field("cipher", argv[6]);
+        solaris_test_view_text(&view, strcmp(argv[1], "vless") == 0 ? "uuid" : "password", argv[5]);
+        if (strcmp(argv[6], "-") != 0) solaris_test_view_text(&view, "encrypt-method", argv[6]);
     }
-    if (argc >= 11) fields[n++] = string_field("encryption", argv[10]);
-    if (argc >= 12) fields[n++] = string_field("flow", argv[11]);
+    if (argc >= 11) solaris_test_view_text(&view, "encryption", argv[10]);
+    if (argc >= 12) solaris_test_view_text(&view, "flow", argv[11]);
     char pem[16384];
+    solaris_tls_context_t *trust = NULL;
     if (strcmp(argv[7], "-") != 0) {
         FILE *file = solaris_test_fopen(argv[7], "rb"); CHECK(file != NULL);
         size_t size = fread(pem, 1u, sizeof(pem) - 1u, file); fclose(file); CHECK(size > 0u); pem[size] = '\0';
-        fields[n++] = (solaris_config_field_t){.name = "tls", .value = {.kind = SOLARIS_CONFIG_BOOL, .value.boolean = 1}};
-        fields[n++] = string_field("servername", "localhost"); fields[n++] = string_field("ca-pem", pem);
+        if (strcmp(argv[1], "vless") == 0) solaris_test_view_text(&view, "tls", "true");
+        solaris_test_view_text(&view, "tls-server-name", "localhost");
+#if SOLARIS_HAS_TLS
+        CHECK(solaris_tls_context_create(budget, pem, size, &trust) == SOLARIS_OK);
+#endif
     }
-    solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP, .value.map = {.fields = fields, .count = n}};
     solaris_module_config_t *config;
     solaris_error_t error;
-    solaris_status_t rc = solaris_registry_compile(registry, argv[1], &view, &config, &error);
+    solaris_status_t rc = solaris_registry_compile(registry, argv[1], &view.view, NULL, &config, &error);
     free(server); free(timeout);
     if (rc != SOLARIS_OK) fprintf(stderr, "compile: %s\n", error.message);
     CHECK(rc == SOLARIS_OK); solaris_registry_destroy(registry);
+    CHECK(!(solaris_module_config_requirements(config) & SOLARIS_MODULE_REQUIRES_TRUST) == (trust == NULL));
     solaris_tls_context_t *inner_trust = NULL;
 #if SOLARIS_HAS_TLS
     if (argc == 13) {
@@ -245,6 +243,7 @@ int main(int argc, char **argv)
     proxy_case_t tests[2] = {{0}};
     for (size_t i = 0u; i < 2u; ++i) {
         proxy_case_t *test = &tests[i]; test->config = config; test->replay = replay; test->inner_trust = inner_trust;
+        test->trust = trust; test->dialer = dialer;
         test->tracker = tracker;
         CHECK(solaris_traffic_counter_create(budget, &test->traffic) == SOLARIS_OK);
         test->mode = atoi(argv[8]); test->rounds = argc >= 10 ? (unsigned int)atoi(argv[9]) : 1u; CHECK(test->rounds >= 1u && test->rounds <= 10u);
@@ -283,6 +282,7 @@ int main(int argc, char **argv)
     solaris_replay_release(replay);
 #if SOLARIS_HAS_TLS
     solaris_tls_context_release(inner_trust);
+    solaris_tls_context_release(trust);
 #endif
     solaris_tracker_totals_t totals; CHECK(solaris_tracker_totals(tracker, SOLARIS_FLOW_USER, &totals) == SOLARIS_OK);
     CHECK(totals.created == 2u * tests[0].rounds && totals.closed == totals.created && totals.active == 0u);
