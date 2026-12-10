@@ -1017,10 +1017,11 @@ allocator 计入 engine 预算，只在 `dns_doh` 模块启用时下载与编译
 `nghttp2_private_symbols`、`solaris_doh_fuzz`（Age/media type/路径/authority/base64url/Age 重写解析）、`config_dns_encrypted_contract` 与 `installed_consumer`（DNS 监听经 DoH 答复、POST/GET、Age 扣除、不跟随重定向、连接复用、经 SOCKS5 节点出口及经 DoH 解析的真实代理流量）。
 HTTP/1.1 兼容、fallback 的网络代际与宿主系统 DNS 更新仍未实现；M3-D05 的“显式 H1 互通”因此未覆盖。
 
-本批 DNS 补完的本机验证（macOS arm64，Homebrew clang，提交见各段）：共享构建全量 107/107、静态构建全量 107/107、
-`SOLARIS_ENABLE_ENCRYPTED_DNS=OFF` 构建全量 102/103（失败项为与 DNS 无关的 sing-box `socks5_interop_contract`，并行负载下一次超时，单独重跑 3/3 通过；该构建 `_deps`、配置日志与 `libsolaris.dylib` 均无 nghttp2/sfparse/DoT/DoH 痕迹）、
-`SOLARIS_SANITIZER=address` 的 `sdk_smoke|*_contract` 99/99；按 CI 配方构建 `solaris_parser_fuzz`、`solaris_config_fuzz`、`solaris_doh_fuzz`，
-配置与 DoH fuzz 各运行 60 秒（571,881 与 4,806,152 次），无崩溃。验收 ID 对应：M3-D03（`dns_policy_contract`、`dns_cache_contract`、`dns_service_contract`）、
+本批 DNS 补完的本机验证（macOS arm64，Homebrew clang；最终以模块化后的 `acd555f` 为准）：DNS 上游传输已拆为 `dns_udp`/`dns_tcp`/`dns_dot`/`dns_doh` 四个清单模块，
+域名规范化与匹配由路由与 DNS 共用 `core/domain`。共享构建全量 107/107；静态构建全量 106/107（失败项为与 DNS 无关的 sing-box `shadowsocks_interop_contract`，与 ASan 构建和 fuzz 并行时失败，单独重跑 3/3 通过）；
+`SOLARIS_ENABLE_DNS_DOT=OFF`、`SOLARIS_ENABLE_DNS_DOH=OFF` 构建全量 103/103（`_deps`、配置日志与 `libsolaris.dylib` 均无 nghttp2/sfparse/DoT/DoH 痕迹）；四个传输全部关闭时库可构建且生成的传输登记为空；
+`SOLARIS_SANITIZER=address` 的 `sdk_smoke|*_contract` 99/99；按 CI 配方构建 `solaris_parser_fuzz`、`solaris_config_fuzz`、`solaris_doh_fuzz`，配置 fuzz 60 秒 467,983 次、DoH fuzz 30 秒 3,310,313 次，无崩溃。
+验收 ID 对应：M3-D03（`dns_policy_contract`、`dns_cache_contract`、`dns_service_contract`）、
 M3-D04（`dns_policy_contract`、`config_dns_contract`、`config_dns_roles_contract`）、M3-D05（`dns_dot_contract`、`dns_doh_contract`、`config_dns_encrypted_contract`，不含 H1）、
 M3-F01/F03（`config_dns_fakeip_contract`、`route_contract`、`fakeip_pool_contract`）、M3-F02（仅 Direct 共享 lane，见上）、M3-F04（仅组件，公开检查点未提供）。
 未验证：Linux/Windows、TSan、远端 CI；DoT/DoH 的 strict TUN 保护路径（M3-D06）不在本批范围。
