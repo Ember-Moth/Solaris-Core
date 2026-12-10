@@ -65,8 +65,8 @@ class Peer:
 
 
 class Host:
-    def __init__(self, binary, configuration):
-        self.child = subprocess.Popen([binary, str(configuration), '--ephemeral'], stdin=subprocess.PIPE,
+    def __init__(self, binary, configuration, *extra):
+        self.child = subprocess.Popen([binary, str(configuration), '--ephemeral', *extra], stdin=subprocess.PIPE,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.events = queue.Queue()
         def reader():

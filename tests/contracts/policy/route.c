@@ -31,6 +31,13 @@ struct scenario {
     unsigned retains, releases, callbacks, resolves, cancels, acquisitions, leases, lease_releases, opens;
     unsigned action_mode;
     int hold_dns, response_queued, dns_active, in_start, take, local, system_dns, fail_after, any_rule, expire_resolver;
+    /* Fake-IP restore stage. */
+    solaris_restore_fn restore_callback;
+    void *restore_user;
+    solaris_deferred_t restore_response;
+    solaris_status_t restore_status;
+    unsigned restores, restore_cancels, restore_released;
+    int hold_restore, restore_active, take_lease;
 };
 static uint32_t capabilities(void *context) { return ((node_t *)context)->caps; }
 static solaris_status_t stream_open(void *context, const solaris_address_t *target,
@@ -202,6 +209,60 @@ static void initialize(scenario_t *s, fixture_t *f, unsigned owner)
     CHECK(solaris_address_parse("192.168.1.19", 50000, &s->options.metadata.source) == SOLARIS_OK);
     CHECK(solaris_address_parse("10.1.2.3", 0, &s->answers[0]) == SOLARIS_OK); s->answer_count = 1;
 }
+static int synthetic(void *context, const solaris_address_t *address)
+{
+    (void)context;
+    return address->family == SOLARIS_ADDRESS_IPV4 && address->ip[0] == 198 && address->ip[1] == 18;
+}
+static void restore_lease_release(void *context) { ((scenario_t *)context)->restore_released++; }
+static void restore_deliver(void *context)
+{
+    scenario_t *s = context; CHECK(s->restore_active); s->restore_active = 0;
+    /* Deliberately succeed even after cancellation: the job must drop the lease. */
+    solaris_route_lease_t lease = {0};
+    if (s->restore_status == SOLARIS_OK) lease = (solaris_route_lease_t){s, restore_lease_release};
+    s->restore_callback(s->restore_user, s->restore_status, s->restore_status == SOLARIS_OK ? "Restored.Example" : NULL, lease);
+}
+static solaris_status_t restore(void *context, solaris_executor_t *owner, const solaris_address_t *address,
+    solaris_restore_fn callback, void *user, void **request)
+{
+    scenario_t *s = context; CHECK(owner == s->owner && synthetic(s, address) && !s->restore_active); s->restores++;
+    s->restore_callback = callback; s->restore_user = user; s->restore_active = 1; *request = s;
+    if (s->hold_restore) solaris_test_event_signal(&s->ready);
+    else CHECK(solaris_executor_defer(s->owner, &s->restore_response) == SOLARIS_OK);
+    return SOLARIS_OK;
+}
+static void cancel_restore(void *context, void *request)
+{
+    scenario_t *s = context; CHECK(request == s && s->restore_active); s->restore_cancels++;
+    CHECK(solaris_executor_defer(s->owner, &s->restore_response) == SOLARIS_OK);
+}
+static void restore_done(void *context, solaris_status_t status, solaris_route_result_t *result)
+{
+    scenario_t *s = context; CHECK(solaris_executor_is_owner(s->owner) && ++s->callbacks == 1 && status == s->expected);
+    if (status == SOLARIS_OK) {
+        CHECK(result->synthetic_valid && solaris_address_equal(&result->synthetic, &s->options.metadata.destination));
+        CHECK(result->metadata.destination.family == SOLARIS_ADDRESS_DOMAIN &&
+              !strcmp(result->metadata.destination.host, "restored.example") &&
+              result->metadata.destination.port == s->options.metadata.destination.port);
+        CHECK(solaris_address_equal(&result->dial_target, &result->metadata.destination));
+        CHECK(result->plan.node_id == s->expected_node && result->lease.release && !s->restore_released);
+        if (s->take_lease) {
+            solaris_route_lease_t lease; solaris_route_result_take_lease(result, &lease);
+            CHECK(lease.release && !result->lease.release); solaris_route_lease_release(&lease);
+            CHECK(s->restore_released == 1 && !lease.release);
+        }
+    } else CHECK(!result->plan.outbound && !result->lease.release && !s->acquisitions);
+    s->job = NULL;
+}
+static void restore_scenario(scenario_t *s, fixture_t *f, unsigned owner, const char *destination)
+{
+    initialize(s, f, owner);
+    s->options.synthetic = synthetic; s->options.restore = restore; s->options.cancel_restore = cancel_restore;
+    s->options.done = restore_done;
+    s->restore_response = (solaris_deferred_t){.run = restore_deliver, .context = s};
+    CHECK(solaris_address_parse(destination, 8443, &s->options.metadata.destination) == SOLARIS_OK);
+}
 static void rule(scenario_t *s, const char *kind, const char *value, int no_resolve, uint64_t target)
 {
     CHECK(s->options.rule_count < sizeof(s->rules) / sizeof(*s->rules));
@@ -353,6 +414,32 @@ static void cancellations(fixture_t *f)
         finish(&s); CHECK(s.resolves == 1 && s.cancels == 1 && !s.acquisitions && !s.opens);
     }
 }
+static void restoration(fixture_t *f)
+{
+    for (unsigned take = 0; take < 2; ++take) {
+        scenario_t s; restore_scenario(&s, f, take, "198.18.0.7");
+        rule(&s, "DOMAIN", "restored.example", 0, 3); rule(&s, "FINAL", "", 0, 2);
+        s.expected_node = 3; s.take_lease = (int)take; execute(&s);
+        CHECK(s.restores == 1 && s.restore_released == 1 && !s.resolves);
+    }
+    scenario_t s; restore_scenario(&s, f, 0, "198.18.0.9");
+    rule(&s, "FINAL", "", 0, 2); s.restore_status = SOLARIS_EACCESS; s.expected = SOLARIS_EACCESS;
+    execute(&s); CHECK(s.restores == 1 && !s.restore_released && !s.acquisitions);
+    restore_scenario(&s, f, 1, "198.18.0.10");
+    rule(&s, "FINAL", "", 0, 2); s.hold_restore = 1; s.expected = SOLARIS_ECANCELLED;
+    begin(&s); solaris_test_event_wait(&s.ready); CHECK(solaris_executor_post(s.owner, cancel, &s) == SOLARIS_OK);
+    finish(&s); CHECK(s.restore_cancels == 1 && s.restore_released == 1 && !s.acquisitions);
+    /* A numeric destination outside the synthetic ranges is never restored. */
+    initialize(&s, f, 0); s.options.synthetic = synthetic; s.options.restore = restore; s.options.cancel_restore = cancel_restore;
+    CHECK(solaris_address_parse("10.0.0.1", 443, &s.options.metadata.destination) == SOLARIS_OK);
+    rule(&s, "FINAL", "", 0, 2); execute(&s); CHECK(!s.restores);
+    /* Hooks are all-or-none. */
+    initialize(&s, f, 1); s.options.restore = restore; s.options.cancel_restore = cancel_restore;
+    CHECK(solaris_executor_post(s.owner, start, &s) == SOLARIS_OK); solaris_test_event_wait(&s.started);
+    CHECK(s.start_status == SOLARIS_EINVAL && !s.job);
+    solaris_test_event_destroy(&s.started); solaris_test_event_destroy(&s.ready);
+    solaris_test_event_destroy(&s.gate); solaris_test_event_destroy(&s.released);
+}
 static void revisions(fixture_t *f)
 {
     scenario_t old, fresh; initialize(&old, f, 0); initialize(&fresh, f, 1);
@@ -407,8 +494,9 @@ static void resource_limit(void)
 int main(void)
 {
     compile_rules(); fixture_t f; fixture_start(&f, 512);
-    matching(&f); resolution(&f); terminal_resolution(&f); modes(&f); cancellations(&f); revisions(&f); rejected_starts(&f);
+    matching(&f); resolution(&f); terminal_resolution(&f); modes(&f); cancellations(&f); restoration(&f); revisions(&f);
+    rejected_starts(&f);
     fixture_stop(&f); stopped(STOP_DNS); stopped(STOP_SETTLED); resource_limit();
-    puts("M2 route: 10 matchers, lazy DNS/no-resolve, same-plan UDP filtering, pinned revisions, deferred completion, cancellation after selection, stop and allocation rollback passed");
+    puts("M2 route: 10 matchers, lazy DNS/no-resolve, same-plan UDP filtering, pinned revisions, deferred completion, cancellation after selection, Fake-IP restore/lease/fail-closed, stop and allocation rollback passed");
     return 0;
 }

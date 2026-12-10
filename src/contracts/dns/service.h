@@ -12,6 +12,7 @@ typedef struct solaris_dns_resolver_view solaris_dns_resolver_view_t;
 typedef struct solaris_dns_binding solaris_dns_binding_t;
 typedef struct solaris_dns_request solaris_dns_request_t;
 #define SOLARIS_DNS_MAX_POLICIES 1024u
+#define SOLARIS_DNS_MAX_FAKEIP_FILTERS 1024u
 typedef struct solaris_dns_upstream {
     uint64_t id;
     solaris_address_t address; /* Numeric, nonzero port. */
@@ -41,6 +42,23 @@ typedef struct solaris_dns_policy_rule {
 #define SOLARIS_DNS_FAILOVER_SERVFAIL (1u << 2)
 #define SOLARIS_DNS_FAILOVER_NOTIMP (1u << 4)
 #define SOLARIS_DNS_FAILOVER_REFUSED (1u << 5)
+/* Fake-IP name filter entry: exact name, or (suffix=1) the name and its
+ * label-aligned subdomains. Names are normalized like policy names. */
+typedef struct solaris_dns_name_filter {
+    uint32_t suffix;
+    const char *name;
+} solaris_dns_name_filter_t;
+/* Engine-level synthetic address provider (Fake-IP pool). Service-owner only;
+ * synthesize maps a normalized name to an address of family and extends its
+ * client-visible lifetime to ttl_ms. ENOTSUP: no pool for that family. Other
+ * failures (exhaustion, closed pool) become SERVFAIL answers. */
+typedef struct solaris_dns_fakeip {
+    void *context;
+    void (*retain)(void *context);
+    void (*release)(void *context);
+    solaris_status_t (*synthesize)(void *context, solaris_executor_t *owner, const char *name, uint32_t family,
+        uint64_t ttl_ms, solaris_address_t *out);
+} solaris_dns_fakeip_t;
 /* A per-exchange egress lease, owned by the service owner until release.
  * The factory context stays valid until release; the service releases only
  * after every channel opened through it has closed. server_lookup reports
@@ -86,6 +104,13 @@ typedef struct solaris_dns_resolver_view_options {
     uint32_t failover_rcodes;
     /* Required when any upstream has a nonzero egress_id; copied/retained. */
     solaris_dns_egress_t egress;
+    /* Fake-IP answers for CLIENT_QUERY IN A/AAAA when synthesize is set. Host
+     * hits and filtered names resolve normally; other roles never see them.
+     * ttl is seconds (1..3600); filters are deep-copied. */
+    solaris_dns_fakeip_t fakeip;
+    uint32_t fakeip_ttl;
+    const solaris_dns_name_filter_t *fakeip_filter;
+    size_t fakeip_filter_count;
 } solaris_dns_resolver_view_options_t;
 void solaris_dns_resolver_view_options_init(solaris_dns_resolver_view_options_t *options);
 /* Pure, bounded construction; deep-copies upstream arrays, policy rules and
@@ -137,7 +162,8 @@ void solaris_dns_binding_retain(solaris_dns_binding_t *binding);
 void solaris_dns_binding_release(solaris_dns_binding_t *binding);
 solaris_dns_lookup_t solaris_dns_binding_lookup(solaris_dns_binding_t *binding);
 
-enum { SOLARIS_DNS_SOURCE_HOSTS = 1, SOLARIS_DNS_SOURCE_CACHE = 2, SOLARIS_DNS_SOURCE_UPSTREAM = 3 };
+enum { SOLARIS_DNS_SOURCE_HOSTS = 1, SOLARIS_DNS_SOURCE_CACHE = 2, SOLARIS_DNS_SOURCE_UPSTREAM = 3,
+       SOLARIS_DNS_SOURCE_FAKEIP = 4 };
 typedef struct solaris_dns_service_result {
     solaris_status_t status;
     const solaris_dns_wire_t *response; /* Borrowed until done returns; retainable. */

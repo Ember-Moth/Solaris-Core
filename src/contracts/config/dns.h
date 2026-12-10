@@ -20,6 +20,13 @@ typedef struct solaris_config_dns {
     const solaris_dns_policy_rule_t *policies;
     size_t policy_count;
     uint32_t failover_rcodes;
+    /* mode=fake-ip. Index 0 IPv4, 1 IPv6; a zero prefix disables the family.
+     * network is the CIDR base address; the allocatable range excludes it
+     * (and the IPv4 broadcast address). */
+    uint32_t fakeip, fakeip_ttl, fakeip_prefix[2];
+    solaris_address_t fakeip_network[2];
+    const solaris_dns_name_filter_t *fakeip_filter;
+    size_t fakeip_filter_count;
 } solaris_config_dns_t;
 
 /* NULL means neither dns nor hosts was supplied: retain the M2 system path.
@@ -31,4 +38,6 @@ int solaris_config_dns_self_upstream(const solaris_config_dns_t *dns, const sola
 /* Pure: whether any leaf behind a node/group egress target resolves its own
  * server name (and therefore depends on the PROXY_SERVER role). */
 int solaris_config_dns_egress_lookup(const solaris_config_t *image, uint64_t egress_id);
+/* Pure: whether address lies inside the configured Fake-IP CIDR of its family. */
+int solaris_config_dns_fakeip_contains(const solaris_config_dns_t *dns, const solaris_address_t *address);
 #endif

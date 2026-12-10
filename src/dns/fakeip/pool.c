@@ -172,7 +172,9 @@ solaris_status_t solaris_fakeip_stop(solaris_fakeip_store_t *s)
 }
 solaris_status_t solaris_fakeip_destroy(solaris_fakeip_store_t *s)
 {
-    solaris_status_t rc = owner(s); if (rc != SOLARIS_OK) return rc;
+    if (!s) return SOLARIS_EINVAL;
+    if (!solaris_executor_is_owner(s->options.owner) && !solaris_executor_is_quiescent(s->options.owner))
+        return SOLARIS_ETHREAD;
     if (s->running || has_pins(s)) return SOLARIS_EBUSY;
     fakeip_entry_t *e = s->entries;
     while (e) { fakeip_entry_t *next = e->next; solaris_memory_free(e); e = next; }

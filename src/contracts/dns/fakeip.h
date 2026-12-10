@@ -40,7 +40,8 @@ solaris_status_t solaris_fakeip_start(solaris_fakeip_store_t *store,
 /* Stop closes admission without blocking; outstanding leases remain readable.
  * The caller drains DNS outputs and leases before attempting seal/destroy. */
 solaris_status_t solaris_fakeip_stop(solaris_fakeip_store_t *store);
-/* Destroy rejects a running store or outstanding leases with EBUSY. */
+/* Destroy rejects a running store or outstanding leases with EBUSY. It runs
+ * on the owner, or on any thread once the owner executor is quiescent. */
 solaris_status_t solaris_fakeip_destroy(solaris_fakeip_store_t *store);
 
 /* ASCII DNS names: case-fold and strip one trailing dot, validate label and

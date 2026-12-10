@@ -399,6 +399,44 @@ static solaris_status_t hosts(solaris_dns_request_t *r, solaris_dns_wire_t **res
         SOLARIS_DNS_AA | SOLARIS_DNS_RA, 0u, records, count, &buffer);
     return rc == SOLARIS_OK ? parse_buffer(r->binding->service, buffer, response) : rc;
 }
+/* Fake-IP: client A/AAAA answers come from the engine pool, never from an
+ * upstream or the DNS cache; every answer extends the address visibility. */
+static int fakeip_filtered(const solaris_dns_resolver_view_options_t *v, const char *name)
+{
+    size_t length = strlen(name);
+    for (size_t i = 0; i < v->fakeip_filter_count; i++) {
+        const solaris_dns_name_filter_t *f = &v->fakeip_filter[i];
+        size_t size = strlen(f->name);
+        if (size == length && !strcmp(name, f->name)) return 1;
+        if (f->suffix && length > size && name[length - size - 1u] == '.' && !strcmp(name + length - size, f->name))
+            return 1;
+    }
+    return 0;
+}
+static solaris_status_t fakeip(solaris_dns_request_t *r, solaris_dns_wire_t **response, int *handled)
+{
+    *response = NULL; *handled = 0;
+    const solaris_dns_resolver_view_options_t *v = &r->binding->view->options;
+    const solaris_dns_question_t *q = solaris_dns_wire_question(r->query);
+    if (!v->fakeip.synthesize || r->alias || r->options.view.role != SOLARIS_DNS_CLIENT_QUERY ||
+        q->class_code != SOLARIS_DNS_IN || (q->type != SOLARIS_DNS_A && q->type != SOLARIS_DNS_AAAA)) return SOLARIS_OK;
+    char name[254]; if (!text_name(&q->name, name)) return SOLARIS_OK;
+    for (char *p = name; *p; p++) if (*p >= 'A' && *p <= 'Z') *p = (char)(*p - 'A' + 'a');
+    if (fakeip_filtered(v, name)) return SOLARIS_OK;
+    solaris_address_t address;
+    uint32_t family = q->type == SOLARIS_DNS_A ? SOLARIS_ADDRESS_IPV4 : SOLARIS_ADDRESS_IPV6;
+    solaris_status_t rc = v->fakeip.synthesize(v->fakeip.context, r->binding->service->options.owner, name, family,
+        (uint64_t)v->fakeip_ttl * UINT64_C(1000), &address);
+    if (rc == SOLARIS_EINVAL) return SOLARIS_OK; /* Not a poolable name: resolve it normally. */
+    solaris_dns_record_t record; memset(&record, 0, sizeof(record));
+    record.name = q->name; record.type = q->type; record.class_code = SOLARIS_DNS_IN; record.ttl = v->fakeip_ttl;
+    record.kind = SOLARIS_DNS_RDATA_ADDRESS;
+    if (rc == SOLARIS_OK) memcpy(record.value.address, address.ip, family == SOLARIS_ADDRESS_IPV4 ? 4u : 16u);
+    solaris_buffer_t *buffer; *handled = 1;
+    rc = solaris_dns_wire_make_response(r->binding->service->options.budget, r->query, SOLARIS_DNS_RA,
+        rc == SOLARIS_OK || rc == SOLARIS_ENOTSUP ? 0u : 2u, &record, rc == SOLARIS_OK ? 1u : 0u, &buffer);
+    return rc == SOLARIS_OK ? parse_buffer(r->binding->service, buffer, response) : rc;
+}
 static void group_cancelled(void *context)
 {
     dns_group_t *g = context;
@@ -541,6 +579,8 @@ static void begin_request(solaris_dns_request_t *r)
     solaris_dns_wire_t *response; int handled;
     status = hosts(r, &response, &handled);
     if (status != SOLARIS_OK || handled) { ready(r, status, response, SOLARIS_DNS_SOURCE_HOSTS, 0u, 0u); return; }
+    status = fakeip(r, &response, &handled);
+    if (status != SOLARIS_OK || handled) { ready(r, status, response, SOLARIS_DNS_SOURCE_FAKEIP, 0u, 0u); return; }
     if (!r->work_query) { r->work_query = r->query; solaris_dns_wire_retain(r->work_query); }
     const solaris_dns_role_options_t *role = solaris_dns_view_servers(r->binding->view, r->options.view.role,
         &solaris_dns_wire_question(r->work_query)->name);

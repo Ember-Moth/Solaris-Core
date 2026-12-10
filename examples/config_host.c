@@ -17,6 +17,10 @@ typedef struct host {
     size_t trust_length;
     char *configuration;
     int ephemeral;
+    /* Fake-IP host attestations. This example keeps no durable state, so the
+     * operator asserts them on the command line; a real host records a dirty
+     * marker before every start and knows whether the range was ever used. */
+    uint32_t fakeip_flags;
 } host_t;
 typedef struct completion {
     atomic_int done;
@@ -237,6 +241,7 @@ static solaris_status_t activate(host_t *host, solaris_config_t *image, solaris_
     solaris_config_prepare_options_init(&options);
     options.trust_pem = host->trust;
     options.trust_length = host->trust_length;
+    options.fakeip_flags = host->fakeip_flags;
     options.bindings = bindings;
     options.binding_count = bindings ? info.listener_count : 0;
     completion_t completion;
@@ -585,15 +590,23 @@ static int command(host_t *host, int count, char **words)
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s CONFIG.conf [--trust CA.pem] [--workers N] [--ephemeral] [--check]\n", argv[0]);
+        fprintf(stderr,
+                "usage: %s CONFIG.conf [--trust CA.pem] [--workers N] [--ephemeral] [--check] "
+                "[--fakeip-dirty] [--fakeip-fresh]\n",
+                argv[0]);
         return 2;
     }
     const char *path = argv[1], *trust_file = NULL;
     uint64_t workers = 2;
     int ephemeral = 0, check = 0;
+    uint32_t fakeip_flags = 0;
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--ephemeral"))
             ephemeral = 1;
+        else if (!strcmp(argv[i], "--fakeip-dirty"))
+            fakeip_flags |= SOLARIS_FAKEIP_HOST_DIRTY_RECORDED;
+        else if (!strcmp(argv[i], "--fakeip-fresh"))
+            fakeip_flags |= SOLARIS_FAKEIP_HOST_DIRTY_RECORDED | SOLARIS_FAKEIP_HOST_FRESH_POOL;
         else if (!strcmp(argv[i], "--check"))
             check = 1;
         else if (!strcmp(argv[i], "--trust") && i + 1 < argc)
@@ -617,7 +630,7 @@ int main(int argc, char **argv)
         solaris_config_release(image);
         return rc == SOLARIS_OK ? 0 : 2;
     }
-    host_t host = {.ephemeral = ephemeral};
+    host_t host = {.ephemeral = ephemeral, .fakeip_flags = fakeip_flags};
     atomic_init(&host.completed, 0);
     host.configuration = copy_string(path);
     if (!host.configuration) {

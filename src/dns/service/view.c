@@ -45,7 +45,11 @@ solaris_status_t solaris_dns_resolver_view_create(solaris_budget_t *budget,
         o->ipv6_wait_ms > 60000u || !o->query_timeout_ms || o->query_timeout_ms > 3600000u ||
         o->policy_count > SOLARIS_DNS_MAX_POLICIES || (o->policy_count && !o->policies) ||
         (o->failover_rcodes & ~(SOLARIS_DNS_FAILOVER_SERVFAIL | SOLARIS_DNS_FAILOVER_NOTIMP | SOLARIS_DNS_FAILOVER_REFUSED)) ||
-        (!o->egress.retain) != (!o->egress.release) || (o->egress.context && !o->egress.acquire)) return SOLARIS_EINVAL;
+        (!o->egress.retain) != (!o->egress.release) || (o->egress.context && !o->egress.acquire) ||
+        (!o->fakeip.retain) != (!o->fakeip.release) || (o->fakeip.context && !o->fakeip.synthesize) ||
+        (o->fakeip.synthesize && (!o->fakeip_ttl || o->fakeip_ttl > 3600u)) ||
+        o->fakeip_filter_count > SOLARIS_DNS_MAX_FAKEIP_FILTERS || (o->fakeip_filter_count && !o->fakeip_filter))
+        return SOLARIS_EINVAL;
     int egress = o->egress.acquire != NULL;
     size_t upstreams = 0, text = 0;
     for (size_t r = 0; r < SOLARIS_DNS_ROLE_COUNT; r++) {
@@ -62,18 +66,27 @@ solaris_status_t solaris_dns_resolver_view_create(solaris_budget_t *budget,
                 o->policies[q].servers.upstream_set_id == rule->servers.upstream_set_id) return SOLARIS_EINVAL;
         upstreams += rule->servers.upstream_count; text += length + 1u;
     }
+    for (size_t f = 0; f < o->fakeip_filter_count; f++) {
+        size_t length = policy_name(o->fakeip_filter[f].name);
+        if (!length || o->fakeip_filter[f].suffix > 1u) return SOLARIS_EINVAL;
+        text += length + 1u;
+    }
     size_t head = sizeof(solaris_dns_resolver_view_t);
     head = (head + _Alignof(solaris_dns_upstream_t) - 1u) / _Alignof(solaris_dns_upstream_t) * _Alignof(solaris_dns_upstream_t);
     size_t policies_at = head + upstreams * sizeof(solaris_dns_upstream_t);
     policies_at = (policies_at + _Alignof(solaris_dns_policy_rule_t) - 1u) / _Alignof(solaris_dns_policy_rule_t) *
         _Alignof(solaris_dns_policy_rule_t);
-    size_t text_at = policies_at + o->policy_count * sizeof(solaris_dns_policy_rule_t);
+    size_t filters_at = policies_at + o->policy_count * sizeof(solaris_dns_policy_rule_t);
+    filters_at = (filters_at + _Alignof(solaris_dns_name_filter_t) - 1u) / _Alignof(solaris_dns_name_filter_t) *
+        _Alignof(solaris_dns_name_filter_t);
+    size_t text_at = filters_at + o->fakeip_filter_count * sizeof(solaris_dns_name_filter_t);
     uint8_t *block = solaris_memory_allocate(budget, text_at + text);
     if (!block) return SOLARIS_ENOMEM;
     memset(block, 0, text_at + text);
     solaris_dns_resolver_view_t *v = (solaris_dns_resolver_view_t *)block;
     solaris_dns_upstream_t *next = (solaris_dns_upstream_t *)(block + head);
     solaris_dns_policy_rule_t *rules = (solaris_dns_policy_rule_t *)(block + policies_at);
+    solaris_dns_name_filter_t *filters = (solaris_dns_name_filter_t *)(block + filters_at);
     char *names = (char *)(block + text_at);
     atomic_init(&v->references, 1u); v->options = *o;
     for (size_t r = 0; r < SOLARIS_DNS_ROLE_COUNT; r++) {
@@ -89,8 +102,15 @@ solaris_status_t solaris_dns_resolver_view_create(solaris_budget_t *budget,
         memcpy(names, o->policies[p].name, length + 1u); rules[p].name = names; names += length + 1u;
     }
     v->options.policies = o->policy_count ? rules : NULL;
+    for (size_t f = 0; f < o->fakeip_filter_count; f++) {
+        size_t length = strlen(o->fakeip_filter[f].name);
+        filters[f].suffix = o->fakeip_filter[f].suffix;
+        memcpy(names, o->fakeip_filter[f].name, length + 1u); filters[f].name = names; names += length + 1u;
+    }
+    v->options.fakeip_filter = o->fakeip_filter_count ? filters : NULL;
     if (o->hosts) solaris_hosts_retain(o->hosts);
     if (o->egress.retain) o->egress.retain(o->egress.context);
+    if (o->fakeip.retain) o->fakeip.retain(o->fakeip.context);
     *out = v; return SOLARIS_OK;
 }
 void solaris_dns_resolver_view_retain(const solaris_dns_resolver_view_t *v)
@@ -100,6 +120,7 @@ void solaris_dns_resolver_view_release(const solaris_dns_resolver_view_t *v)
     if (v && atomic_fetch_sub_explicit(&((solaris_dns_resolver_view_t *)v)->references, 1u, memory_order_acq_rel) == 1u) {
         solaris_hosts_release(v->options.hosts);
         if (v->options.egress.release) v->options.egress.release(v->options.egress.context);
+        if (v->options.fakeip.release) v->options.fakeip.release(v->options.fakeip.context);
         solaris_memory_free((void *)v);
     }
 }

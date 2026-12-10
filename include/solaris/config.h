@@ -75,7 +75,14 @@ typedef struct solaris_config_prepare_options {
     size_t trust_length;
     const solaris_config_bind_override_t *bindings;
     size_t binding_count;
+    /* Host attestations (SOLARIS_FAKEIP_HOST_*), consulted only when this
+     * configuration enables Fake-IP and the engine pool must (re)start. */
+    uint32_t fakeip_flags;
 } solaris_config_prepare_options_t;
+/* DIRTY: the host durably recorded a dirty marker before running. FRESH: the
+ * host confirms no client may still use a previous mapping of this numeric
+ * range; required for the first start of the engine's pool. */
+enum { SOLARIS_FAKEIP_HOST_DIRTY_RECORDED = 1, SOLARIS_FAKEIP_HOST_FRESH_POOL = 2 };
 /* COMMITTED records a historical successful application, not current active
  * state. It remains readable after stop/destroy; query the engine for activity. */
 enum { SOLARIS_PREPARED_READY = 1, SOLARIS_PREPARED_COMMITTING = 2,

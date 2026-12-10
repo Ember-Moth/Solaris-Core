@@ -997,6 +997,15 @@ M3-01 的 DNS 角色通过 `config_dns_roles_contract` 从文件编译、prepare
 验收入口：`dns_policy_contract`（三个独立 UDP/TCP 对端：名称/后缀、角色隔离、缓存键、SERVFAIL 转移与耗尽、出口租约释放、角色环检查、已退休出口）、
 `config_dns_contract`（URI/参数/策略/RCODE/环的诊断与逐点分配失败）、`config_dns_roles_contract` 与 `installed_consumer`（`.conf` → 公开 SDK → SOCKS5 入站真实流量：策略后缀解析、DNS-over-TCP 经 SOCKS5 节点出口、重载时环配置被拒且旧配置保留）。
 
+Fake-IP 答复与恢复（M3-03a–c）已接入原生 `mode=fake-ip`、`fake-ip-range`/`fake-ip6-range`、`fake-ip-filter`、`fake-ip-ttl`，规范见 §1.7，宿主声明见 [SDK](SDK.md)。
+地址池属于 engine，固定在 worker 0，第一次启用时按 CIDR 创建，范围在 engine 生命周期内不可改；DNS 监听的客户端查询角色从池中合成 A/AAAA，其他角色始终真实解析。
+代理入站的 route job 在规则前经两个预留 deferred 节点跨 owner 恢复名称，结果携带映射租约；TCP 连接持有到关闭，UDP association 每个目的映射各自持有，回复来源恢复为合成地址。
+共享 lane 的出站上，与已翻译映射端点冲突的映射在首次发送前改用独立 lane；池内未映射地址以 EACCESS 拒绝。reload 不回收映射，stop 只关闭分配，同一 engine 重启后继续使用原池。
+验收入口：`config_dns_fakeip_contract`（安装宿主样式的 C host：池答复/TTL/AA-AD、filter/Host/其他类型、无声明拒绝、SOCKS5 TCP 恢复与保活、UDP 三映射同一真实端点的来源恢复与隔离、fail-closed、reload 关闭 Fake-IP 后旧映射仍可恢复、范围变更拒绝、stop/start 不重分配）、
+`route_contract`（恢复阶段、租约转移/释放、取消与未知地址）、`config_dns_contract`（字段、CIDR、重叠与逐点分配失败）、`fakeip_pool_contract`（组件）。
+M3-F04 的公开检查点导入/导出尚未提供：组件 `solaris_fakeip_seal/import` 及其失败样本已有契约测试，但宿主无法通过 SDK 取得或安装 sealed checkpoint，因此 M3-F04 仍未完成。
+M3-F02 只在 Direct 等共享 lane 出站上证明了发送前隔离；native SS、UoT、XUDP 等封装下的同端点歧义尚未分别验证。
+
 后续 M3-01 优先项为严格网络模式下各角色的集成验收。
 
 ## 7. M4：按需策略与资源管理

@@ -348,6 +348,130 @@ static void failover(cfg_context_t *c, cfg_node_t *map, solaris_config_dns_t *dn
             break;
     }
 }
+int solaris_config_dns_fakeip_contains(const solaris_config_dns_t *dns, const solaris_address_t *address) {
+    if (!dns || !address || !dns->fakeip ||
+        (address->family != SOLARIS_ADDRESS_IPV4 && address->family != SOLARIS_ADDRESS_IPV6))
+        return 0;
+    static const uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    const uint8_t *ip = address->ip;
+    size_t index = address->family == SOLARIS_ADDRESS_IPV4 ? 0 : 1;
+    if (index && !memcmp(ip, mapped, sizeof(mapped))) {
+        ip += sizeof(mapped);
+        index = 0;
+    }
+    uint32_t prefix = dns->fakeip_prefix[index];
+    if (!prefix)
+        return 0;
+    const uint8_t *base = dns->fakeip_network[index].ip;
+    if (prefix / 8 && memcmp(ip, base, prefix / 8))
+        return 0;
+    return !(prefix % 8) || !((ip[prefix / 8] ^ base[prefix / 8]) & (0xffu << (8 - prefix % 8)));
+}
+static void fakeip_cidr(cfg_context_t *c, cfg_node_t *map, const char *field, size_t index, solaris_config_dns_t *dns) {
+    cfg_node_t *node = cfg_field(map, field);
+    char path[64];
+    (void)snprintf(path, sizeof(path), "DNS.%s", field);
+    const char *text = cfg_text(c, map, field, "DNS", 0, 64, 0);
+    if (!text)
+        return;
+    const char *slash = strchr(text, '/');
+    char address[64];
+    uint16_t prefix = 0;
+    size_t size = slash ? (size_t)(slash - text) : 0;
+    unsigned low = index ? 64 : 8, high = index ? 126 : 30;
+    if (!slash || !size || size >= sizeof(address) || !decimal_port(slash + 1, strlen(slash + 1), &prefix) ||
+        prefix < low || prefix > high) {
+        cfg_fail(c, node, path, SOLARIS_EINVAL,
+                 index ? "fake-ip6-range requires an IPv6 CIDR with prefix 64..126"
+                       : "fake-ip-range requires an IPv4 CIDR with prefix 8..30");
+        return;
+    }
+    memcpy(address, text, size);
+    address[size] = 0;
+    solaris_address_t *network = &dns->fakeip_network[index];
+    if (solaris_address_parse(address, 0, network) != SOLARIS_OK ||
+        network->family != (index ? SOLARIS_ADDRESS_IPV6 : SOLARIS_ADDRESS_IPV4) || network->scope_id) {
+        cfg_fail(c, node, path, SOLARIS_EINVAL, "Fake-IP range requires a numeric network address of its family");
+        return;
+    }
+    size_t bytes = index ? 16 : 4;
+    for (size_t bit = prefix; bit < bytes * 8; ++bit)
+        if (network->ip[bit / 8] & (0x80u >> (bit % 8))) {
+            cfg_fail(c, node, path, SOLARIS_EINVAL, "Fake-IP range has host bits set; use the network address");
+            return;
+        }
+    dns->fakeip_prefix[index] = prefix;
+}
+static void fakeip_filter(cfg_context_t *c, cfg_node_t *map, solaris_config_dns_t *dns) {
+    cfg_node_t *list = cfg_field(map, "fake-ip-filter");
+    if (!list || cfg_is_null(list))
+        return;
+    size_t count = list->kind == CFG_SEQUENCE ? list->count : 1;
+    if (count > SOLARIS_DNS_MAX_FAKEIP_FILTERS) {
+        cfg_fail(c, list, "DNS.fake-ip-filter", SOLARIS_EOVERFLOW, "fake-ip-filter exceeds 1024 names");
+        return;
+    }
+    solaris_dns_name_filter_t *items = cfg_alloc(&c->image->arena, count * sizeof(*items));
+    if (!items) {
+        cfg_fail(c, list, "DNS.fake-ip-filter", SOLARIS_ENOMEM, "configuration memory budget exhausted");
+        return;
+    }
+    size_t index = 0;
+    for (cfg_node_t *item = list->kind == CFG_SEQUENCE ? list->children : list; item && index < count;
+         item = item->next, ++index) {
+        char path[256];
+        (void)snprintf(path, sizeof(path), "DNS.fake-ip-filter[%zu]", index);
+        const char *text = cfg_string_value(c, item, path, 256, 0);
+        if (!text)
+            continue;
+        items[index].suffix = !strncmp(text, "+.", 2);
+        items[index].name = policy_name(c, text + (items[index].suffix ? 2 : 0));
+        if (!items[index].name)
+            cfg_fail(c, item, path, SOLARIS_EINVAL, "fake-ip-filter requires a name or +.name without wildcards");
+        for (size_t j = 0; j < index && items[index].name; ++j)
+            if (items[j].name && items[j].suffix == items[index].suffix && !strcmp(items[j].name, items[index].name))
+                cfg_fail(c, item, path, SOLARIS_EINVAL, "duplicate fake-ip-filter name");
+    }
+    dns->fakeip_filter = items;
+    dns->fakeip_filter_count = count;
+}
+/* The synthetic pools must not shadow any address this image dials or binds. */
+static void fakeip_conflicts(cfg_context_t *c, cfg_node_t *map, const solaris_config_dns_t *dns) {
+    const char *message = "Fake-IP range overlaps a configured upstream, listener, Host or node address";
+    for (size_t role = 0; role < SOLARIS_DNS_ROLE_COUNT; ++role)
+        for (size_t i = 0; i < dns->upstream_count[role]; ++i)
+            if (solaris_config_dns_fakeip_contains(dns, &dns->upstreams[role][i].address)) {
+                cfg_fail(c, map, "DNS.fake-ip-range", SOLARIS_EINVAL, message);
+                return;
+            }
+    for (size_t p = 0; p < dns->policy_count; ++p)
+        for (size_t i = 0; i < dns->policies[p].servers.upstream_count; ++i)
+            if (solaris_config_dns_fakeip_contains(dns, &dns->policies[p].servers.upstreams[i].address)) {
+                cfg_fail(c, map, "DNS.fake-ip-range", SOLARIS_EINVAL, message);
+                return;
+            }
+    for (size_t i = 0; i < c->image->snapshot.listener_count; ++i)
+        if (solaris_config_dns_fakeip_contains(dns, &c->image->listeners[i].listen)) {
+            cfg_fail(c, map, "DNS.fake-ip-range", SOLARIS_EINVAL, message);
+            return;
+        }
+    for (size_t i = 0; i < dns->host_count; ++i)
+        for (size_t j = 0; j < dns->hosts[i].address_count; ++j)
+            if (solaris_config_dns_fakeip_contains(dns, &dns->hosts[i].addresses[j])) {
+                cfg_fail(c, map, "DNS.fake-ip-range", SOLARIS_EINVAL, message);
+                return;
+            }
+    for (size_t i = 0; i < c->image->snapshot.node_count; ++i) {
+        const solaris_config_view_t *server = solaris_config_get(c->image->nodes[i].fields, "server");
+        solaris_address_t address;
+        if (server && server->kind == SOLARIS_CONFIG_STRING &&
+            solaris_address_parse(server->value.string.data, 1, &address) == SOLARIS_OK &&
+            solaris_config_dns_fakeip_contains(dns, &address)) {
+            cfg_fail(c, map, "DNS.fake-ip-range", SOLARIS_EINVAL, message);
+            return;
+        }
+    }
+}
 /* Proxy-server and bootstrap lookups are the leaf level of the dependency
  * graph: any upstream they use must not egress through a node whose own server
  * name needs proxy-server lookups, including through inherited lists. */
@@ -450,7 +574,11 @@ void cfg_dns_compile(cfg_context_t *c, cfg_node_t *root) {
                                 "mode",
                                 "cache-algorithm",
                                 "cache-size",
-                                "failover-rcodes"};
+                                "failover-rcodes",
+                                "fake-ip-range",
+                                "fake-ip6-range",
+                                "fake-ip-filter",
+                                "fake-ip-ttl"};
         cfg_fields(c, map, "DNS", fields, sizeof(fields) / sizeof(*fields));
         if (map->kind != CFG_MAP)
             return;
@@ -463,9 +591,21 @@ void cfg_dns_compile(cfg_context_t *c, cfg_node_t *root) {
         const char *mode = cfg_text(c, map, "mode", "DNS", 0, 32, 0);
         const char *algorithm = cfg_text(c, map, "cache-algorithm", "DNS", 0, 32, 0);
         uint64_t cache_size = cfg_uint(c, map, "cache-size", "DNS", 0, 0, 65536, 0);
-        if (mode && strcmp(mode, "normal"))
-            cfg_fail(c, cfg_field(map, "mode"), "DNS.mode", SOLARIS_ENOTSUP,
-                     "Fake-IP DNS answer activation is not yet implemented");
+        dns->fakeip = mode && !strcmp(mode, "fake-ip");
+        if (mode && strcmp(mode, "normal") && !dns->fakeip)
+            cfg_fail(c, cfg_field(map, "mode"), "DNS.mode", SOLARIS_ENOTSUP, "DNS mode supports normal or fake-ip");
+        dns->fakeip_ttl = (uint32_t)cfg_uint(c, map, "fake-ip-ttl", "DNS", 1, 1, 3600, 0);
+        fakeip_cidr(c, map, "fake-ip-range", 0, dns);
+        fakeip_cidr(c, map, "fake-ip6-range", 1, dns);
+        fakeip_filter(c, map, dns);
+        if (!dns->fakeip && (cfg_field(map, "fake-ip-range") || cfg_field(map, "fake-ip6-range") ||
+                             cfg_field(map, "fake-ip-filter") || cfg_field(map, "fake-ip-ttl")))
+            cfg_fail(c, map, "DNS.mode", SOLARIS_EINVAL, "Fake-IP fields require mode=fake-ip");
+        if (dns->fakeip && !dns->enabled)
+            cfg_fail(c, cfg_field(map, "mode"), "DNS.mode", SOLARIS_EINVAL, "mode=fake-ip requires enabled=true");
+        if (dns->fakeip && !c->errors && !dns->fakeip_prefix[0] && !dns->fakeip_prefix[1])
+            cfg_fail(c, cfg_field(map, "mode"), "DNS.mode", SOLARIS_EINVAL,
+                     "mode=fake-ip requires fake-ip-range or fake-ip6-range");
         if (algorithm && strcmp(algorithm, "lru"))
             cfg_fail(c, cfg_field(map, "cache-algorithm"), "DNS.cache-algorithm", SOLARIS_ENOTSUP,
                      "only LRU DNS cache is implemented");
@@ -506,6 +646,8 @@ void cfg_dns_compile(cfg_context_t *c, cfg_node_t *root) {
     }
     if (policy_section && !c->errors)
         policies(c, policy_section, dns);
+    if (dns->fakeip && !c->errors)
+        fakeip_conflicts(c, map, dns);
     if (c->errors)
         return;
     solaris_hosts_t *compiled = NULL;

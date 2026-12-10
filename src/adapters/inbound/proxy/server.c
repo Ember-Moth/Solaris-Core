@@ -55,6 +55,7 @@ static void connection_done(void *context)
     int context_retained = c->context_retained;
     solaris_proxy_context_t capture = c->capture;
     solaris_tracker_finish(c->flow, c->status);
+    solaris_route_lease_release(&c->restore_lease);
     solaris_memory_free(c);
     maybe_retired(in);
     if (context_retained)
@@ -399,6 +400,8 @@ static void routed(void *context, solaris_status_t status, solaris_route_result_
             solaris_dial_plan_t plan = {0};
             if (status == SOLARIS_OK)
                 status = solaris_route_result_take_plan(result, &plan);
+            if (status == SOLARIS_OK)
+                solaris_route_result_take_lease(result, &c->restore_lease);
             if (status == SOLARIS_OK)
                 status = start_relay(c, &plan, &result->dial_target, result);
             (void)solaris_dial_plan_release(&plan);

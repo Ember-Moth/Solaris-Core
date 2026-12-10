@@ -236,9 +236,58 @@ static void policy_contract(void) {
 #endif
 #undef ENABLED
 }
+static void fakeip_contract(void) {
+#define FAKE DIRECT "[DNS]\nenabled=true\nupstream=127.0.0.1:5353\nmode=fake-ip\n"
+    solaris_config_t *image = valid(FAKE "fake-ip-range=198.18.0.0/16\nfake-ip6-range=fdfe:dcba:9876::/64\n"
+                                         "fake-ip-filter=+.Lan.Example., exact.example\nfake-ip-ttl=30\n");
+    const solaris_config_dns_t *dns = solaris_config_dns(image);
+    CHECK(dns->fakeip && dns->fakeip_ttl == 30 && dns->fakeip_prefix[0] == 16 && dns->fakeip_prefix[1] == 64);
+    CHECK(dns->fakeip_filter_count == 2 && dns->fakeip_filter[0].suffix && !strcmp(dns->fakeip_filter[0].name, "lan.example"));
+    CHECK(!dns->fakeip_filter[1].suffix && !strcmp(dns->fakeip_filter[1].name, "exact.example"));
+    solaris_address_t inside, outside, mapped;
+    CHECK(solaris_address_parse("198.18.255.254", 0, &inside) == SOLARIS_OK &&
+          solaris_address_parse("198.19.0.1", 0, &outside) == SOLARIS_OK &&
+          solaris_address_parse("::ffff:198.18.0.9", 0, &mapped) == SOLARIS_OK);
+    CHECK(solaris_config_dns_fakeip_contains(dns, &inside) && !solaris_config_dns_fakeip_contains(dns, &outside) &&
+          solaris_config_dns_fakeip_contains(dns, &mapped));
+    solaris_config_release(image);
+    image = valid(FAKE "fake-ip6-range=fdfe::/120\n");
+    dns = solaris_config_dns(image);
+    CHECK(dns->fakeip && !dns->fakeip_prefix[0] && dns->fakeip_prefix[1] == 120 && dns->fakeip_ttl == 1);
+    solaris_config_release(image);
+    static const char *bad[] = {
+        FAKE,
+        DIRECT "[DNS]\nupstream=127.0.0.1\nmode=fake-ip\nfake-ip-range=198.18.0.0/16\n",
+        DIRECT "[DNS]\nenabled=true\nupstream=127.0.0.1\nfake-ip-range=198.18.0.0/16\n",
+        FAKE "fake-ip-range=198.18.0.1/16\n",
+        FAKE "fake-ip-range=198.18.0.0/31\n",
+        FAKE "fake-ip-range=198.18.0.0/7\n",
+        FAKE "fake-ip-range=198.18.0.0\n",
+        FAKE "fake-ip-range=fdfe::/64\n",
+        FAKE "fake-ip6-range=fdfe::/63\n",
+        FAKE "fake-ip6-range=198.18.0.0/16\n",
+        FAKE "fake-ip-range=198.18.0.0/16\nfake-ip-ttl=0\n",
+        FAKE "fake-ip-range=198.18.0.0/16\nfake-ip-ttl=3601\n",
+        FAKE "fake-ip-range=198.18.0.0/16\nfake-ip-filter=*.example\n",
+        FAKE "fake-ip-range=198.18.0.0/16\nfake-ip-filter=a.example,A.EXAMPLE.\n",
+        FAKE "fake-ip-range=127.0.0.0/8\n",
+        DIRECT "[DNS]\nenabled=true\nupstream=127.0.0.1\nmode=fake-ip\nfake-ip-range=10.0.0.0/8\n"
+               "[DNS Policy]\nDOMAIN,corp.example,10.1.2.3\n",
+        FAKE "fake-ip-range=198.18.0.0/16\nlisten=198.18.0.53:53\n",
+        FAKE "fake-ip-range=198.18.0.0/16\n[Host]\nfixed.example=198.18.3.4\n",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
+        invalid(bad[i], SOLARIS_EINVAL);
+    invalid(DIRECT "[DNS]\nenabled=true\nupstream=127.0.0.1\nmode=redir-host\n", SOLARIS_ENOTSUP);
+#if SOLARIS_HAS_SOCKS5
+    invalid(FAKE "fake-ip-range=198.18.0.0/16\n[Proxy]\nNode=socks5,198.18.9.9,1080\n", SOLARIS_EINVAL);
+#endif
+#undef FAKE
+}
 int main(void) {
     listener_contract();
     policy_contract();
+    fakeip_contract();
     solaris_config_t *image = valid(DIRECT);
     CHECK(!solaris_config_dns(image));
     solaris_config_release(image);
@@ -280,7 +329,6 @@ int main(void) {
     const char *unsupported[] = {DIRECT
                                  "[DNS]\nenabled=true\nupstream=https://user:synthetic-secret@example.test/dns-query\n",
                                  DIRECT "[DNS]\nupstream=dns.example.test\n",
-                                 DIRECT "[DNS]\nmode=fake-ip\n",
                                  DIRECT "[DNS]\ncache-algorithm=arc\n",
                                  DIRECT "[DNS]\ncache-size=128\n",
                                  DIRECT "[DNS]\npolicy=example.test\n",

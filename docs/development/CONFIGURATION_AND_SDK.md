@@ -157,7 +157,10 @@ alias.example = api.example
 | `route-upstream` | 目的 IP 路由规则触发域名解析时使用的有序列表。省略时使用 upstream。Direct 可复用本次路由选中的数值地址 |
 | `direct-upstream` / `proxy-upstream` / `bootstrap-upstream` | 独立角色列表；缺省使用显式 upstream 集合，不添加其他服务器 |
 | `failover-rcodes` | 缺省为空：只有传输失败才尝试下一个上游。可列出 `servfail`、`refused`、`notimp`（不重复），收到这些 RCODE 时也尝试下一个上游 |
-| `mode` | 缺省或 normal；Fake-IP 答复尚未接线 |
+| `mode` | `normal`（缺省）或 `fake-ip`。fake-ip 要求 `enabled=true` 且至少声明一个地址池 |
+| `fake-ip-range` / `fake-ip6-range` | Fake-IP 的 IPv4（前缀 8–30）/ IPv6（前缀 64–126）CIDR，缺省不启用该地址族。分配范围为 CIDR 去掉首地址（IPv4 另去掉末地址），每族最多 2^32−1 个、两族合计最多 65536 个活动映射 |
+| `fake-ip-filter` | 不使用 Fake-IP 的名称列表，最多 1024 项：`名称` 只匹配该名称，`+.名称` 匹配该名称及其子域；规范化同 DNS Policy |
+| `fake-ip-ttl` | 合成答复的 TTL，秒，1–3600，缺省 1 |
 | `cache-algorithm` | 缺省或 lru |
 | `cache-size` | 缺省/0 使用现有 4096 项上限，也可显式 4096；其他值暂不支持 |
 | `listen` | 缺省、空字符串或 `off` 关闭监听。启用时填写数字 IPv4:port 或 [IPv6]:port，端口 1–65535，同时设置 `enabled=true` |
@@ -176,6 +179,21 @@ alias.example = api.example
 名称必须已定义，不能是 REJECT，不能含 `&`。经组出口时，每次新建上游连接使用该组当前选中的成员。
 多个上游按顺序尝试。传输失败（含连接、出口、协议校验错误）和 `failover-rcodes` 列出的 RCODE 进入下一个上游；NOERROR、NXDOMAIN 与 NODATA 是最终答复。
 全部失败时，若收到过 DNS 答复则返回最后一个，否则返回最后的传输错误。单个上游超时会耗尽同一请求的总期限（缺省 5 秒），不会再尝试后续上游。
+
+**Fake-IP。** 只有客户端查询角色（DNS 监听）的 IN A/AAAA 查询会得到合成地址；路由目的、Direct、代理服务器与 bootstrap 角色始终查询真实上游。
+Host 命中、`fake-ip-filter` 命中及其他类型（含 HTTPS/SVCB）照常解析。查询地址族没有地址池时返回无答案的 NOERROR，不向上游补查真实地址；
+地址池耗尽返回 SERVFAIL。合成答复不设 AA/AD、不进入 DNS 缓存，每次答复都把该地址的可见期延长到本次 TTL 结束。
+地址池范围不得与配置中的 DNS 上游、监听、Host 地址或数字节点服务器地址重叠，编译时报 EINVAL。
+
+HTTP/SOCKS5/mixed 代理入站连接或发送到地址池内的数字地址时，路由前先在 worker 0 的地址池按地址恢复域名：
+规则按该域名匹配（IP 规则仍可触发一次真实解析），出站拨号使用域名而非合成地址。TCP 流在整个生命周期持有该映射的租约；
+UDP association 的每个目的映射各自持有租约，回复报文的来源报告为客户端发送时使用的合成地址与端口。
+地址落在池内但没有映射时以 EACCESS 拒绝（fail-closed），不会把合成地址当作真实目的拨出。
+共享 lane 的出站（如 Direct UDP）上，若两个映射解析到同一个真实 IP:port，后出现的映射在首次发送前改用独立 lane，回复不会被归到错误的合成地址；lane 资源不足时该报文明确失败。
+
+地址池属于 engine，在第一次启用 Fake-IP 的 prepare 时创建，数值范围在 engine 生命周期内固定；之后 prepare 不同范围返回 ENOTSUP，需要新 engine。
+reload（包括关闭 Fake-IP 或修改 filter/TTL）不删除、不改绑已有映射，旧映射仍可恢复；同一 engine 的 stop/start 保留映射、可见期与隔离期，新分配从上次位置继续，不从池头重新分配。
+映射的地址在没有租约、最后一次可见期结束且再经过 60 秒隔离期后才可能复用给其他名称。宿主须在 prepare 选项中提供持久化声明，见 [SDK](SDK.md)。
 
 **DNS Policy。** 每行为 `DOMAIN,名称,上游[,上游...]` 或 `DOMAIN-SUFFIX,后缀,上游[,上游...]`，上游 1–16 个，语法同上。
 名称按 Host 的规则规范化（ASCII、折叠大小写、去除一个尾点、label 与总长限制），不支持通配与非 ASCII。
@@ -204,7 +222,7 @@ Host 名称为 ASCII，折叠大小写、去除一个尾点；每个 label 最�
 不支持部分 label 通配、非 ASCII 或自动 IDNA。规范化后的重复模式（含 +. 展开重叠）与别名环拒绝。
 配置命中后不会因为地址族或别名结果缺失再落到系统 hosts；配置未命中才查询宿主系统层。内置 localhost 为 127.0.0.1，可由配置覆盖。
 别名在所属层内解析；外部终止别名保留为后续查询目标，编译时不联网。每项最多 16 个地址、别名最多 32 跳，配置与默认 hosts 合计最多 4096 项。
-加密 DNS 上游、Fake-IP 答复及 TUN 自动接线不在当前原生配置范围，组件测试不能替代这些能力的验收。
+加密 DNS 上游、Fake-IP 检查点导入/导出及 TUN 自动接线不在当前原生配置范围，组件测试不能替代这些能力的验收。
 
 ### 1.8 输入预算
 

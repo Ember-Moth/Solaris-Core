@@ -9,6 +9,7 @@ typedef struct association association_t;
 typedef struct mapping mapping_t;
 typedef struct lane {
     association_t *association;
+    mapping_t *mapping; /* Owner of a per-destination/isolated lane; NULL when shared. */
     solaris_datagram_t *channel;
     solaris_deadline_t *deadline;
     uint64_t due;
@@ -27,8 +28,12 @@ typedef struct packet {
 struct mapping {
     mapping_t *next;
     association_t *association;
-    solaris_address_t original, actual;
-    void *request;
+    /* original: client-visible target; lookup: name actually resolved (the
+     * original domain or a restored Fake-IP name); actual: dialled endpoint. */
+    solaris_address_t original, lookup, actual;
+    solaris_route_lease_t lease; /* Fake-IP pin, held until the association ends. */
+    void *request, *restorer;
+    int synthetic, restored, restoring, isolated, collision_checked;
     uint64_t due;
     uint64_t failed_through;
     solaris_status_t status;
@@ -45,8 +50,9 @@ struct association {
     solaris_tracked_flow_t *flow;
     solaris_route_options_t route_options;
     solaris_route_job_t *route_job;
-    solaris_address_t first_target, first_actual;
-    int routed, routing, route_retained, first_resolved;
+    solaris_address_t first_target, first_actual, first_name;
+    solaris_route_lease_t first_lease;
+    int routed, routing, route_retained, first_resolved, first_restored;
     solaris_scope_t scope;
     solaris_deferred_t pump;
     solaris_deadline_t *idle;
@@ -210,6 +216,9 @@ static void release_route_context(association_t *entry)
     entry->route_options.rule_count = 0;
     memset(&entry->route_options.dial_lookup, 0, sizeof(entry->route_options.dial_lookup));
     memset(&entry->route_options.dial_lookup_view, 0, sizeof(entry->route_options.dial_lookup_view));
+    entry->route_options.synthetic = NULL;
+    entry->route_options.restore = NULL;
+    entry->route_options.cancel_restore = NULL;
 }
 static void destroy_entry(void *context)
 {
@@ -230,10 +239,12 @@ static void destroy_entry(void *context)
     mapping_t *mapping = entry->mappings;
     while (mapping != NULL) {
         mapping_t *next = mapping->next;
-        assert(mapping->request == NULL);
+        assert(mapping->request == NULL && mapping->restorer == NULL);
+        solaris_route_lease_release(&mapping->lease);
         solaris_memory_free(mapping);
         mapping = next;
     }
+    solaris_route_lease_release(&entry->first_lease);
     solaris_tracker_finish(entry->flow, entry->status);
     solaris_memory_free(entry);
     uv_mutex_lock(&dispatcher->mutex);
@@ -271,6 +282,8 @@ static void cancel_entry(void *context)
             if (lookup->start) lookup->cancel(lookup->context, mapping->request);
             else entry->dispatcher->options.cancel_resolve(entry->dispatcher->options.context, mapping->request);
         }
+        if (mapping->restorer != NULL)
+            entry->route_options.cancel_restore(entry->route_options.context, mapping->restorer);
     }
     schedule(entry);
 }
@@ -404,8 +417,21 @@ static void lane_packet(void *context, solaris_datagram_t *channel, const solari
     solaris_address_t canonical;
     if (normalize_address(peer, &canonical, 0) != SOLARIS_OK)
         return;
+    /* Restore the client-visible synthetic source only for an explicit
+     * translation: the lane's own mapping, or the unique shared-lane mapping
+     * whose numeric endpoint sent this datagram (isolation keeps it unique). */
+    mapping_t *owner = lane->mapping;
+    if (owner == NULL)
+        for (mapping_t *m = entry->mappings; m != NULL && owner == NULL; m = m->next)
+            if (!m->isolated && m->restored && m->collision_checked && solaris_address_equal(&m->actual, &canonical))
+                owner = m;
+    const solaris_address_t *source = &canonical;
+    if (owner != NULL && owner->restored &&
+        (solaris_address_equal(&owner->actual, &canonical) ||
+         (owner->actual.family == SOLARIS_ADDRESS_DOMAIN && owner->actual.port == canonical.port)))
+        source = &owner->original;
     solaris_status_t rc =
-        entry->reply.send(entry->reply.context, entry->reply.generation, &entry->key, &canonical, payload);
+        entry->reply.send(entry->reply.context, entry->reply.generation, &entry->key, source, payload);
     uv_mutex_lock(&entry->dispatcher->mutex);
     if (rc == SOLARIS_OK)
         entry->stats.received++;
@@ -444,8 +470,11 @@ static solaris_status_t ensure_lane(association_t *entry, mapping_t *mapping, la
 {
     uint32_t family = mapping->actual.family;
     size_t index = family == SOLARIS_ADDRESS_IPV4 ? 0u : family == SOLARIS_ADDRESS_IPV6 ? 1u : 2u;
-    lane_t *lane = (entry->capabilities & SOLARIS_OUTBOUND_DATAGRAM_MULTI) ? &entry->lanes[index] : &mapping->lane;
+    lane_t *lane = (entry->capabilities & SOLARIS_OUTBOUND_DATAGRAM_MULTI) && !mapping->isolated ? &entry->lanes[index]
+                                                                                                   : &mapping->lane;
     *out = lane;
+    if (lane == &mapping->lane)
+        lane->mapping = mapping;
     if (lane->channel != NULL)
         return SOLARIS_OK;
     lane->association = entry;
@@ -513,6 +542,40 @@ static void resolved(void *context, solaris_status_t status, const solaris_addre
     }
     solaris_scope_release(&entry->scope);
 }
+static void mapping_restored(void *user, solaris_status_t status, const char *name, solaris_route_lease_t lease)
+{
+    mapping_t *mapping = user;
+    association_t *entry = mapping->association;
+    mapping->restorer = NULL;
+    mapping->restoring = 0;
+    if (!entry->closing) {
+        solaris_address_t target;
+        if (status == SOLARIS_OK && (!name || solaris_address_parse(name, mapping->original.port, &target) != SOLARIS_OK ||
+                                     target.family != SOLARIS_ADDRESS_DOMAIN))
+            status = SOLARIS_EINVAL;
+        if (status == SOLARIS_OK) {
+            mapping->restored = 1;
+            mapping->lookup = target;
+            mapping->lease = lease;
+            memset(&lease, 0, sizeof(lease));
+            if (entry->capabilities & SOLARIS_OUTBOUND_DATAGRAM_DOMAIN) {
+                mapping->actual = target;
+                mapping->status = SOLARIS_OK;
+                mapping->resolved = 1;
+            } else
+                mapping->resolved = 0; /* resolve the restored name next */
+        } else {
+            mapping->status = status;
+            mapping->resolved = 1;
+            uv_mutex_lock(&entry->dispatcher->mutex);
+            mapping->failed_through = entry->stats.accepted;
+            uv_mutex_unlock(&entry->dispatcher->mutex);
+        }
+        schedule(entry);
+    }
+    solaris_route_lease_release(&lease);
+    solaris_scope_release(&entry->scope);
+}
 static solaris_status_t get_mapping(association_t *entry, const packet_t *packet, mapping_t **out)
 {
     mapping_t *mapping = entry->mappings;
@@ -526,26 +589,58 @@ static solaris_status_t get_mapping(association_t *entry, const packet_t *packet
             return SOLARIS_ENOMEM;
         memset(mapping, 0, sizeof(*mapping));
         mapping->association = entry;
-        mapping->original = packet->target;
+        mapping->original = mapping->lookup = packet->target;
         mapping->next = entry->mappings;
         entry->mappings = mapping;
         entry->mapping_count++;
         uv_mutex_lock(&entry->dispatcher->mutex);
         entry->stats.mappings = entry->mapping_count;
         uv_mutex_unlock(&entry->dispatcher->mutex);
-        if (entry->first_resolved && solaris_address_equal(&entry->first_target, &packet->target)) {
+        int first = solaris_address_equal(&entry->first_target, &packet->target);
+        if (first && entry->first_restored) {
+            /* The route job already restored the first Fake-IP target. */
+            mapping->synthetic = mapping->restored = 1;
+            mapping->lookup = entry->first_name;
+            mapping->lease = entry->first_lease;
+            memset(&entry->first_lease, 0, sizeof(entry->first_lease));
+            entry->first_restored = 0;
+        }
+        if (first && entry->first_resolved) {
             mapping->actual = entry->first_actual;
             mapping->resolved = 1;
-        } else if (packet->target.family != SOLARIS_ADDRESS_DOMAIN ||
+        } else if (!mapping->restored && packet->target.family != SOLARIS_ADDRESS_DOMAIN && entry->route_options.restore &&
+                   entry->route_options.synthetic(entry->route_options.context, &packet->target)) {
+            mapping->synthetic = 1; /* resolved stays 0: restore below */
+        } else if (mapping->lookup.family != SOLARIS_ADDRESS_DOMAIN ||
                    (entry->capabilities & SOLARIS_OUTBOUND_DATAGRAM_DOMAIN)) {
-            mapping->actual = packet->target;
+            mapping->actual = mapping->lookup;
             mapping->resolved = 1;
         }
     }
     *out = mapping;
     if (mapping->resolved && mapping->status != SOLARIS_OK && packet->sequence > mapping->failed_through)
         mapping->resolved = 0; /* newly admitted packets may retry a failed DNS lookup */
-    if (!mapping->resolved && mapping->request == NULL) {
+    if (!mapping->resolved && mapping->synthetic && !mapping->restored && !mapping->restoring) {
+        /* Each Fake-IP destination mapping is restored on the pool owner and
+         * then pinned for the association's whole lifetime. */
+        mapping->restoring = 1;
+        solaris_scope_retain(&entry->scope);
+        solaris_status_t rc = entry->route_options.restore(entry->route_options.context, entry->owner,
+                                                           &mapping->original, mapping_restored, mapping,
+                                                           &mapping->restorer);
+        if (rc != SOLARIS_OK) {
+            mapping->restoring = 0;
+            mapping->restorer = NULL;
+            solaris_scope_release(&entry->scope);
+            mapping->status = rc;
+            mapping->resolved = 1;
+            uv_mutex_lock(&entry->dispatcher->mutex);
+            mapping->failed_through = entry->stats.accepted;
+            uv_mutex_unlock(&entry->dispatcher->mutex);
+        }
+        return SOLARIS_OK;
+    }
+    if (!mapping->resolved && mapping->request == NULL && !mapping->restoring) {
         solaris_status_t rc = due_after(entry, entry->dispatcher->options.dns_timeout_ms, &mapping->due);
         if (rc == SOLARIS_OK) {
             solaris_scope_retain(&entry->scope);
@@ -553,11 +648,11 @@ static solaris_status_t get_mapping(association_t *entry, const packet_t *packet
             if (lookup->start) {
                 solaris_dns_lookup_view_t view = entry->route_options.dial_lookup_view;
                 view.role = SOLARIS_DNS_DIRECT_TARGET;
-                rc = lookup->start(lookup->context, entry->owner, &view, &mapping->original,
+                rc = lookup->start(lookup->context, entry->owner, &view, &mapping->lookup,
                                    mapping->due, resolved, mapping, &mapping->request);
             } else {
                 rc = entry->dispatcher->options.resolve(entry->dispatcher->options.context, entry->owner,
-                                                        &mapping->original, entry->dispatcher->options.dns_timeout_ms,
+                                                        &mapping->lookup, entry->dispatcher->options.dns_timeout_ms,
                                                         resolved, mapping, &mapping->request);
             }
             if (rc != SOLARIS_OK)
@@ -606,8 +701,14 @@ static void route_completed(void *context, solaris_status_t status, solaris_rout
                 entry->capabilities = result->effective_capabilities;
                 status = install_plan(entry);
             }
+            if (status == SOLARIS_OK && result->synthetic_valid) {
+                entry->first_restored = 1;
+                entry->first_name = result->metadata.destination;
+                solaris_route_result_take_lease(result, &entry->first_lease);
+            }
             if (status == SOLARIS_OK && (entry->capabilities & SOLARIS_OUTBOUND_LOCAL_RESOLUTION) &&
-                entry->first_target.family == SOLARIS_ADDRESS_DOMAIN && result->metadata.resolved_valid &&
+                (entry->first_target.family == SOLARIS_ADDRESS_DOMAIN || result->synthetic_valid) &&
+                result->metadata.resolved_valid &&
                 (result->dial_target.family == SOLARIS_ADDRESS_IPV4 ||
                  result->dial_target.family == SOLARIS_ADDRESS_IPV6)) {
                 entry->first_actual = result->dial_target;
@@ -639,7 +740,7 @@ static solaris_status_t initialize_entry(association_t *entry, const solaris_add
         /* The route job owns its own context lease. A captured dial resolver
          * additionally needs this association lease for destinations first seen
          * after routing/reload, through the final lookup/channel callbacks. */
-        if (!entry->route_options.dial_lookup.start) release_route_context(entry);
+        if (!entry->route_options.dial_lookup.start && !entry->route_options.restore) release_route_context(entry);
         if (rc != SOLARIS_OK) {
             entry->routing = 0;
             solaris_scope_release(&entry->scope);
@@ -724,6 +825,21 @@ static void pump(void *context)
             if (!entry->active && queue_head(entry, 0) == NULL)
                 close_entry(entry, rc);
             continue;
+        }
+        if (!mapping->collision_checked) {
+            /* Before the first send on a shared lane, a mapping whose endpoint
+             * another shared mapping already uses (or a restored mapping that
+             * dials a name) gets its own lane so replies stay attributable. */
+            mapping->collision_checked = 1;
+            if (entry->capabilities & SOLARIS_OUTBOUND_DATAGRAM_MULTI) {
+                mapping->isolated = mapping->restored && mapping->actual.family == SOLARIS_ADDRESS_DOMAIN;
+                /* Plain mappings sharing an endpoint report the same real
+                 * source anyway; only a translated one makes it ambiguous. */
+                for (mapping_t *m = entry->mappings; m != NULL && !mapping->isolated; m = m->next)
+                    if (m != mapping && m->collision_checked && !m->isolated && (m->restored || mapping->restored) &&
+                        solaris_address_equal(&m->actual, &mapping->actual))
+                        mapping->isolated = 1;
+            }
         }
         lane_t *lane;
         rc = ensure_lane(entry, mapping, &lane);

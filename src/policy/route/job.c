@@ -9,12 +9,12 @@ struct solaris_route_job {
     solaris_route_result_t result;
     solaris_deferred_t deferred;
     solaris_deadline_t *deadline;
-    void *resolver;
+    void *resolver, *restorer;
     uint64_t due_ns;
     size_t index;
     char domain[256];
     solaris_status_t status;
-    int accepted, retained, settled, attempted, resolving, delivering;
+    int accepted, retained, settled, attempted, resolving, restoring, restored, delivering;
 };
 static void run(void *context);
 static void settle(solaris_route_job_t *job, solaris_status_t status)
@@ -31,6 +31,7 @@ static void cancel_scope(void *context)
     if (!job->settled) { job->settled = 1; job->status = SOLARIS_ECANCELLED; }
     if (job->deadline) solaris_deadline_cancel(job->deadline);
     if (job->resolver) job->options.cancel_resolve(job->options.context, job->resolver);
+    if (job->restorer) job->options.cancel_restore(job->options.context, job->restorer);
 }
 static void release_plan(solaris_dial_plan_t *plan)
 {
@@ -39,7 +40,8 @@ static void release_plan(solaris_dial_plan_t *plan)
 static void destroy(void *context)
 {
     solaris_route_job_t *job = context;
-    assert(!job->deadline && !job->resolving && !job->resolver && !job->deferred.queued);
+    assert(!job->deadline && !job->resolving && !job->resolver && !job->restoring && !job->restorer &&
+           !job->deferred.queued);
     /* A successful selection is not handed to its caller until this barrier.
      * Explicit cancel or stop can revoke it after the matcher settled. */
     if (job->status == SOLARIS_OK && (!solaris_executor_accepting(job->scope.owner) ||
@@ -48,6 +50,7 @@ static void destroy(void *context)
     job->delivering = 1;
     if (job->accepted) job->options.done(job->options.user, job->status, &job->result);
     release_plan(&job->result.plan);
+    solaris_route_lease_release(&job->result.lease);
     if (job->retained) job->options.release(job->options.context);
     solaris_memory_free(job);
 }
@@ -106,6 +109,42 @@ static void resolved(void *context, solaris_status_t status, const solaris_addre
         }
     }
     solaris_scope_release(&job->scope);
+}
+/* Fake-IP restore: a synthetic numeric destination is replaced by its name
+ * before any rule runs, so domain rules and later lazy DNS see the name. */
+static void restored(void *user, solaris_status_t status, const char *name, solaris_route_lease_t lease)
+{
+    solaris_route_job_t *job = user; job->restorer = NULL; job->restoring = 0; job->restored = 1;
+    if (!job->settled && status == SOLARIS_OK) {
+        solaris_address_t original = job->result.metadata.destination, target;
+        size_t length = name ? strlen(name) : 0;
+        if (!length || solaris_address_parse(name, original.port, &target) != SOLARIS_OK ||
+            target.family != SOLARIS_ADDRESS_DOMAIN ||
+            solaris_route_normalize_domain(name, length, 0, 0, job->domain) != SOLARIS_OK) status = SOLARIS_EINVAL;
+        else {
+            job->result.synthetic = original; job->result.synthetic_valid = 1; job->result.lease = lease;
+            memset(&lease, 0, sizeof(lease));
+            job->result.metadata.destination = target; job->result.dial_target = target;
+            job->attempted = job->result.metadata.resolved_valid = 0;
+        }
+    }
+    solaris_route_lease_release(&lease);
+    if (!job->settled) {
+        if (status == SOLARIS_OK) schedule(job);
+        else settle(job, status);
+    }
+    solaris_scope_release(&job->scope);
+}
+static void restore_target(solaris_route_job_t *job)
+{
+    job->restoring = 1;
+    solaris_scope_retain(&job->scope);
+    solaris_status_t rc = job->options.restore(job->options.context, job->scope.owner,
+        &job->result.metadata.destination, restored, job, &job->restorer);
+    if (rc != SOLARIS_OK) {
+        job->restoring = 0; job->restorer = NULL; job->restored = 1; solaris_scope_release(&job->scope);
+        if (!job->settled) settle(job, rc);
+    } else if (job->settled && job->restorer) job->options.cancel_restore(job->options.context, job->restorer);
 }
 static void resolve_target(solaris_route_job_t *job)
 {
@@ -198,6 +237,12 @@ static void run(void *context)
     solaris_route_job_t *job = context;
     if (job->settled) goto done;
     if (solaris_executor_now_ns(job->scope.owner) >= job->due_ns) { settle(job, SOLARIS_ETIMEDOUT); goto done; }
+    if (job->restoring) goto done;
+    if (!job->restored && job->options.restore && numeric(&job->result.metadata.destination) &&
+        job->options.synthetic(job->options.context, &job->result.metadata.destination)) {
+        restore_target(job); goto done;
+    }
+    job->restored = 1;
     if (job->options.mode != SOLARIS_MODE_RULE) {
         solaris_status_t rc = acquire(job, job->options.mode == SOLARIS_MODE_DIRECT ? job->options.direct_target : job->options.global_target,
             UINT64_MAX, NULL);
@@ -238,6 +283,8 @@ solaris_status_t solaris_route_start(const solaris_route_options_t *options, sol
         options->timeout_ms > UINT64_MAX / UINT64_C(1000000) ||
         ((options->retain == NULL) != (options->release == NULL)) ||
         ((options->resolve == NULL) != (options->cancel_resolve == NULL)) ||
+        ((options->restore == NULL) != (options->cancel_restore == NULL)) ||
+        ((options->restore == NULL) != (options->synthetic == NULL)) ||
         (options->metadata.network != SOLARIS_NETWORK_TCP && options->metadata.network != SOLARIS_NETWORK_UDP) ||
         !options->metadata.destination.port || options->metadata.resolved_valid > 1 ||
         (options->metadata.resolved_valid && !numeric(&options->metadata.resolved)) ||
@@ -277,6 +324,18 @@ void solaris_route_cancel(solaris_route_job_t *job)
     if (!job || !solaris_executor_is_owner(job->scope.owner) || job->delivering) return;
     if (job->settled && job->status == SOLARIS_OK) job->status = SOLARIS_ECANCELLED;
     else settle(job, SOLARIS_ECANCELLED);
+}
+void solaris_route_lease_release(solaris_route_lease_t *lease)
+{
+    if (!lease) return;
+    solaris_route_lease_t taken = *lease; memset(lease, 0, sizeof(*lease));
+    if (taken.release) taken.release(taken.context);
+}
+void solaris_route_result_take_lease(solaris_route_result_t *result, solaris_route_lease_t *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (result) { *out = result->lease; memset(&result->lease, 0, sizeof(result->lease)); }
 }
 solaris_status_t solaris_route_result_take_plan(solaris_route_result_t *result, solaris_dial_plan_t *out)
 {

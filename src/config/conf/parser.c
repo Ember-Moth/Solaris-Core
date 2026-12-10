@@ -337,7 +337,7 @@ cfg_node_t *cfg_conf_parse(cfg_context_t *c, const void *bytes, size_t length) {
                             (!strcmp(key->scalar, "upstream") || !strcmp(key->scalar, "route-upstream") ||
                              !strcmp(key->scalar, "direct-upstream") ||
                              !strcmp(key->scalar, "proxy-upstream") || !strcmp(key->scalar, "bootstrap-upstream") ||
-                             !strcmp(key->scalar, "failover-rcodes")))) {
+                             !strcmp(key->scalar, "failover-rcodes") || !strcmp(key->scalar, "fake-ip-filter")))) {
                     cfg_node_t *values = list(c, value, section_name);
                     if (!strcmp(section_name, "Host") && values && values->count == 1)
                         values = values->children;
