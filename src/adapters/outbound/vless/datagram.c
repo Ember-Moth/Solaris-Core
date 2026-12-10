@@ -258,7 +258,7 @@ static solaris_status_t recovery_mux(void *context, solaris_executor_t *owner,
 }
 static void recovery_opened(void *context, solaris_datagram_t *current, solaris_status_t status)
 {
-    recovering_xudp_t *channel = context; assert(current == channel->current);
+    recovering_xudp_t *channel = context; (void)current; assert(current == channel->current);
     channel->ready = status == SOLARIS_OK && !channel->scope.cancelled;
     if (!channel->opened) {
         channel->opened = 1;
@@ -274,14 +274,14 @@ static void recovery_opened(void *context, solaris_datagram_t *current, solaris_
 static void recovery_packet(void *context, solaris_datagram_t *current,
     const solaris_address_t *source, const solaris_buffer_t *buffer)
 {
-    recovering_xudp_t *channel = context; assert(current == channel->current);
+    recovering_xudp_t *channel = context; (void)current; assert(current == channel->current);
     if (channel->scope.cancelled) return;
     channel->confirmed = 1; channel->failures = 0u;
     channel->callbacks.on_packet(channel->context, &channel->datagram, source, buffer);
 }
 static void recovery_writable(void *context, solaris_datagram_t *current)
 {
-    recovering_xudp_t *channel = context; assert(current == channel->current);
+    recovering_xudp_t *channel = context; (void)current; assert(current == channel->current);
     if (!channel->scope.cancelled && channel->callbacks.on_writable != NULL)
         channel->callbacks.on_writable(channel->context, &channel->datagram);
 }

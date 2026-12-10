@@ -257,6 +257,7 @@ static void finish_control(void *context)
 static void complete(void *context, solaris_status_t status, uint64_t revision)
 {
     sdk_probe_t *probe = context;
+    (void)revision; /* only checked by the assertion, absent under NDEBUG */
     assert(!revision);
     probe->result.status = status;
     if (!probe->result.completed_ns) {

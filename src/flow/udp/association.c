@@ -410,6 +410,7 @@ static void lane_packet(void *context, solaris_datagram_t *channel, const solari
 {
     lane_t *lane = context;
     association_t *entry = lane->association;
+    (void)channel;
     assert(channel == lane->channel);
     if (entry->closing || close_requested(entry))
         return;
@@ -443,6 +444,7 @@ static void lane_packet(void *context, solaris_datagram_t *channel, const solari
 static void lane_writable(void *context, solaris_datagram_t *channel)
 {
     lane_t *lane = context;
+    (void)channel;
     assert(channel == lane->channel);
     if (!lane->association->closing)
         schedule(lane->association);
@@ -451,6 +453,7 @@ static void lane_closed(void *context, solaris_datagram_t *channel, solaris_stat
 {
     lane_t *lane = context;
     association_t *entry = lane->association;
+    (void)channel;
     assert(channel == lane->channel);
     if (lane->ready) {
         uv_mutex_lock(&entry->dispatcher->mutex);

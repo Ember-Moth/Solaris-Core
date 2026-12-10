@@ -126,7 +126,7 @@ static const solaris_stream_callbacks_t callbacks = {opened, data, stream_eof, N
 static solaris_status_t carrier_open(void *context, solaris_executor_t *owner, const solaris_dialer_options_t *options,
     const solaris_address_t *peer, const solaris_stream_callbacks_t *cb, void *user, solaris_stream_t **out)
 {
-    (void)options; solaris_http_probe_t *probe = context; assert(owner == probe->scope.owner);
+    (void)options; (void)owner; solaris_http_probe_t *probe = context; assert(owner == probe->scope.owner);
     return solaris_outbound_open_stream(probe->plan.outbound, peer, cb, user, out);
 }
 #endif
