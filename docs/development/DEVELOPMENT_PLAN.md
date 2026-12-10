@@ -1011,6 +1011,12 @@ DNS 服务按传输、端点、身份、trust 对象、出口及当前组成员�
 prepare 用宿主 PEM 为本次候选创建一个共享 trust 对象。验收入口：`dns_dot_contract`（组件：约 40 个场景 × 双栈，含错误 CA/SNI、明文对端、TC、拆粘包、乱序、取消、重试、逐点分配失败，ASan 通过）、
 `config_dns_encrypted_contract` 与 `installed_consumer`（示例宿主：连接复用、IP/名称身份、经 SOCKS5 节点出口、身份不符与明文对端不降级、更换 trust 后新查询不复用旧连接且旧连接被关闭）。
 
+DoH（M3-02a 的 HTTP/2 codec 与 M3-02b 的 DoH 部分）已接入原生 `https://` 上游：nghttp2 1.71.0（revision `80dcb81`、源码与许可证哈希锁定于 [lock](../../dependencies/lock.json) 与 manifest）以 `solaris_private_nghttp2_` 前缀私有静态链接，
+allocator 计入 engine 预算，只在 `dns_doh` 模块启用时下载与编译；`SOLARIS_ENABLE_ENCRYPTED_DNS=OFF` 的构建不下载、不链接 nghttp2。`src/dns/doh/` 提供按池键复用的 HTTP/2 客户端，DNS 服务与 DoT 共用同一客户端登记与关闭规则。
+验收入口：`dns_doh_contract`（组件：独立 Go HTTP/2 对端约 200 个用例，含 POST/GET、ID 0、Age/负答复、状态码/media type/长度/trailer/push/重定向、GOAWAY 重试规则、RST_STREAM、PING、取消、逐点分配失败，ASan 通过）、
+`nghttp2_private_symbols`、`solaris_doh_fuzz`（Age/media type/路径/authority/base64url/Age 重写解析）、`config_dns_encrypted_contract` 与 `installed_consumer`（DNS 监听经 DoH 答复、POST/GET、Age 扣除、不跟随重定向、连接复用、经 SOCKS5 节点出口及经 DoH 解析的真实代理流量）。
+HTTP/1.1 兼容、fallback 的网络代际与宿主系统 DNS 更新仍未实现；M3-D05 的“显式 H1 互通”因此未覆盖。
+
 后续 M3-01 优先项为严格网络模式下各角色的集成验收。
 
 ## 7. M4：按需策略与资源管理

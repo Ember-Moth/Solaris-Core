@@ -173,7 +173,7 @@ alias.example = api.example
 | 省略、`udp://` | 53 | 无。`egress` 只能是 DIRECT |
 | `tcp://` | 53 | `egress` |
 | `tls://` | 853 | `server-name`、`egress` |
-| `https://` | 443 | 语法保留，当前返回 ENOTSUP |
+| `https://` | 443 | 路径（缺省 `/dns-query`，可打印 ASCII，最多 1024 字节）、`server-name`、`method`（`post` 缺省或 `get`）、`egress` |
 
 参数写成 `键=值`，以 `&` 分隔，键不能重复，未知或不适用于该 scheme 的键返回 ENOTSUP。不接受 userinfo、片段 `#`、百分号编码和路径（`https://` 除外）。
 `egress` 缺省为 DIRECT，即使用宿主网络策略保护的物理 socket；也可以填写 `[Proxy]` 节点或 `[Proxy Group]`/GLOBAL 组名，此时 DNS 连接经该出站建立。
@@ -199,10 +199,14 @@ reload（包括关闭 Fake-IP 或修改 filter/TTL）不删除、不改绑已有
 **加密上游。** 连接地址仍是数字 IP；`server-name` 是 TLS 身份（SNI 与证书校验名），可为 DNS 名称或不带方括号的 IP 字面量，缺省为该数字地址本身。
 证书链与身份按 prepare 的宿主 PEM 验证：每次 prepare 由该 PEM 创建一个共享、不可变的 trust 对象，配置了加密上游而没有 PEM 时 prepare 返回 EINVAL；不读取系统信任，没有关闭校验的开关。
 `tls://` 是 DNS-over-TLS（RFC 7858）：TLS 1.2 及以上，提供 ALPN `dot` 但不要求对方选择（对方选了其他协议则该连接失败），使用两字节长度帧并以连接内唯一的 ID 流水发送，回交时恢复原 ID。
-任何失败都不会降级为明文或改用其他地址，只按上面的失败转移进入下一个上游。TC 置位的答复视为传输错误。
-同一池键（传输、上游端点、`server-name`、trust 对象、出口及其当前组成员、resolver/network revision）的查询复用连接，每条连接最多 16 个流水查询，空闲 30 秒关闭，建连与握手最长 5 秒且不超过等待查询的期限；
+`https://` 是 DNS-over-HTTPS（RFC 8484），只用 HTTP/2：ALPN `h2` 与 TLS 1.2 的 ECDHE+AEAD 套件，不支持 HTTP/1.1。缺省 POST `application/dns-message`，`method=get` 改用 `?dns=` 的无填充 base64url；
+上游看到的 DNS ID 为 0，回交时恢复。`:authority` 为 `server-name`（非 443 端口时带端口）。只接受最终 200、无参数的 `application/dns-message`、与 content-length 一致且完整匹配的 DNS 答复，
+1xx 跳过（101 失败），3xx 视为失败且不跟随，拒绝 server push、trailer 与内容编码；`Age` 严格解析后从答复 TTL 中扣除（负答复的 SOA 先取 TTL 与 MINIMUM 的较小值）。
+GOAWAY 只在新连接上按原期限重试一次被证明未处理的流；RST_STREAM 与连接中断只结束受影响的查询。
+任何失败都不会降级为明文、HTTP/1.1 或改用其他地址，只按上面的失败转移进入下一个上游。TC 置位的答复视为传输错误。
+同一池键（传输、上游端点、`server-name`、HTTPS 路径、trust 对象、出口及其当前组成员、resolver/network revision）的查询复用连接，每条连接最多 16 个流水查询或并发流，空闲 30 秒关闭，建连与握手最长 5 秒且不超过等待查询的期限；
 任一键值变化后，新查询建立新连接，旧连接只为已经发出的旧查询排空，空闲后由服务关闭；网络代际变化与 engine 停止关闭全部连接。取消或超时的查询不打断同连接上的其他查询。
-加密 DNS 模块关闭（`SOLARIS_ENABLE_ENCRYPTED_DNS=OFF` 或关闭 TLS）的构建对 `tls://` 返回 ENOTSUP。
+加密 DNS 模块关闭（`SOLARIS_ENABLE_ENCRYPTED_DNS=OFF` 或关闭 TLS）的构建对 `tls://`、`https://` 返回 ENOTSUP，且不下载、不链接 nghttp2。
 
 **DNS Policy。** 每行为 `DOMAIN,名称,上游[,上游...]` 或 `DOMAIN-SUFFIX,后缀,上游[,上游...]`，上游 1–16 个，语法同上。
 名称按 Host 的规则规范化（ASCII、折叠大小写、去除一个尾点、label 与总长限制），不支持通配与非 ASCII。

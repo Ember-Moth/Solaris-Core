@@ -111,8 +111,10 @@ static solaris_status_t parse_upstream(cfg_context_t *c, const char *text, solar
         host += 8;
         port = 443;
         out->transport = SOLARIS_DNS_TRANSPORT_HTTPS;
-        *message = "DNS-over-HTTPS upstreams are not yet wired into the resolver";
-        return SOLARIS_ENOTSUP;
+        if (!SOLARIS_HAS_DNS_DOH) {
+            *message = "DNS-over-HTTPS is disabled in this build";
+            return SOLARIS_ENOTSUP;
+        }
     } else if (strstr(host, "://")) {
         *message = "unsupported DNS upstream scheme";
         return SOLARIS_ENOTSUP;

@@ -239,21 +239,28 @@ static void policy_contract(void) {
 }
 static void encrypted_contract(void) {
 #define ENC DIRECT "[DNS]\nenabled=true\nupstream="
-#if SOLARIS_HAS_DNS_DOT
+#if SOLARIS_HAS_DNS_DOT && SOLARIS_HAS_DNS_DOH
     solaris_config_t *image = valid(ENC "tls://127.0.0.1?server-name=DNS.Example.,tls://[::1]:8853,"
-                                        "tls://127.0.0.3?server-name=127.0.0.9\n");
+                                        "https://127.0.0.2/custom/path?method=get&server-name=doh.example,"
+                                        "https://[::1]:8443,https://127.0.0.3?method=post&server-name=127.0.0.9\n");
     const solaris_dns_upstream_t *u = solaris_config_dns(image)->upstreams[SOLARIS_DNS_CLIENT_QUERY - 1];
     CHECK(u[0].transport == SOLARIS_DNS_TRANSPORT_TLS && u[0].address.port == 853 && !strcmp(u[0].server_name, "dns.example"));
     CHECK(!u[0].path && !u[0].https_method);
     CHECK(u[1].transport == SOLARIS_DNS_TRANSPORT_TLS && u[1].address.port == 8853 && !strcmp(u[1].server_name, "::1"));
-    CHECK(!strcmp(u[2].server_name, "127.0.0.9"));
+    CHECK(u[2].transport == SOLARIS_DNS_TRANSPORT_HTTPS && u[2].address.port == 443 && !strcmp(u[2].path, "/custom/path"));
+    CHECK(u[2].https_method == SOLARIS_DNS_HTTPS_GET && !strcmp(u[2].server_name, "doh.example"));
+    CHECK(u[3].address.port == 8443 && !strcmp(u[3].path, "/dns-query") && !strcmp(u[3].server_name, "::1"));
+    CHECK(u[4].https_method == SOLARIS_DNS_HTTPS_POST && !strcmp(u[4].server_name, "127.0.0.9"));
     solaris_config_release(image);
     static const char *bad[] = {
         ENC "tls://127.0.0.1?server-name=\n",
         ENC "tls://127.0.0.1?server-name=*.example\n",
         ENC "tls://127.0.0.1?server-name=a.example&server-name=b.example\n",
         ENC "tls://127.0.0.1/dns-query\n",
+        ENC "https://127.0.0.1?method=put\n",
+        ENC "https://127.0.0.1/a\\b\n",
         ENC "tls://user@127.0.0.1\n",
+        ENC "https://127.0.0.1/q#frag\n",
         ENC "tls://[::1]:0\n",
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
@@ -263,7 +270,7 @@ static void encrypted_contract(void) {
         ENC "tcp://127.0.0.1?server-name=a.example\n",
         ENC "udp://127.0.0.1?server-name=a.example\n",
         ENC "tls://dns.example\n",
-        ENC "https://127.0.0.1/dns-query\n",
+        ENC "https://dns.example/dns-query\n",
     };
     for (size_t i = 0; i < sizeof(unsupported) / sizeof(*unsupported); ++i)
         invalid(unsupported[i], SOLARIS_ENOTSUP);
@@ -364,9 +371,7 @@ int main(void) {
     CHECK(solaris_hosts_lookup(solaris_config_dns(image)->validated_hosts, "external.test", 0, &result) == SOLARIS_OK);
     CHECK(result.kind == SOLARIS_HOSTS_ALIAS && !strcmp(result.terminal_name, "other.test"));
     solaris_config_release(image);
-    const char *unsupported[] = {DIRECT
-                                 "[DNS]\nenabled=true\nupstream=https://user:synthetic-secret@example.test/dns-query\n",
-                                 DIRECT "[DNS]\nupstream=dns.example.test\n",
+    const char *unsupported[] = {DIRECT "[DNS]\nupstream=dns.example.test\n",
                                  DIRECT "[DNS]\ncache-algorithm=arc\n",
                                  DIRECT "[DNS]\ncache-size=128\n",
                                  DIRECT "[DNS]\npolicy=example.test\n",
@@ -374,6 +379,7 @@ int main(void) {
     for (size_t i = 0; i < sizeof(unsupported) / sizeof(*unsupported); ++i)
         invalid(unsupported[i], SOLARIS_ENOTSUP);
     const char *bad[] = {DIRECT "[DNS]\nenabled=true\n",
+                         DIRECT "[DNS]\nenabled=true\nupstream=https://user:synthetic-secret@example.test/dns-query\n",
                          DIRECT "[Host]\na.test=b.test\nb.test=a.test\n",
                          DIRECT "[Host]\na.test=alias.test,127.0.0.1\n",
                          DIRECT "[DNS]\nipv6-wait-ms=-1\n",

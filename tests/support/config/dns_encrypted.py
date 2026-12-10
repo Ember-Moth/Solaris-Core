@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.request
 
 from config_host import Host, Peer as EchoPeer
 from runtime_proxy import assert_echo, socks_greet, socks_request
@@ -155,6 +156,47 @@ class PlainTcpPeer:
         self.listener.close()
 
 
+class DohPeer:
+    """The independent Go HTTP/2 DoH peer (tests/support/dns/doh_peer)."""
+    def __init__(self, binary, cert, key):
+        self.process = subprocess.Popen([binary, '-cert', str(cert), '-key', str(key)], stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE)
+        ready = json.loads(self.process.stdout.readline())
+        self.port, self.control = ready['port'], ready['control']
+
+    def stats(self):
+        with urllib.request.urlopen(f'http://127.0.0.1:{self.control}/stats', timeout=5) as response:
+            return json.loads(response.read())
+
+    def close(self):
+        try:
+            urllib.request.urlopen(f'http://127.0.0.1:{self.control}/quit', timeout=2).read()
+        except OSError:
+            pass
+        try:
+            self.process.wait(5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait(5)
+
+
+def dns_query(port, name, identifier=0x4242):
+    labels = b''.join(bytes([len(part)]) + part.encode() for part in name.split('.')) + b'\0'
+    packet = struct.pack('!6H', identifier, 0x0100, 1, 0, 0, 0) + labels + struct.pack('!HH', 1, 1)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.settimeout(5)
+        client.sendto(packet, ('127.0.0.1', port))
+        response = client.recv(4096)
+    ident, flags, _, count, _, _ = struct.unpack('!6H', response[:12])
+    answers, offset = [], 12 + len(labels) + 4
+    for _ in range(count):
+        offset += 2
+        kind, _, ttl, size = struct.unpack('!HHIH', response[offset:offset + 10])
+        answers.append((socket.inet_ntoa(response[offset + 10:offset + 14]) if kind == 1 else None, ttl))
+        offset += 10 + size
+    return ident, flags & 0xf, answers
+
+
 def connect(port, name, echo_port, success=True):
     conn = socks_greet(port)
     try:
@@ -176,7 +218,10 @@ def test(binary, doh_peer):
         other, _ = certificate(directory, 'other', 'DNS:dns.test,IP:127.0.0.1')
         dot = stack.enter_context(DotPeer(trusted, trusted_key))
         plain = stack.enter_context(PlainTcpPeer())
-        relay_port, forwarded = stack.enter_context(proxy_endpoint((dot.port,)))
+        doh = DohPeer(doh_peer, trusted, trusted_key) if doh_peer else None
+        if doh:
+            stack.callback(doh.close)
+        relay_port, forwarded = stack.enter_context(proxy_endpoint((dot.port,) + ((doh.port,) if doh else ())))
         origin = EchoPeer()
         stack.callback(origin.socket.close)
         profile = ("[General]\nconfig-version=1\nsocks-listen=127.0.0.1:7891\n"
@@ -237,13 +282,41 @@ def test(binary, doh_peer):
             assert_echo(conn, b'trusted again')
         assert dot.handshakes == handshakes + 1 and dot.names[-1] == 'h.dot.test'
 
-        if doh_peer:
-            from dns_encrypted_doh import doh_flow
-            doh_flow(host, path, directory, trusted, trusted_key, origin, doh_peer)
+        if doh:
+            # DoH over HTTP/2 through the DNS listener and proxied traffic.
+            listening = profile.replace('[DNS]\n', '[DNS]\nlisten=127.0.0.1:5300\n').replace('[Rule]\n', (
+                f"DOMAIN-SUFFIX,doh.test,https://127.0.0.1:{doh.port}/dns-query?server-name=dns.test\n"
+                f"DOMAIN-SUFFIX,get.test,https://127.0.0.1:{doh.port}/custom?server-name=dns.test&method=get\n"
+                f"DOMAIN-SUFFIX,hop.test,https://127.0.0.1:{doh.port}?server-name=dns.test&egress=Forward\n"
+                "[Rule]\n"))
+            path.write_text(listening)
+            loaded = host.command('load ' + json.dumps(str(path)))
+            port = socks_port(loaded)
+            listener = next(item for item in loaded['listeners'] if item['name'] == 'dns')['port']
+            assert dns_query(listener, 'ok.doh.test') == (0x4242, 0, [('127.0.0.42', 60)])
+            assert dns_query(listener, 'age20.doh.test', 0x1111) == (0x1111, 0, [('127.0.0.42', 80)])
+            assert dns_query(listener, 'ok.get.test')[2] == [('127.0.0.42', 60)]
+            assert dns_query(listener, 's302.doh.test')[1] == 2, 'redirects are failures, never followed'
+            with connect(port, 'loop.doh.test', origin.port) as conn:
+                assert_echo(conn, b'resolved over DoH')
+            before = doh.stats()['connections']
+            assert dns_query(listener, 'ok.hop.test')[2] == [('127.0.0.42', 60)]
+            assert ('127.0.0.1', doh.port) in forwarded, forwarded
+            stats = doh.stats()
+            requests = {item['name']: item for item in stats['requests']}
+            assert stats['connections'] == before + 1 and before == 2, (before, stats['connections'])
+            assert stats['http1_requests'] == 0 and stats['push_promises'] == 0, stats
+            assert all(item['dns_id'] == 0 for item in stats['requests']), stats['requests']
+            assert requests['ok.doh.test']['method'] == 'POST' and requests['ok.doh.test']['path'] == '/dns-query'
+            assert requests['ok.doh.test']['content_type'] == 'application/dns-message'
+            assert requests['ok.doh.test']['authority'] == 'dns.test:' + str(doh.port), requests['ok.doh.test']
+            assert requests['ok.get.test']['method'] == 'GET' and requests['ok.get.test']['path'].startswith('/custom?dns=')
+            assert len([item for item in stats['requests'] if item['name'] == 's302.doh.test']) == 1
         host.finish()
         origin.check()
     print('Encrypted DNS: pooled DoT reuse, IP and name identity, egress through a SOCKS5 node, identity/plaintext '
-          'failure without fallback and trust-change isolation passed' + ('; DoH flow passed' if doh_peer else ''))
+          'failure without fallback and trust-change isolation passed' +
+          ('; DoH h2 POST/GET, ID 0, Age, no redirect, reuse, node egress and proxied traffic passed' if doh_peer else ''))
 
 
 if __name__ == '__main__':

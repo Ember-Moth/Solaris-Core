@@ -444,8 +444,8 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
                         LABELS "m3;M3-F01;M3-F02;M3-F03")
                     if("dns_dot" IN_LIST solaris_enabled_modules AND SOLARIS_ENABLE_SOCKS5)
                         set(dns_encrypted_args)
-                        if(TARGET solaris_doh_peer)
-                            list(APPEND dns_encrypted_args --doh-peer "${solaris_doh_peer_binary}")
+                        if(TARGET solaris_dns_doh_peer)
+                            list(APPEND dns_encrypted_args --doh-peer "${solaris_doh_peer}")
                         endif()
                         add_test(NAME config_dns_encrypted_contract COMMAND "${Python3_EXECUTABLE}"
                             "${PROJECT_SOURCE_DIR}/tests/support/config/dns_encrypted.py"

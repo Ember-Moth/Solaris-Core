@@ -3,12 +3,15 @@
 #if SOLARIS_HAS_DNS_DOT
 #include "dns/dot/client.h"
 #endif
+#if SOLARIS_HAS_DNS_DOH
+#include "dns/doh/client.h"
+#endif
 #include <assert.h>
 #include <string.h>
 #include <uv.h>
 
 typedef struct dns_group dns_group_t;
-#define DNS_ENCRYPTED SOLARIS_HAS_DNS_DOT
+#define DNS_ENCRYPTED (SOLARIS_HAS_DNS_DOT || SOLARIS_HAS_DNS_DOH)
 #define DNS_CLIENT_LIMIT 64u
 /* A pooled encrypted upstream client, owned by the service owner. Its key is
  * transport, endpoint, identity/path, trust object, egress target and current
@@ -57,7 +60,7 @@ struct dns_group {
     const solaris_dns_wire_t *query;
     const solaris_dns_wire_t *response, *fallback;
     solaris_dns_egress_lease_t egress; /* Held until the exchange using it is gone. */
-    void *secure_query;          /* Pooled encrypted query on secure_client. */
+    void *secure_query;          /* DoT/DoH query on secure_client. */
     dns_client_t *secure_client;
     solaris_dns_lookup_view_t identity;
     solaris_dns_cache_key_t key;
@@ -559,6 +562,9 @@ static void client_close(dns_client_t *c, solaris_status_t reason)
 #if SOLARIS_HAS_DNS_DOT
     if (c->transport == SOLARIS_DNS_TRANSPORT_TLS) (void)solaris_dot_client_close(c->client, reason);
 #endif
+#if SOLARIS_HAS_DNS_DOH
+    if (c->transport == SOLARIS_DNS_TRANSPORT_HTTPS) (void)solaris_doh_client_close(c->client, reason);
+#endif
 }
 static int same_endpoint(const dns_client_t *c, const solaris_dns_upstream_t *u, uint64_t egress_id)
 {
@@ -613,6 +619,15 @@ static solaris_status_t client_create(dns_group_t *g, const solaris_dns_upstream
         rc = solaris_dot_client_create(s->options.owner, &o, (solaris_dot_client_t **)&c->client);
     }
 #endif
+#if SOLARIS_HAS_DNS_DOH
+    if (u->transport == SOLARIS_DNS_TRANSPORT_HTTPS) {
+        solaris_doh_options_t o; solaris_doh_options_init(&o);
+        o.peer = u->address; o.trust = g->view->options.tls_trust; o.identity = u->server_name; o.path = u->path;
+        o.view = *view; o.egress_id = u->egress_id; o.dialer = dialer; o.carrier = g->egress.factory;
+        o.parent_scope = &s->scope; o.on_close = client_closed; o.context = c;
+        rc = solaris_doh_client_create(s->options.owner, &o, (solaris_doh_client_t **)&c->client);
+    }
+#endif
     if (rc != SOLARIS_OK) { solaris_memory_free(c); return rc; }
     /* The pooled client now owns the egress carrier for its whole lifetime. */
     c->egress = g->egress; memset(&g->egress, 0, sizeof(g->egress));
@@ -630,10 +645,17 @@ static void secure_finished(dns_group_t *g, solaris_status_t status, const solar
 static void dot_done(void *context, solaris_dot_query_t *query, const solaris_dot_result_t *result)
 { (void)query; secure_finished(context, result->status, result->response); }
 #endif
+#if SOLARIS_HAS_DNS_DOH
+static void doh_done(void *context, solaris_doh_query_t *query, const solaris_doh_result_t *result)
+{ (void)query; secure_finished(context, result->status, result->response); }
+#endif
 static void secure_cancel(dns_group_t *g)
 {
 #if SOLARIS_HAS_DNS_DOT
     if (g->secure_client->transport == SOLARIS_DNS_TRANSPORT_TLS) (void)solaris_dot_query_cancel(g->secure_query);
+#endif
+#if SOLARIS_HAS_DNS_DOH
+    if (g->secure_client->transport == SOLARIS_DNS_TRANSPORT_HTTPS) (void)solaris_doh_query_cancel(g->secure_query);
 #endif
 }
 static solaris_status_t secure_start(dns_group_t *g, const solaris_dns_upstream_t *u)
@@ -652,6 +674,13 @@ static solaris_status_t secure_start(dns_group_t *g, const solaris_dns_upstream_
     if (u->transport == SOLARIS_DNS_TRANSPORT_TLS) {
         solaris_dot_query_options_t o = {.deadline_ns = g->deadline, .view = view, .parent_scope = &g->scope};
         rc = solaris_dot_query_start(c->client, g->query, &o, dot_done, g, (solaris_dot_query_t **)&g->secure_query);
+    }
+#endif
+#if SOLARIS_HAS_DNS_DOH
+    if (u->transport == SOLARIS_DNS_TRANSPORT_HTTPS) {
+        solaris_doh_query_options_t o = {.method = u->https_method, .deadline_ns = g->deadline, .view = view,
+            .parent_scope = &g->scope};
+        rc = solaris_doh_query_start(c->client, g->query, &o, doh_done, g, (solaris_doh_query_t **)&g->secure_query);
     }
 #endif
     if (rc == SOLARIS_OK) { c->active++; g->secure_client = c; }

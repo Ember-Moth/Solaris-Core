@@ -540,6 +540,12 @@ func (c *conn) answer(st *stream) {
 	switch st.scenario {
 	case "ok", "reuse1", "reuse2", "reuse3":
 		c.final(st, ok(60))
+	case "loop":
+		// 127.0.0.1 so a host-level proxy flow can reach a local origin;
+		// other loopback aliases are not routable on every platform.
+		body := ok(60)
+		body[len(body)-1] = 1
+		c.final(st, body)
 	case "slow", "slowa", "slowb":
 		if c.wait(st, 150*time.Millisecond) {
 			c.final(st, ok(60))
