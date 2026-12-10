@@ -16,6 +16,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from loopback import udp_pair
+from udp_relay import UdpRelay
 
 UUID = "7b4bb031-41b5-4d1d-b062-1ea0cab957c1"
 WRONG = "e003355b-2523-4e85-9567-345bdbe7e506"
@@ -160,11 +161,13 @@ def main():
             raise RuntimeError(f"{transport} mode={mode} tls={bool(cert)}: {result.stdout}\n{result.stderr}\nUDP target observations: {observations[before:]}")
         print(transport, mode, "TLS" if cert else "plain", result.stdout.strip())
 
+    relay = UdpRelay()
     with tempfile.TemporaryDirectory(prefix="solaris-xudp-peer-") as directory:
         root = Path(directory)
         try:
             udp_sockets = []
-            for family, host in [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1"), (socket.AF_INET, "127.0.0.1")]:
+            v4, v6 = socket.AF_INET, socket.AF_INET6
+            for family in [v4, v4, v6, v4, v4, v4, v6]:
                 sock, guard = udp_pair(family)
                 udp_sockets.append(sock); sockets.extend((sock, guard))
                 reply = udp_sockets[1] if len(udp_sockets) == 4 else None
@@ -172,6 +175,10 @@ def main():
                 threads.append(thread); thread.start()
             targets = [sock.getsockname()[1] for sock in udp_sockets[:3]]
             alternate = [udp_sockets[3].getsockname()[1], targets[1], targets[2]]
+            # Mixed-family sessions (mode 6) get their own echoes: Xray routes a
+            # session by its first destination, and this one selects the relay.
+            mixed = [sock.getsockname()[1] for sock in udp_sockets[4:]]
+            lanes = {6: mixed, 7: alternate}
             key, cert = root / "key.pem", root / "cert.pem"
             subprocess.run([shutil.which("openssl"), "req", "-x509", "-newkey", "rsa:2048", "-nodes",
                             "-keyout", str(key), "-out", str(cert), "-days", "1", "-subj", "/CN=localhost",
@@ -192,10 +199,12 @@ def main():
                         "clients": [{"id": UUID}], "decryption": "none"}, "streamSettings": {"network": "raw"}} for p in ports]
                     inbounds[1]["streamSettings"].update({"security": "tls", "tlsSettings": {"certificates": [
                         {"certificateFile": str(cert), "keyFile": str(key)}]}})
-                    config = {"log": {"loglevel": "warning"}, "inbounds": inbounds,
-                              "outbounds": [{"protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "UseIPv4"}},
-                                  "settings": {"finalRules": [{"action": "allow", "network": "udp", "ip": ["127.0.0.1/32", "::1/128"],
-                                      "port": ",".join(str(s.getsockname()[1]) for s in udp_sockets)}]}}]}
+                    outbounds, rules = relay.xray_routes({"tag": "direct", "protocol": "freedom",
+                        "streamSettings": {"sockopt": {"domainStrategy": "UseIPv4"}},
+                        "settings": {"finalRules": [{"action": "allow", "network": "udp", "ip": ["127.0.0.1/32", "::1/128"],
+                                                     "port": ",".join(str(s.getsockname()[1]) for s in udp_sockets)}]}}, mixed[0])
+                    config = {"log": {"loglevel": "warning"}, "inbounds": inbounds, "outbounds": outbounds,
+                              "routing": {"rules": rules}}
                 path = root / f"{name}.json"; path.write_text(json.dumps(config))
                 for sock in reservations:
                     sock.close()
@@ -215,21 +224,28 @@ def main():
                     control = subprocess.run([args.control, f"127.0.0.1:{ports[0]}", UUID, f"127.0.0.1:{targets[0]}"], timeout=5)
                     if control.returncode:
                         log.seek(0); raise RuntimeError(log.read())
-                    mixed = subprocess.run([args.control, f"127.0.0.1:{ports[0]}", UUID, f"127.0.0.1:{targets[0]}", f"[::1]:{targets[2]}"],
+                    probe = subprocess.run([args.control, f"127.0.0.1:{ports[0]}", UUID, f"127.0.0.1:{mixed[0]}", f"[::1]:{mixed[2]}"],
                                            check=True, capture_output=True, text=True, timeout=5)
-                    print(mixed.stdout, end="")
+                    print(probe.stdout, end="")
+                    # sing-box binds one family per session, so it cannot mix families; Xray can and must.
+                    has_mixed = "unavailable" not in probe.stdout
+                    if name == "xray" and not has_mixed:
+                        log.seek(0); raise RuntimeError(f"Xray lost mixed-family XUDP: {probe.stdout}\n{log.read()}")
+                    if not has_mixed:
+                        print(f"{name}: no mixed-family XUDP; mode 6 runs against Xray and the scripted peer")
                     try:
                         for mode in [0, 4, 5, 6, 7, 1, 2, 3]:
-                            if mode == 6 and "unavailable" in mixed.stdout:
+                            if mode == 6 and not has_mixed:
                                 continue
-                            run(ports[0], alternate if mode == 7 else targets, mode, f"xudp-{name}")
+                            run(ports[0], lanes.get(mode, targets), mode, f"xudp-{name}")
                         run(ports[1], targets, 0, f"xudp-{name}", cert)
                         if args.association_client:
+                            # The association splits families into single-family lanes (sessions).
                             run(ports[1], targets, 6, f"xudp-{name}", cert, args.association_client)
                         for _ in range(1, args.repeat):
                             run(ports[0], targets, 0, f"xudp-{name}")
-                            if "unavailable" not in mixed.stdout:
-                                run(ports[0], targets, 6, f"xudp-{name}")
+                            if has_mixed:
+                                run(ports[0], mixed, 6, f"xudp-{name}")
                     except Exception:
                         log.seek(0); print(log.read()); raise
             for mode in ["echo", "partial", "length", "id", "end", "error"]:
@@ -249,11 +265,13 @@ def main():
                         run(sock.getsockname()[1], targets, 3, "xudp", cert, args.association_client)
             if failures:
                 raise AssertionError(failures)
+            relay.check()
             if sum(length == 0 for _, _, length in observations) < 10:
                 raise AssertionError("empty datagrams did not reach independent UDP echo targets")
             print("XUDP dual-worker interop, multi-destination, empty packet, source and malformed-session tests passed")
         finally:
             stop.set()
+            relay.close()
             for sock in sockets:
                 sock.close()
             for process in processes:

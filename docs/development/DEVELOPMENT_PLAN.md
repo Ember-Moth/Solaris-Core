@@ -295,7 +295,7 @@ AnyTLS/session 接入后（2026-11-05）：共享与静态完整构建各 21 项
 - 两个固定外部对端均不返回空 XUDP；sing-box 还在同一通道从 IPv4 转 IPv6 时结束该 session。独立 sing-vmess v0.2.7 客户端在同一 peer 先验证正常回包再复现限制；支持空包的独立 Python VLESS/XUDP/TLS 对端通过真实 UDP echo 验证 Solaris 的完整空包与多目标路径。
 - 共用 `tests/contracts/flow/udp/proxy.c` 经配置→registry→工厂验证 SS 五种 cipher 的 native UDP/UoT、AnyTLS UoT、VLESS XUDP。覆盖两个固定 owner、worker 集合更换后不迁移、一个 plan/三个 family lanes、A/B/A、域名、空包、批量接纳前缀、快照、配置提前释放、显式 association 取消及 executor stop 排空。XUDP 还覆盖异常/截断/End 对 association 的故障传播与已接纳回调排空。
 - 本机共享/静态构建各完整 24 项检查及安装消费通过；XUDP/流式 datagram/VLESS TCP 的 ASan/UBSan、TSan 通过，三组代理互通与 association 的 sanitizer 检查也通过。测试以 owner fence 等待回调返回后读取快照；该版本已重跑静态及两种 sanitizer 的三组代理互通。全出站/TLS 关闭的静态裁剪构建 13 项通过。
-- 一次 Xray 首包请求在正常对照成功后超时，当时未归因；随后同组 12 轮连续通过。2026-12-10 证实该 fixture 存在 Darwin 双栈端口冲突暴露（占用 4000 个 IPv4 UDP 端口时 3/3 失败），机制见 M2 最终验收记录；该次事件本身已无现场证据，且本 fixture 因同一 session 混用地址族仍未修复。未运行远端 CI、设备或性能验收。
+- 一次 Xray 首包请求在正常对照成功后超时，当时未归因；随后同组 12 轮连续通过。2026-12-10 证实该 fixture 存在 Darwin 双栈端口冲突暴露（占用 4000 个 IPv4 UDP 端口时 3/3 失败），机制见 M2 最终验收记录；该次事件本身已无现场证据。同日 fixture 改为混合族 session 经测试 SOCKS5 中继出站、单族 session 固定 IPv4 出口，同样条件下 5/5 通过（见同一记录）。未运行远端 CI、设备或性能验收。
 
 ### VLESS encryption 验证（2026-11-05）
 
@@ -722,8 +722,16 @@ Darwin 为双栈 socket 选临时端口时不检查 IPv4 绑定，发往 `127.0.
 修复只改测试 fixture：`tests/support/loopback.py` 的 `xray_freedom` 把 IPv4 目标固定从 `127.0.0.1` 发出（Go 改建 `AF_INET`），IPv6 目标走未固定副本；
 `runtime_advanced` 与 `xudp_recovery` 使用它，超时未改。另一进程占用 4000 个 IPv4 UDP 端口时，`runtime_advanced_contract` 单独运行修复前 5/5 失败、修复后 10/10 通过，
 `xudp_recovery_contract` 修复前 3/3 失败、修复后 3/3 通过。失败时 `runtime_advanced` 现在打印回包端口的全部持有者。
-`xudp_interop`、`vless_encryption_interop`、`vless_vision_interop` 有意在同一 Xray session 内混用 IPv4/IPv6，必须保留双栈 socket；
-同样条件下三者修复前 3/3 失败，仍存在同一暴露，需另行调整 fixture，未在本次修改。
+`xudp_interop`、`vless_encryption_interop`、`vless_vision_interop` 有意在同一 Xray session 内混用 IPv4/IPv6；Xray 按 session 首目标选出站，
+固定 IPv4 出口的 freedom 无法再发往 `::1`，所以 `xray_freedom` 不适用。同样条件下三者修复前各 3/3 失败。
+后续修复仍只改 fixture：数据报客户端的混合族 session 使用专用 echo 端口，Xray 按首目标端口把它路由到 `tests/support/udp_relay.py` 的回环 SOCKS5 UDP 中继
+（Xray 侧 `sendThrough` 127.0.0.1；中继按族各用一个 `AF_INET`、`V6ONLY AF_INET6` socket 转发，并以真实数字源地址回包）；
+其余单族 session（含 association 的三条 family lane 与 encryption 同对端控制）经 `xray_freedom`。混合族覆盖不减：Solaris 仍在一个 XUDP session 内
+向真实 Xray 发送 IPv4/IPv6/域名并校验各族回包源地址；中继对每个同时转发两族的 session 计数并在结束时断言；`xudp_interop` 的同对端独立客户端
+对 Xray 必须报告支持混合族，不再静默跳过（sing-box 不支持时明确打印）。另一进程占用 4000 个 IPv4 UDP 端口时三者各 5/5 通过，超时未改。
+`runtime_protocol` 为 sing-box 预留端口只占 TCP，SS 入站却在同一端口再绑 UDP，曾 `listen udp ...: address already in use`（同样条件下修复前 1/3 通过）；
+现与 `runtime_advanced` 一样用 `tcp_udp_pair` 预留并在对端运行期间保留 IPv6 端口，5/5 通过。其余只占 TCP 的预留对应的入站均只监听 TCP，无需改动。
+修复后本机 Debug 完整 `ctest -j4` 连续 5 轮均 110/110（轮间无间隔）；未跑 Release、静态或远端 CI。
 
 M2-01–M2-07 已完成，阶段按上述已声明范围和本机功能验收结果关闭。原未归因短包已于 2026-12-10 归因并修复测试 fixture（见上段）。
 本批未运行远端 CI、Windows/Linux 原生 runtime、系统 VPN/驱动/真机或吞吐/RSS 测试。

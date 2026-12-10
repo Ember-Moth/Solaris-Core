@@ -14,6 +14,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from loopback import udp_pair
+from udp_relay import UdpRelay
 
 from encryption import keys, UUID, WRONG_UUID, PAYLOAD
 
@@ -33,6 +34,7 @@ def main():
     sockets, threads, successes, failures = [], [], [], []
     stop = threading.Event()
     process = None
+    relay = UdpRelay()
     with tempfile.TemporaryDirectory(prefix="solaris-vision-") as directory:
         root = Path(directory)
         key, cert, conf = root / "key.pem", root / "cert.pem", root / "cert.cnf"
@@ -106,9 +108,13 @@ def main():
                     targets[(tls, address)] = sock.getsockname()[1]
                     threading.Thread(target=listen, args=(sock, tls), daemon=True).start()
             udp_targets = []
-            for family, address in [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")]:
+            for family in [socket.AF_INET, socket.AF_INET, socket.AF_INET6] * 2:
                 sock, guard = udp_pair(family); sockets.extend((sock, guard))
                 udp_targets.append(sock.getsockname()[1]); threading.Thread(target=udp_echo, args=(sock,), daemon=True).start()
+            # The datagram client's one mixed-family session gets its own echoes,
+            # which route it through the relay; association lanes are single-family.
+            udp_targets, mixed = udp_targets[:3], udp_targets[3:]
+            lanes = {args.udp_client: mixed, args.association_client: udp_targets}
             secret, public = keys(args.peer, "x25519")
             cases, inbounds, reservations = [], [], []
             for name, appearance, tls in [("tls13", None, "1.3"), ("encryption-native", "native", None),
@@ -124,10 +130,11 @@ def main():
                     inbound["streamSettings"].update({"security": "tls", "tlsSettings": {"minVersion": tls, "maxVersion": tls,
                         "certificates": [{"certificateFile": str(cert), "keyFile": str(key)}]}})
                 inbounds.append(inbound); cases.append((name, port, encryption, str(cert) if tls else "-"))
-            config = {"log": {"loglevel": "debug"}, "inbounds": inbounds, "outbounds": [{"protocol": "freedom",
+            outbounds, rules = relay.xray_routes({"tag": "direct", "protocol": "freedom",
                 "streamSettings": {"sockopt": {"domainStrategy": "UseIPv4"}}, "settings": {"finalRules": [
                     {"action": "allow", "network": "tcp", "ip": ["127.0.0.1/32", "::1/128"], "port": ",".join(map(str, targets.values()))},
-                    {"action": "allow", "network": "udp", "ip": ["127.0.0.1/32", "::1/128"], "port": ",".join(map(str, udp_targets))}]}}]}
+                    {"action": "allow", "network": "udp", "ip": ["127.0.0.1/32", "::1/128"], "port": ",".join(map(str, udp_targets))}]}}, mixed[0])
+            config = {"log": {"loglevel": "debug"}, "inbounds": inbounds, "outbounds": outbounds, "routing": {"rules": rules}}
             path = root / "xray.json"; path.write_text(json.dumps(config))
             for sock in reservations:
                 sock.close()
@@ -167,7 +174,7 @@ def main():
                     run(case)
                     run(case, inner=True, rounds=3)
                     for client in [args.udp_client, args.association_client]:
-                        result = subprocess.run([client, "vless", str(case[1]), UUID, "-", *map(str, udp_targets), "6", "localhost",
+                        result = subprocess.run([client, "vless", str(case[1]), UUID, "-", *map(str, lanes[client]), "6", "localhost",
                                                  "xudp-xray", case[3], case[2], "xtls-rprx-vision"],
                                                 capture_output=True, text=True, timeout=20)
                         if result.returncode:
@@ -183,9 +190,11 @@ def main():
                 thread.join(timeout=1)
             if failures or len(successes) != expected:
                 raise AssertionError(f"echo validation: {failures}, completed={len(successes)}, expected={expected}")
+            relay.check()
             print("Vision plaintext/TLS, actual bidirectional raw transitions, TLS/encryption carriers, XUDP/association, and cancellation passed")
         finally:
             stop.set()
+            relay.close()
             for sock in sockets:
                 sock.close()
             if process is not None:

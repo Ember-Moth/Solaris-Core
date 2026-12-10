@@ -8,12 +8,15 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import time
 
 from runtime_proxy import (proxy_config, Runtime, Peer, echo, config, by_name, http_tunnel,
                            socks_tcp, udp_control, udp_exchange, assert_echo)
 from runtime_control import HeadPeer, probe
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from loopback import tcp_udp_pair
 
 
 class TlsHeadPeer(HeadPeer):
@@ -49,10 +52,12 @@ def test(args):
                         '-keyout', str(key), '-out', str(cert), '-days', '1', '-config', str(conf)],
                        check=True, capture_output=True)
         http_head, https_head = HeadPeer(), TlsHeadPeer(cert, key)
-        reservations = [socket.socket() for _ in range(10)]
-        for sock in reservations:
-            sock.bind(('127.0.0.1', 0))
-        ports = [sock.getsockname()[1] for sock in reservations]
+        # Shadowsocks inbounds bind UDP on their TCP port too. Keep each IPv6
+        # twin reserved while the IPv4 peer runs, as runtime_advanced does.
+        reserved = [tcp_udp_pair(socket.AF_INET) for _ in range(10)]
+        reservations = [sock for tcp, udp, _ in reserved for sock in (tcp, udp)]
+        guards = [guard for _, _, guard in reserved]
+        ports = [tcp.getsockname()[1] for tcp, _, _ in reserved]
         tls = {'enabled': True, 'certificate_path': str(cert), 'key_path': str(key)}
         inbounds, cases = [], []
         for index, method in enumerate(methods):
@@ -156,7 +161,7 @@ def test(args):
                 print(log.read())
                 raise
             finally:
-                for sock in reservations:
+                for sock in reservations + guards:
                     sock.close()
                 if runtime is not None and runtime.child.poll() is None:
                     runtime.child.kill()
