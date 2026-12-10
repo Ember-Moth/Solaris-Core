@@ -378,8 +378,10 @@ int main(void) {
                                  DIRECT "[DNS]\nmode=redir-host\n"};
     for (size_t i = 0; i < sizeof(unsupported) / sizeof(*unsupported); ++i)
         invalid(unsupported[i], SOLARIS_ENOTSUP);
+    /* Userinfo is invalid; a build without DoH rejects the scheme first. */
+    invalid(DIRECT "[DNS]\nenabled=true\nupstream=https://user:synthetic-secret@example.test/dns-query\n",
+            SOLARIS_HAS_DNS_DOH ? SOLARIS_EINVAL : SOLARIS_ENOTSUP);
     const char *bad[] = {DIRECT "[DNS]\nenabled=true\n",
-                         DIRECT "[DNS]\nenabled=true\nupstream=https://user:synthetic-secret@example.test/dns-query\n",
                          DIRECT "[Host]\na.test=b.test\nb.test=a.test\n",
                          DIRECT "[Host]\na.test=alias.test,127.0.0.1\n",
                          DIRECT "[DNS]\nipv6-wait-ms=-1\n",

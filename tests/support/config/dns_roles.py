@@ -63,7 +63,7 @@ def relay(conn, port):
 
 @contextmanager
 def proxy_endpoint(relay_ports=()):
-    received, errors = [], []
+    received, errors, relays = [], [], []
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
@@ -77,17 +77,23 @@ def proxy_endpoint(relay_ports=()):
                         conn, _ = listener.accept()
                     except socket.timeout:
                         continue
+                    conn.settimeout(5)
+                    assert exact(conn, 3) == b"\x05\x01\x00"
+                    conn.sendall(b"\x05\x00")
+                    assert exact(conn, 3) == b"\x05\x01\x00"
+                    target = read_address(conn)
+                    received.append(target)
+                    conn.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+                    if target[0] == "127.0.0.1" and target[1] in relay_ports:
+                        # Pooled DNS connections stay open: relay concurrently.
+                        def piped(conn=conn, port=target[1]):
+                            with conn:
+                                relay(conn, port)
+                        worker = threading.Thread(target=piped, daemon=True)
+                        relays.append(worker)
+                        worker.start()
+                        continue
                     with conn:
-                        conn.settimeout(5)
-                        assert exact(conn, 3) == b"\x05\x01\x00"
-                        conn.sendall(b"\x05\x00")
-                        assert exact(conn, 3) == b"\x05\x01\x00"
-                        target = read_address(conn)
-                        received.append(target)
-                        conn.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
-                        if target[0] == "127.0.0.1" and target[1] in relay_ports:
-                            relay(conn, target[1])
-                            continue
                         while data := conn.recv(65536):
                             conn.sendall(data)
             except Exception as exc:
@@ -100,6 +106,8 @@ def proxy_endpoint(relay_ports=()):
         finally:
             stop.set()
             thread.join(6)
+            for worker in relays:
+                worker.join(6)
             assert not thread.is_alive() and not errors, errors
 
 
