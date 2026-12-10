@@ -14,7 +14,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from loopback import udp_pair
+from loopback import udp_pair, xray_freedom
 from encryption import keys
 
 UUID = "7b4bb031-41b5-4d1d-b062-1ea0cab957c1"
@@ -169,9 +169,10 @@ def main():
                         {"certificateFile": str(cert), "keyFile": str(key)}]}})
             inbounds.append(inbound)
             cases.append((name, port, encryption, str(cert) if tls else "-", "xtls-rprx-vision" if vision else "-"))
-        config = {"log": {"loglevel": "debug"}, "inbounds": inbounds, "outbounds": [{"protocol": "freedom",
+        outbounds, rule = xray_freedom({"tag": "direct", "protocol": "freedom",
                   "settings": {"finalRules": [{"action": "allow", "network": "udp", "ip": ["127.0.0.1/32"],
-                                "port": str(udp.getsockname()[1])}]}}]}
+                                "port": str(udp.getsockname()[1])}]}})
+        config = {"log": {"loglevel": "debug"}, "inbounds": inbounds, "outbounds": outbounds, "routing": {"rules": [rule]}}
         path = root / "xray.json"
         path.write_text(json.dumps(config))
         for reservation in reservations:
