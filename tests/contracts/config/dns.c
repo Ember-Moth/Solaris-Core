@@ -35,6 +35,8 @@ static void invalid(const char *text, solaris_status_t expected) {
     solaris_diagnostics_t *diagnostics = NULL;
     solaris_error_t error;
     solaris_status_t status = solaris_config_compile_bytes(text, strlen(text), NULL, &image, &diagnostics, &error);
+    if (status != expected)
+        fprintf(stderr, "expected %d, got %d (%s) for:\n%s\n", expected, status, error.message, text);
     CHECK(status == expected && !image && error.code == status);
     CHECK(!strstr(error.message, "synthetic-secret"));
     CHECK(solaris_diagnostics_count(diagnostics) > 0);
@@ -165,7 +167,6 @@ static void policy_contract(void) {
         ENABLED "[DNS Policy]\nDOMAIN-KEYWORD,corp,127.0.0.1\n",
         ENABLED "[DNS Policy]\nGEOSITE,cn,127.0.0.1\n",
         DIRECT "[DNS]\nupstream=tcp://127.0.0.1?bootstrap=127.0.0.2\n",
-        DIRECT "[DNS]\nupstream=tls://127.0.0.1\n",
         DIRECT "[DNS]\nupstream=quic://127.0.0.1\n",
         DIRECT "[DNS]\nupstream=tcp://resolver.test\n",
     };
@@ -236,6 +237,42 @@ static void policy_contract(void) {
 #endif
 #undef ENABLED
 }
+static void encrypted_contract(void) {
+#define ENC DIRECT "[DNS]\nenabled=true\nupstream="
+#if SOLARIS_HAS_DNS_DOT
+    solaris_config_t *image = valid(ENC "tls://127.0.0.1?server-name=DNS.Example.,tls://[::1]:8853,"
+                                        "tls://127.0.0.3?server-name=127.0.0.9\n");
+    const solaris_dns_upstream_t *u = solaris_config_dns(image)->upstreams[SOLARIS_DNS_CLIENT_QUERY - 1];
+    CHECK(u[0].transport == SOLARIS_DNS_TRANSPORT_TLS && u[0].address.port == 853 && !strcmp(u[0].server_name, "dns.example"));
+    CHECK(!u[0].path && !u[0].https_method);
+    CHECK(u[1].transport == SOLARIS_DNS_TRANSPORT_TLS && u[1].address.port == 8853 && !strcmp(u[1].server_name, "::1"));
+    CHECK(!strcmp(u[2].server_name, "127.0.0.9"));
+    solaris_config_release(image);
+    static const char *bad[] = {
+        ENC "tls://127.0.0.1?server-name=\n",
+        ENC "tls://127.0.0.1?server-name=*.example\n",
+        ENC "tls://127.0.0.1?server-name=a.example&server-name=b.example\n",
+        ENC "tls://127.0.0.1/dns-query\n",
+        ENC "tls://user@127.0.0.1\n",
+        ENC "tls://[::1]:0\n",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
+        invalid(bad[i], SOLARIS_EINVAL);
+    static const char *unsupported[] = {
+        ENC "tls://127.0.0.1?method=get\n",
+        ENC "tcp://127.0.0.1?server-name=a.example\n",
+        ENC "udp://127.0.0.1?server-name=a.example\n",
+        ENC "tls://dns.example\n",
+        ENC "https://127.0.0.1/dns-query\n",
+    };
+    for (size_t i = 0; i < sizeof(unsupported) / sizeof(*unsupported); ++i)
+        invalid(unsupported[i], SOLARIS_ENOTSUP);
+#else
+    invalid(ENC "tls://127.0.0.1\n", SOLARIS_ENOTSUP);
+    invalid(ENC "https://127.0.0.1\n", SOLARIS_ENOTSUP);
+#endif
+#undef ENC
+}
 static void fakeip_contract(void) {
 #define FAKE DIRECT "[DNS]\nenabled=true\nupstream=127.0.0.1:5353\nmode=fake-ip\n"
     solaris_config_t *image = valid(FAKE "fake-ip-range=198.18.0.0/16\nfake-ip6-range=fdfe:dcba:9876::/64\n"
@@ -287,6 +324,7 @@ static void fakeip_contract(void) {
 int main(void) {
     listener_contract();
     policy_contract();
+    encrypted_contract();
     fakeip_contract();
     solaris_config_t *image = valid(DIRECT);
     CHECK(!solaris_config_dns(image));

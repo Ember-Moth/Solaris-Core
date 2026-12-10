@@ -1006,6 +1006,11 @@ Fake-IP 答复与恢复（M3-03a–c）已接入原生 `mode=fake-ip`、`fake-ip
 M3-F04 的公开检查点导入/导出尚未提供：组件 `solaris_fakeip_seal/import` 及其失败样本已有契约测试，但宿主无法通过 SDK 取得或安装 sealed checkpoint，因此 M3-F04 仍未完成。
 M3-F02 只在 Direct 等共享 lane 出站上证明了发送前隔离；native SS、UoT、XUDP 等封装下的同端点歧义尚未分别验证。
 
+DoT（M3-02b 的 DoT 部分）已接入原生 `tls://` 上游：`src/dns/dot/` 提供按池键复用的客户端（流水查询、连接内唯一 ID、每查询取消/期限、未写出查询在原期限内重试一次、最多一条活动加一条排空连接、空闲关闭），
+DNS 服务按传输、端点、身份、trust 对象、出口及当前组成员、resolver/network revision 持有客户端，键变化后旧客户端在空闲时关闭，网络代际变化与停止关闭全部客户端。
+prepare 用宿主 PEM 为本次候选创建一个共享 trust 对象。验收入口：`dns_dot_contract`（组件：约 40 个场景 × 双栈，含错误 CA/SNI、明文对端、TC、拆粘包、乱序、取消、重试、逐点分配失败，ASan 通过）、
+`config_dns_encrypted_contract` 与 `installed_consumer`（示例宿主：连接复用、IP/名称身份、经 SOCKS5 节点出口、身份不符与明文对端不降级、更换 trust 后新查询不复用旧连接且旧连接被关闭）。
+
 后续 M3-01 优先项为严格网络模式下各角色的集成验收。
 
 ## 7. M4：按需策略与资源管理

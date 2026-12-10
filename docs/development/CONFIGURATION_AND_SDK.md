@@ -172,9 +172,10 @@ alias.example = api.example
 | --- | --- | --- |
 | 省略、`udp://` | 53 | 无。`egress` 只能是 DIRECT |
 | `tcp://` | 53 | `egress` |
-| `tls://`、`https://` | 853 / 443 | 语法保留，当前返回 ENOTSUP |
+| `tls://` | 853 | `server-name`、`egress` |
+| `https://` | 443 | 语法保留，当前返回 ENOTSUP |
 
-参数写成 `键=值`，以 `&` 分隔，键不能重复，未知键返回 ENOTSUP。不接受 userinfo、片段 `#`、百分号编码和路径（`https://` 除外）。
+参数写成 `键=值`，以 `&` 分隔，键不能重复，未知或不适用于该 scheme 的键返回 ENOTSUP。不接受 userinfo、片段 `#`、百分号编码和路径（`https://` 除外）。
 `egress` 缺省为 DIRECT，即使用宿主网络策略保护的物理 socket；也可以填写 `[Proxy]` 节点或 `[Proxy Group]`/GLOBAL 组名，此时 DNS 连接经该出站建立。
 名称必须已定义，不能是 REJECT，不能含 `&`。经组出口时，每次新建上游连接使用该组当前选中的成员。
 多个上游按顺序尝试。传输失败（含连接、出口、协议校验错误）和 `failover-rcodes` 列出的 RCODE 进入下一个上游；NOERROR、NXDOMAIN 与 NODATA 是最终答复。
@@ -194,6 +195,14 @@ UDP association 的每个目的映射各自持有租约，回复报文的来源�
 地址池属于 engine，在第一次启用 Fake-IP 的 prepare 时创建，数值范围在 engine 生命周期内固定；之后 prepare 不同范围返回 ENOTSUP，需要新 engine。
 reload（包括关闭 Fake-IP 或修改 filter/TTL）不删除、不改绑已有映射，旧映射仍可恢复；同一 engine 的 stop/start 保留映射、可见期与隔离期，新分配从上次位置继续，不从池头重新分配。
 映射的地址在没有租约、最后一次可见期结束且再经过 60 秒隔离期后才可能复用给其他名称。宿主须在 prepare 选项中提供持久化声明，见 [SDK](SDK.md)。
+
+**加密上游。** 连接地址仍是数字 IP；`server-name` 是 TLS 身份（SNI 与证书校验名），可为 DNS 名称或不带方括号的 IP 字面量，缺省为该数字地址本身。
+证书链与身份按 prepare 的宿主 PEM 验证：每次 prepare 由该 PEM 创建一个共享、不可变的 trust 对象，配置了加密上游而没有 PEM 时 prepare 返回 EINVAL；不读取系统信任，没有关闭校验的开关。
+`tls://` 是 DNS-over-TLS（RFC 7858）：TLS 1.2 及以上，提供 ALPN `dot` 但不要求对方选择（对方选了其他协议则该连接失败），使用两字节长度帧并以连接内唯一的 ID 流水发送，回交时恢复原 ID。
+任何失败都不会降级为明文或改用其他地址，只按上面的失败转移进入下一个上游。TC 置位的答复视为传输错误。
+同一池键（传输、上游端点、`server-name`、trust 对象、出口及其当前组成员、resolver/network revision）的查询复用连接，每条连接最多 16 个流水查询，空闲 30 秒关闭，建连与握手最长 5 秒且不超过等待查询的期限；
+任一键值变化后，新查询建立新连接，旧连接只为已经发出的旧查询排空，空闲后由服务关闭；网络代际变化与 engine 停止关闭全部连接。取消或超时的查询不打断同连接上的其他查询。
+加密 DNS 模块关闭（`SOLARIS_ENABLE_ENCRYPTED_DNS=OFF` 或关闭 TLS）的构建对 `tls://` 返回 ENOTSUP。
 
 **DNS Policy。** 每行为 `DOMAIN,名称,上游[,上游...]` 或 `DOMAIN-SUFFIX,后缀,上游[,上游...]`，上游 1–16 个，语法同上。
 名称按 Host 的规则规范化（ASCII、折叠大小写、去除一个尾点、label 与总长限制），不支持通配与非 ASCII。
@@ -222,7 +231,7 @@ Host 名称为 ASCII，折叠大小写、去除一个尾点；每个 label 最�
 不支持部分 label 通配、非 ASCII 或自动 IDNA。规范化后的重复模式（含 +. 展开重叠）与别名环拒绝。
 配置命中后不会因为地址族或别名结果缺失再落到系统 hosts；配置未命中才查询宿主系统层。内置 localhost 为 127.0.0.1，可由配置覆盖。
 别名在所属层内解析；外部终止别名保留为后续查询目标，编译时不联网。每项最多 16 个地址、别名最多 32 跳，配置与默认 hosts 合计最多 4096 项。
-加密 DNS 上游、Fake-IP 检查点导入/导出及 TUN 自动接线不在当前原生配置范围，组件测试不能替代这些能力的验收。
+Fake-IP 检查点导入/导出、上游主机名的 bootstrap 解析及 TUN 自动接线不在当前原生配置范围，组件测试不能替代这些能力的验收。
 
 ### 1.8 输入预算
 

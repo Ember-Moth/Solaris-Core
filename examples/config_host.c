@@ -75,6 +75,34 @@ static FILE *open_file(const char *path)
 #endif
     return file;
 }
+/* Reads a bounded PEM trust bundle; NULL on failure. Caller frees. */
+static void *read_trust(const char *path, size_t *length_out)
+{
+    FILE *file = open_file(path);
+    long length = -1;
+    if (file && !fseek(file, 0, SEEK_END))
+        length = ftell(file);
+    void *data = NULL;
+    if (file && length > 0 && length <= 262144 && !fseek(file, 0, SEEK_SET)) {
+        data = malloc((size_t)length);
+        if (data && fread(data, 1, (size_t)length, file) != (size_t)length) {
+            free(data);
+            data = NULL;
+        }
+    }
+    if (file)
+        fclose(file);
+    *length_out = data ? (size_t)length : 0;
+    return data;
+}
+static void replace_trust(host_t *host, void *trust, size_t length)
+{
+    for (size_t i = 0; i < host->trust_length; ++i)
+        ((volatile unsigned char *)host->trust)[i] = 0;
+    free(host->trust);
+    host->trust = trust;
+    host->trust_length = length;
+}
 static int number(const char *text, uint64_t *out)
 {
     if (!text || !*text || *text == '-')
@@ -518,6 +546,13 @@ static int command(host_t *host, int count, char **words)
             response("logs", SOLARIS_EINVAL, NULL);
         else
             logs(host, cursor);
+    } else if (count == 2 && !strcmp(words[0], "trust")) {
+        /* Later prepares (load/start) use this host trust bundle. */
+        size_t length = 0;
+        void *trust = read_trust(words[1], &length);
+        if (trust)
+            replace_trust(host, trust, length);
+        response("trust", trust ? SOLARIS_OK : SOLARIS_EINVAL, trust ? NULL : "cannot read bounded trust file");
     } else if (count == 2 && !strcmp(words[0], "load")) {
         solaris_error_t error = {0};
         solaris_status_t rc = load(host, words[1], &error);
@@ -581,7 +616,7 @@ static int command(host_t *host, int count, char **words)
     } else if (count == 1 && !strcmp(words[0], "help"))
         response("help", SOLARIS_OK,
                  "status | listeners | nodes | mode rule|global|direct | select GROUP NODE | probe TARGET URL [MS] | "
-                 "connections | close GENERATION ID | close all | traffic | logs [CURSOR] | load PATH | stop | start | "
+                 "connections | close GENERATION ID | close all | traffic | logs [CURSOR] | trust PATH | load PATH | stop | start | "
                  "quit");
     else
         response(words[0], SOLARIS_EINVAL, "unknown command or invalid arguments; use help");

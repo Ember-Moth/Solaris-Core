@@ -170,6 +170,14 @@ def main():
             run(dns_roles, env=environment)
             run([sys.executable, str(Path(args.source).resolve().parent / "support/config/dns_fakeip.py"),
                  str(executable_path(example_build, args.config, "solaris_config_host"))], env=environment)
+            modules = configured_modules(build)
+            if modules.get("DNS_DOT") and modules.get("SOCKS5"):
+                encrypted = [sys.executable, str(Path(args.source).resolve().parent / "support/config/dns_encrypted.py"),
+                             str(executable_path(example_build, args.config, "solaris_config_host"))]
+                doh_peer = build / "reference-tools" / ("doh-peer" + (".exe" if os.name == "nt" else ""))
+                if modules.get("DNS_DOH") and doh_peer.exists():
+                    encrypted += ["--doh-peer", str(doh_peer)]
+                run(encrypted, env=environment)
         c_only = work / "c-only-build"
         c_command = [args.cmake, "-S", str(source), "-B", str(c_only),
                      f"-DCMAKE_PREFIX_PATH={relocated}", f"-DCMAKE_BUILD_TYPE={args.config}",

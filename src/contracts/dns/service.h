@@ -13,14 +13,20 @@ typedef struct solaris_dns_binding solaris_dns_binding_t;
 typedef struct solaris_dns_request solaris_dns_request_t;
 #define SOLARIS_DNS_MAX_POLICIES 1024u
 #define SOLARIS_DNS_MAX_FAKEIP_FILTERS 1024u
+enum { SOLARIS_DNS_HTTPS_POST = 0, SOLARIS_DNS_HTTPS_GET = 1 };
 typedef struct solaris_dns_upstream {
     uint64_t id;
     solaris_address_t address; /* Numeric, nonzero port. */
-    uint32_t transport; /* SOLARIS_DNS_TRANSPORT_UDP or TCP. */
+    uint32_t transport; /* SOLARIS_DNS_TRANSPORT_UDP, TCP, TLS (pooled DoT) or HTTPS (DoH/h2). */
     /* Zero selects the protected physical dialer. Otherwise an opaque target
      * that the view's egress provider turns into a stream carrier on the
      * service owner. UDP upstreams require zero. */
     uint64_t egress_id;
+    /* TLS/HTTPS only (NULL otherwise): TLS identity (DNS name or IP text,
+     * independent of the numeric address) and, for HTTPS, the request path
+     * and method. Copied by view creation. */
+    const char *server_name, *path;
+    uint32_t https_method;
 } solaris_dns_upstream_t;
 typedef struct solaris_dns_role_options {
     uint64_t policy_id, upstream_set_id;
@@ -104,6 +110,9 @@ typedef struct solaris_dns_resolver_view_options {
     uint32_t failover_rcodes;
     /* Required when any upstream has a nonzero egress_id; copied/retained. */
     solaris_dns_egress_t egress;
+    /* Shared host trust for TLS/HTTPS upstreams (one per prepare); retained.
+     * Its pointer identity is part of every encrypted connection-pool key. */
+    solaris_tls_context_t *tls_trust;
     /* Fake-IP answers for CLIENT_QUERY IN A/AAAA when synthesize is set. Host
      * hits and filtered names resolve normally; other roles never see them.
      * ttl is seconds (1..3600); filters are deep-copied. */

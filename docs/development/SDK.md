@@ -128,6 +128,7 @@ prepare 必须在已启动的 runtime 上执行。它可提前绑定并 listen�
 `udp-relay=false` 同时过滤选路能力并拒绝实际 datagram open。
 
 普通 TLS 节点要求 `trust_pem/trust_length` 提供显式 CA PEM，最多 256 KiB；缺失、无效或身份不匹配均失败。
+加密 DNS 上游使用同一 PEM：每次 prepare 创建一个共享的不可变 trust 对象，新候选的加密连接不会复用以旧 trust 校验过的连接。
 库不自动读取系统根证书，不关闭验证。Solaris Conf 外部证书资源、客户端证书以及额外 TLS 组合仍按兼容矩阵逐项接入。
 
 启用 Fake-IP 的配置在地址池需要启动时（engine 内第一次启用，以及每次 stop/start 后的第一次）检查 `fakeip_flags`：

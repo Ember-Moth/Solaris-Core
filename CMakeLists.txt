@@ -442,6 +442,17 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
                         "$<TARGET_FILE:solaris_config_host>")
                     set_tests_properties(config_dns_fakeip_contract PROPERTIES TIMEOUT 120
                         LABELS "m3;M3-F01;M3-F02;M3-F03")
+                    if("dns_dot" IN_LIST solaris_enabled_modules AND SOLARIS_ENABLE_SOCKS5)
+                        set(dns_encrypted_args)
+                        if(TARGET solaris_doh_peer)
+                            list(APPEND dns_encrypted_args --doh-peer "${solaris_doh_peer_binary}")
+                        endif()
+                        add_test(NAME config_dns_encrypted_contract COMMAND "${Python3_EXECUTABLE}"
+                            "${PROJECT_SOURCE_DIR}/tests/support/config/dns_encrypted.py"
+                            "$<TARGET_FILE:solaris_config_host>" ${dns_encrypted_args})
+                        set_tests_properties(config_dns_encrypted_contract PROPERTIES TIMEOUT 180
+                            LABELS "m3;M3-D05;M3-D04")
+                    endif()
                 endif()
             endif()
             add_executable(solaris_proxy_inbound_tests tests/contracts/inbound/proxy/inbound.c)

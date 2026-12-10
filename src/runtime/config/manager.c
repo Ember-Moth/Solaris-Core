@@ -8,6 +8,7 @@
 #include "contracts/runtime/network.h"
 #include "contracts/config/dns.h"
 #include "contracts/dns/fakeip.h"
+#include "transport/tls/tls.h"
 #include "dns/listener/listener.h"
 #include "observe/log/service.h"
 #include "runtime/engine/internal.h"
@@ -1532,17 +1533,41 @@ static solaris_status_t prepare_dns_view(request_t *request)
         options.fakeip_filter = config->fakeip_filter;
         options.fakeip_filter_count = config->fakeip_filter_count;
     }
+    solaris_tls_context_t *trust = NULL;
     if (config && config->enabled) {
         options.policies = config->policies;
         options.policy_count = config->policy_count;
         options.failover_rcodes = config->failover_rcodes;
-        int egress = 0;
+        int egress = 0, secure = 0;
         for (size_t role = 0; role < SOLARIS_DNS_ROLE_COUNT; ++role)
-            for (size_t i = 0; i < config->upstream_count[role]; ++i)
+            for (size_t i = 0; i < config->upstream_count[role]; ++i) {
                 egress |= config->upstreams[role][i].egress_id != 0;
+                secure |= config->upstreams[role][i].server_name != NULL;
+            }
         for (size_t p = 0; p < config->policy_count; ++p)
-            for (size_t i = 0; i < config->policies[p].servers.upstream_count; ++i)
+            for (size_t i = 0; i < config->policies[p].servers.upstream_count; ++i) {
                 egress |= config->policies[p].servers.upstreams[i].egress_id != 0;
+                secure |= config->policies[p].servers.upstreams[i].server_name != NULL;
+            }
+        if (secure) {
+            /* One shared, immutable trust object per prepare; its identity
+             * separates encrypted connection pools across trust changes. */
+#if SOLARIS_HAS_TLS
+            if (!request->trust_length)
+                rc = solaris_error_set(&request->error, SOLARIS_EINVAL, 0,
+                                       "encrypted DNS upstreams require a host TLS trust bundle");
+            else if ((rc = solaris_tls_context_create(request->manager->budget, request->trust, request->trust_length,
+                                                      &trust)) != SOLARIS_OK)
+                rc = solaris_error_set(&request->error, rc, 0, "invalid host TLS trust bundle for DNS upstreams");
+            options.tls_trust = trust;
+#else
+            rc = solaris_error_set(&request->error, SOLARIS_ENOTSUP, 0, "encrypted DNS is disabled in this build");
+#endif
+            if (rc != SOLARIS_OK) {
+                solaris_hosts_release(hosts);
+                return rc;
+            }
+        }
         if (egress) {
             dns_egress_t *provider = solaris_memory_allocate(request->manager->budget, sizeof(*provider));
             if (!provider)
@@ -1572,6 +1597,11 @@ static solaris_status_t prepare_dns_view(request_t *request)
     }
     if (rc == SOLARIS_OK)
         rc = solaris_dns_resolver_view_create(request->manager->budget, &options, &request->dns_view);
+#if SOLARIS_HAS_TLS
+    solaris_tls_context_release(trust); /* The view retained its own reference. */
+#else
+    (void)trust;
+#endif
     if (request->dns_egress && !request->dns_view) {
         /* The view never retained the provider; drop the creation hold. */
         dns_egress_retain(request->dns_egress);

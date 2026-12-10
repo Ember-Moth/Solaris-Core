@@ -1,4 +1,5 @@
 #include "dns/service/internal.h"
+#include "solaris_builtin_modules.h"
 #include <string.h>
 
 void solaris_dns_resolver_view_options_init(solaris_dns_resolver_view_options_t *o)
@@ -7,19 +8,58 @@ void solaris_dns_resolver_view_options_init(solaris_dns_resolver_view_options_t 
     memset(o, 0, sizeof(*o)); o->wire_use_hosts = 1u; o->ipv6_wait_ms = 100u;
     o->query_timeout_ms = 5000u; o->allow_stale = 1u;
 }
-static int valid_servers(const solaris_dns_role_options_t *role, int egress)
+static size_t bounded(const char *text, size_t limit)
+{
+    size_t n = 0;
+    if (!text) return 0;
+    while (n <= limit && text[n]) n++;
+    return n > limit ? 0 : n;
+}
+/* Strings of one upstream, including terminators; 0 on invalid shape. */
+static size_t upstream_text(const solaris_dns_upstream_t *u)
+{
+    int secure = u->transport == SOLARIS_DNS_TRANSPORT_TLS || u->transport == SOLARIS_DNS_TRANSPORT_HTTPS;
+    if (!secure) return u->server_name || u->path || u->https_method ? 0 : 1u;
+    size_t name = bounded(u->server_name, 253u), path = 0;
+    if (!name) return 0;
+    if (u->transport == SOLARIS_DNS_TRANSPORT_HTTPS) {
+        path = bounded(u->path, 1024u);
+        if (!path || u->path[0] != '/' || u->https_method > SOLARIS_DNS_HTTPS_GET) return 0;
+        for (size_t i = 0; i < path; i++)
+            if (u->path[i] <= 0x20 || u->path[i] >= 0x7f || u->path[i] == '?' || u->path[i] == '#') return 0;
+    } else if (u->path || u->https_method) return 0;
+    return name + 1u + (path ? path + 1u : 0u);
+}
+static int valid_servers(const solaris_dns_role_options_t *role, int egress, int trust, size_t *text)
 {
     if (role->upstream_count > SOLARIS_DNS_MAX_UPSTREAMS ||
         (role->upstream_count && (!role->upstreams || !role->upstream_set_id))) return 0;
     for (size_t i = 0; i < role->upstream_count; i++) {
         const solaris_dns_upstream_t *u = &role->upstreams[i];
-        if (!u->id || !u->address.port || u->address.host[0] ||
+        size_t size = upstream_text(u);
+        if (!u->id || !u->address.port || u->address.host[0] || !size ||
             (u->address.family != SOLARIS_ADDRESS_IPV4 && u->address.family != SOLARIS_ADDRESS_IPV6) ||
-            (u->transport != SOLARIS_DNS_TRANSPORT_UDP && u->transport != SOLARIS_DNS_TRANSPORT_TCP) ||
+            (u->transport < SOLARIS_DNS_TRANSPORT_UDP || u->transport > SOLARIS_DNS_TRANSPORT_HTTPS) ||
+            ((u->transport == SOLARIS_DNS_TRANSPORT_TLS || u->transport == SOLARIS_DNS_TRANSPORT_HTTPS) && !trust) ||
             (u->egress_id && (u->transport == SOLARIS_DNS_TRANSPORT_UDP || !egress))) return 0;
         for (size_t j = 0; j < i; j++) if (role->upstreams[j].id == u->id) return 0;
+        *text += size;
     }
     return 1;
+}
+static char *copy_text(char **cursor, const char *text)
+{
+    if (!text) return NULL;
+    size_t length = strlen(text) + 1u; char *out = *cursor;
+    memcpy(out, text, length); *cursor += length; return out;
+}
+static void copy_upstreams(solaris_dns_upstream_t *to, const solaris_dns_upstream_t *from, size_t count, char **text)
+{
+    for (size_t i = 0; i < count; i++) {
+        to[i] = from[i];
+        to[i].server_name = copy_text(text, from[i].server_name);
+        to[i].path = copy_text(text, from[i].path);
+    }
 }
 /* Normalized policy names: lowercase ASCII LDH-ish labels without empty
  * labels or a trailing dot; at most 253 bytes and 63 per label. */
@@ -50,17 +90,18 @@ solaris_status_t solaris_dns_resolver_view_create(solaris_budget_t *budget,
         (o->fakeip.synthesize && (!o->fakeip_ttl || o->fakeip_ttl > 3600u)) ||
         o->fakeip_filter_count > SOLARIS_DNS_MAX_FAKEIP_FILTERS || (o->fakeip_filter_count && !o->fakeip_filter))
         return SOLARIS_EINVAL;
-    int egress = o->egress.acquire != NULL;
+    int egress = o->egress.acquire != NULL, trust = o->tls_trust != NULL;
     size_t upstreams = 0, text = 0;
     for (size_t r = 0; r < SOLARIS_DNS_ROLE_COUNT; r++) {
-        if (!valid_servers(&o->role[r], egress)) return SOLARIS_EINVAL;
+        if (!valid_servers(&o->role[r], egress, trust, &text)) return SOLARIS_EINVAL;
         upstreams += o->role[r].upstream_count;
     }
     for (size_t p = 0; p < o->policy_count; p++) {
         const solaris_dns_policy_rule_t *rule = &o->policies[p];
         size_t length = policy_name(rule->name);
         if ((rule->kind != SOLARIS_DNS_POLICY_DOMAIN && rule->kind != SOLARIS_DNS_POLICY_SUFFIX) || !length ||
-            !rule->servers.upstream_count || !rule->servers.policy_id || !valid_servers(&rule->servers, egress)) return SOLARIS_EINVAL;
+            !rule->servers.upstream_count || !rule->servers.policy_id || !valid_servers(&rule->servers, egress, trust, &text))
+            return SOLARIS_EINVAL;
         for (size_t q = 0; q < p; q++)
             if (o->policies[q].servers.policy_id == rule->servers.policy_id ||
                 o->policies[q].servers.upstream_set_id == rule->servers.upstream_set_id) return SOLARIS_EINVAL;
@@ -91,13 +132,13 @@ solaris_status_t solaris_dns_resolver_view_create(solaris_budget_t *budget,
     atomic_init(&v->references, 1u); v->options = *o;
     for (size_t r = 0; r < SOLARIS_DNS_ROLE_COUNT; r++) {
         size_t count = o->role[r].upstream_count;
-        if (count) memcpy(next, o->role[r].upstreams, count * sizeof(*next));
+        copy_upstreams(next, o->role[r].upstreams, count, &names);
         v->options.role[r].upstreams = count ? next : NULL; next += count;
     }
     for (size_t p = 0; p < o->policy_count; p++) {
         rules[p] = o->policies[p];
         size_t count = rules[p].servers.upstream_count, length = strlen(o->policies[p].name);
-        memcpy(next, o->policies[p].servers.upstreams, count * sizeof(*next));
+        copy_upstreams(next, o->policies[p].servers.upstreams, count, &names);
         rules[p].servers.upstreams = next; next += count;
         memcpy(names, o->policies[p].name, length + 1u); rules[p].name = names; names += length + 1u;
     }
@@ -111,6 +152,9 @@ solaris_status_t solaris_dns_resolver_view_create(solaris_budget_t *budget,
     if (o->hosts) solaris_hosts_retain(o->hosts);
     if (o->egress.retain) o->egress.retain(o->egress.context);
     if (o->fakeip.retain) o->fakeip.retain(o->fakeip.context);
+#if SOLARIS_HAS_TLS
+    if (o->tls_trust) solaris_tls_context_retain(o->tls_trust);
+#endif
     *out = v; return SOLARIS_OK;
 }
 void solaris_dns_resolver_view_retain(const solaris_dns_resolver_view_t *v)
@@ -121,6 +165,9 @@ void solaris_dns_resolver_view_release(const solaris_dns_resolver_view_t *v)
         solaris_hosts_release(v->options.hosts);
         if (v->options.egress.release) v->options.egress.release(v->options.egress.context);
         if (v->options.fakeip.release) v->options.fakeip.release(v->options.fakeip.context);
+#if SOLARIS_HAS_TLS
+        solaris_tls_context_release(v->options.tls_trust);
+#endif
         solaris_memory_free((void *)v);
     }
 }
