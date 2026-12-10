@@ -152,6 +152,30 @@
       ]
     },
     {
+      "name": "dns_dot",
+      "option": "SOLARIS_ENABLE_ENCRYPTED_DNS",
+      "sources": [],
+      "dependencies": [],
+      "requires": [
+        "dns_wire",
+        "tls",
+        "io",
+        "runtime"
+      ]
+    },
+    {
+      "name": "dns_doh",
+      "option": "SOLARIS_ENABLE_ENCRYPTED_DNS",
+      "sources": [],
+      "dependencies": [],
+      "requires": [
+        "dns_wire",
+        "tls",
+        "io",
+        "runtime"
+      ]
+    },
+    {
       "name": "stream_filter",
       "sources": [
         "src/transport/stream/filter.c"

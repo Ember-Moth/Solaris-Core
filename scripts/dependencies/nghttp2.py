@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Verify fixed nghttp2 library inputs and generate a complete private namespace."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--project', required=True, type=Path)
+    parser.add_argument('--source', required=True, type=Path)
+    parser.add_argument('--output', required=True, type=Path)
+    args = parser.parse_args()
+    expected = json.loads((args.project / 'third_party/nghttp2/manifest.json').read_text())
+    paths = sorted(p for p in (args.source / 'lib').rglob('*') if p.is_file() and p.suffix in ('.c', '.h'))
+    digest = hashlib.sha256()
+    identifiers = {'huff_sym_table', 'huff_decode_table'}
+    for path in paths:
+        content = path.read_bytes()
+        digest.update(path.relative_to(args.source).as_posix().encode() + b'\0' + content + b'\0')
+        identifiers.update(re.findall(r'\b(?:nghttp2|sfparse)_[A-Za-z0-9_]+\b', content.decode()))
+    if len(paths) != expected['source_count'] or digest.hexdigest() != expected['library_sha256']:
+        raise SystemExit('nghttp2 library source mismatch')
+    if hashlib.sha256((args.source / 'COPYING').read_bytes()).hexdigest() != expected['license_sha256']:
+        raise SystemExit('nghttp2 license mismatch')
+    version = (args.source / 'lib/includes/nghttp2/nghttp2ver.h').read_text()
+    if '#define NGHTTP2_VERSION "' + expected['version'] + '"' not in version:
+        raise SystemExit('nghttp2 version mismatch')
+    lines = ['/* Generated from checksum-verified nghttp2 ' + expected['version'] + '. */',
+             '#ifndef SOLARIS_NGHTTP2_SYMBOLS_H', '#define SOLARIS_NGHTTP2_SYMBOLS_H']
+    for name in sorted(identifiers):
+        suffix = name.removeprefix('nghttp2_')
+        lines.append('#define ' + name + ' solaris_private_nghttp2_' + suffix)
+    lines.append('#endif')
+    args.output.mkdir(parents=True, exist_ok=True)
+    target = args.output / 'solaris_nghttp2_symbols.h'
+    content = '\n'.join(lines) + '\n'
+    if not target.exists() or target.read_text() != content:
+        target.write_text(content)
+    evidence = dict(expected, symbols_sha256=hashlib.sha256(content.encode()).hexdigest(), identifiers=len(identifiers))
+    (args.output / 'nghttp2-evidence.json').write_text(json.dumps(evidence, indent=2) + '\n')
+    print('Verified private nghttp2 ' + expected['version'] + ' (' + str(len(identifiers)) + ' identifiers)')
+
+
+if __name__ == '__main__':
+    main()

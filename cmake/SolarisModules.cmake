@@ -43,6 +43,11 @@ foreach(index RANGE 0 ${solaris_module_last})
     if(name MATCHES "^tun_(lwip|system)$" AND NOT SOLARIS_ENABLE_TUN)
         set(enabled OFF)
     endif()
+    # Encrypted DNS needs the private TLS stack; without it the modules (and
+    # their HTTP/2 dependency) are pruned instead of failing configuration.
+    if(name MATCHES "^dns_(dot|doh)$" AND NOT "tls" IN_LIST solaris_enabled_modules)
+        set(enabled OFF)
+    endif()
     string(TOUPPER "${name}" upper_name)
     if(enabled)
         list(APPEND solaris_enabled_modules "${name}")
