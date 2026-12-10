@@ -866,8 +866,14 @@ func main() {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/stats", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(stats.snapshot()) })
-	mux.HandleFunc("/reset", func(w http.ResponseWriter, r *http.Request) { stats.reset(); atomic.StoreInt32(&connectionCounter, 0); _, _ = w.Write([]byte("{}")) })
-	mux.HandleFunc("/quit", func(w http.ResponseWriter, r *http.Request) { go func() { time.Sleep(10 * time.Millisecond); os.Exit(0) }() })
+	mux.HandleFunc("/reset", func(w http.ResponseWriter, r *http.Request) {
+		stats.reset()
+		atomic.StoreInt32(&connectionCounter, 0)
+		_, _ = w.Write([]byte("{}"))
+	})
+	mux.HandleFunc("/quit", func(w http.ResponseWriter, r *http.Request) {
+		go func() { time.Sleep(10 * time.Millisecond); os.Exit(0) }()
+	})
 	go func() { _ = http.Serve(control, mux) }()
 	fmt.Printf("{\"port\":%d,\"control\":%d}\n", listener.Addr().(*net.TCPAddr).Port, control.Addr().(*net.TCPAddr).Port)
 	_ = os.Stdout.Sync()
