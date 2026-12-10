@@ -134,7 +134,7 @@ def test(binary, proxy):
             # DNS over TCP through the SOCKS5 node; the node's own name is
             # resolved by the proxy-server role, never by this policy.
             policy += f"DOMAIN-SUFFIX,egress.test,tcp://127.0.0.1:{egress.port}?egress=Forward\n"
-        profile = (f"[General]\nconfig-version=1\nsocks-listen=127.0.0.1:7891\n"
+        profile = ("[General]\nconfig-version=1\n[Listener]\nsocks=socks5,127.0.0.1,7891\n"
                    f"{proxy_record}[DNS]\nenabled=true\nuse-system-hosts=false\nipv6=false\n"
                    f"upstream=127.0.0.1:{default.port}\nroute-upstream=127.0.0.1:{route.port}\n"
                    f"direct-upstream=tcp://127.0.0.1:{direct.port}\nproxy-upstream=127.0.0.1:{node.port}\n"

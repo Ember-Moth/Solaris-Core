@@ -145,8 +145,7 @@
       "sources": [
         "src/dns/service/view.c",
         "src/dns/service/service.c",
-        "src/dns/service/lookup.c",
-        "src/dns/listener/listener.c"
+        "src/dns/service/lookup.c"
       ],
       "dependencies": [],
       "requires": [
@@ -155,6 +154,14 @@
         "runtime",
         "domain_match"
       ]
+    },
+    {
+      "name": "dns_listener",
+      "option": "SOLARIS_ENABLE_DNS_LISTENER",
+      "inbound_descriptors": ["solaris_inbound_dns"],
+      "sources": ["src/dns/listener/listener.c"],
+      "dependencies": [],
+      "requires": ["dns_service"]
     },
     {
       "name": "fakeip",
@@ -546,7 +553,9 @@
     {
       "name": "proxy_inbound",
       "option": "SOLARIS_ENABLE_PROXY_INBOUND",
+      "inbound_descriptors": ["solaris_inbound_http", "solaris_inbound_socks5", "solaris_inbound_mixed"],
       "sources": [
+        "src/adapters/inbound/proxy/module.c",
         "src/adapters/inbound/proxy/server.c",
         "src/adapters/inbound/proxy/socks5.c",
         "src/adapters/inbound/proxy/udp.c",

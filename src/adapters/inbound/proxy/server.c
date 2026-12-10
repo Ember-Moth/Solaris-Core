@@ -53,7 +53,7 @@ static void connection_done(void *context)
     solaris_buffer_release(c->header);
     solaris_buffer_release(c->reply);
     int context_retained = c->context_retained;
-    solaris_proxy_context_t capture = c->capture;
+    solaris_inbound_admission_t capture = c->capture;
     solaris_tracker_finish(c->flow, c->status);
     solaris_route_lease_release(&c->restore_lease);
     solaris_memory_free(c);
@@ -659,7 +659,7 @@ static void observed_close(void *context)
 solaris_status_t solaris_proxy_inbound_accept_with_context(solaris_proxy_inbound_t *in, const solaris_address_t *peer,
                                                            const solaris_address_t *local, solaris_stream_t *stream,
                                                            solaris_stream_callbacks_t *callbacks, void **stream_context,
-                                                           const solaris_proxy_context_t *capture)
+                                                           const solaris_inbound_admission_t *capture)
 {
     if (!in || !peer || !local || !stream || !callbacks || !stream_context ||
         (capture && ((capture->retain == NULL) != (capture->release == NULL))))
@@ -680,7 +680,7 @@ solaris_status_t solaris_proxy_inbound_accept_with_context(solaris_proxy_inbound
     memset(c, 0, sizeof(*c));
     c->inbound = in;
     c->capture = capture ? *capture
-                         : (solaris_proxy_context_t){.context = in->options.context,
+                         : (solaris_inbound_admission_t){.context = in->options.context,
                                                      .retain = in->options.retain,
                                                      .release = in->options.release};
     c->input_capacity = in->options.header_limit + 8192;
@@ -811,7 +811,9 @@ static void inbound_done(void *context)
         assert(rc == SOLARIS_OK);
         (void)rc;
     }
-    if (in->accepted)
+    if (in->instance)
+        in->instance->state = NULL;
+    else if (in->accepted)
         in->options.on_close(in->options.context, &in->stats, in->status);
     solaris_scope_t *parent = in->parent_retained ? in->options.parent_scope : NULL;
     solaris_memory_free(in);
@@ -832,12 +834,14 @@ void solaris_proxy_inbound_options_init(solaris_proxy_inbound_options_t *o)
     o->idle_timeout_ms = 300000;
     o->udp = 1;
 }
-static solaris_status_t create(const solaris_proxy_inbound_options_t *o, solaris_proxy_inbound_t **out, int detached)
+solaris_status_t solaris_proxy_create(const solaris_proxy_inbound_options_t *o, solaris_proxy_inbound_t **out,
+                                      int detached, solaris_inbound_instance_t *instance)
 {
     if (!out)
         return SOLARIS_EINVAL;
     *out = NULL;
-    if (!o || !o->owner || (!o->select && !o->route) || !o->on_close || ((o->retain == NULL) != (o->release == NULL)) ||
+    if (!o || !o->owner || (!o->select && !o->route) || (!o->on_close && !instance) ||
+        ((o->retain == NULL) != (o->release == NULL)) ||
         o->protocol < SOLARIS_INBOUND_HTTP || o->protocol > SOLARIS_INBOUND_MIXED || !o->connection_limit ||
         o->header_limit < 1024 || o->header_limit > 1048576 || o->pending_byte_limit < o->header_limit + 8192 ||
         !o->pending_packet_limit || !o->udp_mapping_limit || !o->handshake_timeout_ms || !o->idle_timeout_ms ||
@@ -882,18 +886,19 @@ static solaris_status_t create(const solaris_proxy_inbound_options_t *o, solaris
     if (detached)
         in->stats.bound = o->listen;
     in->accepted = 1;
+    in->instance = instance;
     *out = in;
     return SOLARIS_OK;
 }
 solaris_status_t solaris_proxy_inbound_create(const solaris_proxy_inbound_options_t *options,
                                               solaris_proxy_inbound_t **out)
 {
-    return create(options, out, 0);
+    return solaris_proxy_create(options, out, 0, NULL);
 }
 solaris_status_t solaris_proxy_inbound_detached_create(const solaris_proxy_inbound_options_t *options,
                                                        solaris_proxy_inbound_t **out)
 {
-    return create(options, out, 1);
+    return solaris_proxy_create(options, out, 1, NULL);
 }
 solaris_status_t solaris_proxy_inbound_retire(solaris_proxy_inbound_t *in)
 {

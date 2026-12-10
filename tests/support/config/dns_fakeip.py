@@ -150,8 +150,8 @@ def test(binary):
         udp_echo = stack.enter_context(UdpEcho())
         origin = EchoPeer()
         stack.callback(origin.socket.close)
-        profile = ("[General]\nconfig-version=1\nsocks-listen=127.0.0.1:7891\n"
-                   "[DNS]\nenabled=true\nuse-system-hosts=false\nipv6=true\nlisten=127.0.0.1:5300\n"
+        profile = ("[General]\nconfig-version=1\n[Listener]\nsocks=socks5,127.0.0.1,7891\ndns=dns,127.0.0.1,5300\n"
+                   "[DNS]\nenabled=true\nuse-system-hosts=false\nipv6=true\n"
                    f"upstream=127.0.0.1:{resolver.port}\nmode=fake-ip\nfake-ip-range=198.18.0.0/24\n"
                    "fake-ip6-range=fdfe:dcba:9876::/120\nfake-ip-filter=+.real.test, exact.test\nfake-ip-ttl=2\n"
                    "[Host]\nhosted.test=127.0.0.1\n"

@@ -118,7 +118,6 @@ solaris_status_t solaris_config_admission_acquire_plan(solaris_config_admission_
     return solaris_config_worker_acquire(bundle->owners[index].worker, target, admission->control->revision, plan,
                                          capabilities);
 }
-#if SOLARIS_HAS_PROXY_INBOUND
 static solaris_status_t acquire_plan(void *context, solaris_executor_t *owner, uint64_t target,
                                      solaris_dial_plan_t *plan, uint32_t *capabilities)
 {
@@ -164,7 +163,7 @@ static solaris_status_t recapture_udp_admission(solaris_config_admission_t *capt
             next = &current->bindings[i];
             break;
         }
-    if (!next || !next->definition->udp || next->auth_revision != captured->binding->auth_revision) {
+    if (!next || !next->definition->info.udp_relay || next->auth_revision != captured->binding->auth_revision) {
         solaris_config_admission_release(admission);
         return SOLARIS_EACCESS;
     }
@@ -209,4 +208,3 @@ solaris_status_t solaris_config_route(void *context, solaris_executor_t *owner,
     }
     return SOLARIS_OK;
 }
-#endif

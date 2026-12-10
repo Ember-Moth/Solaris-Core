@@ -1,6 +1,6 @@
 #ifndef SOLARIS_CONFIG_SLOTS_H
 #define SOLARIS_CONFIG_SLOTS_H
-#include "transport/socket/tcp.h"
+#include "contracts/inbound/module.h"
 
 typedef struct solaris_config_slots solaris_config_slots_t;
 typedef struct solaris_config_slot solaris_config_slot_t;
@@ -10,7 +10,7 @@ typedef struct solaris_config_slot_key
     /* Zero for fixed ports. Explicit host ephemeral overrides use their
      * logical listener ID, preserving a bound port across compatible reloads. */
     uint64_t ephemeral_id;
-    unsigned paired_udp; /* DNS owns the same numeric endpoint on both transports. */
+    unsigned transports; /* SOLARIS_INBOUND_STREAM, DATAGRAM, or PAIRED. */
 } solaris_config_slot_key_t;
 typedef solaris_status_t (*solaris_config_slot_accept_fn)(
     void *context, solaris_config_slot_t *slot, solaris_executor_t *owner, const solaris_address_t *peer,

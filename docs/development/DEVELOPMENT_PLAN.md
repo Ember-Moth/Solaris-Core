@@ -24,6 +24,7 @@ Solaris Conf v1 与 M3 基础组件已合入 main。M3-01 当前验证安装宿�
 | CFG 原生配置迁移 | CFG-01–04 已完成实现与本机验收 | 原生编译、统一模型、SDK/宿主、29 个模型/路由样本；旧 parser/libyaml 移除、参考工具归档 |
 | CFG-05 出站字段归属模块 | 已实现并完成本机验收，记录见 2.1 之后的 CFG-05 小节 | 模块 compile 成为 `[Proxy]` 字段唯一来源并只在离线编译运行一次；prepare 只建一个共享 TLS 信任对象 |
 | CFG-06 模块化索引路由与 RULE-SET | 已实现并完成本机验收，记录见 2.1 之后的 CFG-06 小节 | 5 成员规则模块描述符 + 核心合并索引（域名哈希表、目的/源前缀 trie、剪枝 residual）+ 5 个可裁剪规则模块 + 宿主命名资源 `RULE-SET` |
+| CFG-07 入站模块化 | 已实现，验收记录见 CFG-07 小节 | `[Listener]` 静态模块登记、窄编译与实例契约、通用监听绑定、SDK 类型字符串 |
 | M3 | DNS/Fake-IP/bridge/platform 基础已合入；域名策略、DNS 出口与依赖环、DoT、DoH（h2）、Fake-IP 答复与代理入站恢复已经安装宿主验证 | 原生配置与本批宿主验收见 6.11；Fake-IP 公开检查点、DoH HTTP/1.1、strict TUN、DNS 劫持与平台验收仍在后续工作包 |
 | M4–M6 | 未开始，按需求排期 | 策略/资源管理、协议/平台、性能；不以补齐第三方功能清单为目标 |
 | 新 SDK/生命周期/安装消费验收 | macOS arm64 原生配置验收通过 | 本次共享 99 项、静态安装/配置 6 项、裁剪 47 项、相关 ASan/UBSan 21 项；更早记录保留在对应阶段 |
@@ -74,6 +75,7 @@ flowchart LR
 | CFG-04 原生验收与旧入口隔离 | 用规范样本、内部模型一致性及真实行为接替原生配置门禁；评估旧 YAML/parser/oracle/libyaml 的实际引用后移出默认入口与默认门禁 | `.conf` 成为默认配置；无解析失败后隐式回退；剩余旧工具位置、用途与构建依赖明确，完整测试能力不缩水 |
 | CFG-05 出站字段归属模块 | 描述符名即 `.conf` 协议词并声明位置参数/UDP 缺省/保留节点；模块 compile 经诊断接收器报错；解析器与 `src/config` 不含协议名；image 持有编译好的模块配置；prepare 只校验信任并共享一个 TLS 信任对象 | 新增协议只改自身目录与 `builtin.json`；每节点只编译一次；除缺少信任证书外的节点错误都在离线编译时带行列号报出；共享/静态/裁剪/ASan/fuzz 通过 |
 | CFG-06 模块化索引路由与 RULE-SET | 5 成员 `solaris_rule_module_t` 与 `builtin.json` 静态注册；核心合并开放寻址域名表、目的/源前缀 trie 与剪枝 residual 列表；拆出 domain/cidr/port/network/ruleset 5 个独立可裁剪模块；`solaris_config_options_t` 增加宿主命名编译资源；`job.c` 与 `compile.c` 无按类型分支 | 固定种子随机差分（默认与大规模）与线性参考实现零分歧；每规则模块契约与 `RULE-SET` 缺失/超限/错误行号/no-resolve/端到端代理流量通过；共享/静态/单裁与全裁（FINAL-only）/ASan/fuzz 通过 |
+| CFG-07 入站模块化 | 5 成员 `solaris_inbound_module_t`；`[Listener]` 按名称查找并编译模块，废除快捷监听；核心管理物理 socket，按实例 ops 派发；SDK 报告类型名 | 同端口热更新、认证与旧流、绑定回滚、DNS UDP/TCP 和安装消费通过；独立裁剪代理入站与 DNS 监听 |
 
 实施顺序为 **CFG-00 → CFG-01 → CFG-02/03 → CFG-04 与 M3 联调**。不重新编号或重新打开已完成的 M2；迁移有自己的验收状态。
 原生模型已冻结，DNS wire、hosts/cache、Fake-IP lease、stream bridge、socket policy 等已有组件继续保留。
@@ -159,6 +161,25 @@ M3 可在该模型上继续集成；加密 DNS URI、Fake-IP 答复、TUN/设备
 | 微基准 `solaris_route_bench`（`-O2`，非 CTest） | 10→100,000 规则未命中延迟保持 O(1)：域名 ~52–170 ns/op（N=100k 为 154.1 ns/op），CIDR ~3.1–11.9 ns/op（N=100k 为 3.5 ns/op） |
 
 未验证：Linux/Windows 与远端 CI；TSan 未重跑。
+
+### CFG-07 入站模块化（2026-12-10）
+
+`src/contracts/inbound/module.h` 定义 5 成员描述符、窄编译上下文、owner services 与 4 个实例 ops。`http`、`socks5`、`mixed` 共用 `SOLARIS_ENABLE_PROXY_INBOUND`，`dns` 使用 `SOLARIS_ENABLE_DNS_LISTENER` 独立裁剪；描述符均由 `modules/builtin.json` 生成并经符号审计。`[Listener]` 是唯一入口，旧快捷字段报 `SOLARIS_ENOTSUP`，SDK 返回类型名而非协议枚举。
+
+核心继续管理物理 slot、成对绑定回滚、owner、入口覆盖和接纳 lease。认证、UDP 中继缺省和 DNS 自引用由各模块编译或 prepare 校验。TUN 未接线。
+
+本机验证（macOS arm64，AppleClang 21）：
+
+| 构建/检查 | 结果 |
+| --- | --- |
+| Debug 共享库 / 静态库 | 各 111/111，含 `config_host_contract`、`installed_consumer`、`dns_listener_contract`、`config_slots_contract`、代理与 WebSocket 回归 |
+| Release 共享库；MinGW GCC Windows 库交叉编译 | 均完成构建；Windows 产物未运行 |
+| `SOLARIS_SANITIZER=address` | 串行全套 111/111，无 sanitizer 报告；并行运行有一次 `dns_dot_contract` 间歇失败，单项复测也通过 |
+| CI 静态裁剪矩阵：关闭代理入站 / 关闭 DNS 监听 / 两者关闭 | 58/58、70/70、57/57，含裁剪类型拒绝、仍启用的监听行为、安装消费与符号审计 |
+| CI 静态裁剪矩阵：关 DIRECT / 关 REJECT / 两者关闭 | 51/51、55/55、51/51 |
+| 源码审计 | `src/config`、`src/runtime/config`、`src/api` 不含入站类型词或旧监听枚举；`listeners.c` 442 → 335 行，`compile.c` 的监听/认证编译段 185 → 128 行 |
+
+未验证：远端 CI、MSVC、Linux 运行与 TSan。
 
 ### 2.2 独立行为契约与验收来源
 
@@ -1064,7 +1085,7 @@ DNS 测试 worker 不另建一套 operation 表，Fake-IP 不自行重建 TUN，
 M3-01 的 DNS 角色通过 `config_dns_roles_contract` 从文件编译、prepare/commit 到真实代理流量验收。`installed_consumer` 对搬迁后的安装包独立构建 C 宿主并执行同一用例。
 本批覆盖 Host 别名、UDP/TCP DNS、CIDR 路由解析、Direct 和代理服务器的独立上游、NXDOMAIN、拒绝候选后旧解析服务继续可用，以及成功 reload 后同名查询与旧流保活。macOS arm64 本地共享构建相关 5 项、静态构建相关 3 项和 ASan/UBSan 配置用例 2 项通过。共享和静态安装消费均执行了原生文件宿主用例。
 
-本地 UDP/TCP DNS 监听已接入原生 `[DNS] listen` 与公开监听快照。验收入口 `dns_listener_contract` 和 `installed_consumer` 覆盖 UDP/TCP 同端口、候选接纳隔离、绑定失败回滚、EDNS/TC、TCP 流水、跨连接取消，以及热更新和停启排空。`config_slots_contract` 覆盖成对绑定期间的逐点分配失败与端口回收。
+本地 UDP/TCP DNS 监听通过原生 `[Listener]` 的 `dns` 类型与公开监听快照接入（语法由 CFG-07 更新）。验收入口 `dns_listener_contract` 和 `installed_consumer` 覆盖 UDP/TCP 同端口、候选接纳隔离、绑定失败回滚、EDNS/TC、TCP 流水、跨连接取消，以及热更新和停启排空。`config_slots_contract` 覆盖成对绑定期间的逐点分配失败与端口回收。
 
 域名策略、RCODE 失败转移与 DNS 上游出口（M3-01d、M3-02d 的依赖环部分，M3-D04）已接入原生 `[DNS Policy]`、`failover-rcodes` 与上游 URI 的 `egress` 参数，规范见 [§1.7](CONFIGURATION_AND_SDK.md#17-dnsdns-policy-与-host)。
 策略只作用于客户端查询、路由目的与 Direct 目的，按别名改写后的查询名首条命中，缓存按策略/上游集合分开；代理服务器与 bootstrap 角色只用各自列表。

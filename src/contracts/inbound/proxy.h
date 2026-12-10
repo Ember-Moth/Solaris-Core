@@ -1,27 +1,11 @@
 #ifndef SOLARIS_PROXY_INBOUND_H
 #define SOLARIS_PROXY_INBOUND_H
 #include "contracts/flow/plan.h"
-#include "contracts/policy/route.h"
+#include "contracts/inbound/module.h"
 #include "runtime/executor/executor.h"
 
 typedef struct solaris_proxy_inbound solaris_proxy_inbound_t;
-typedef struct solaris_tracker solaris_tracker_t;
-typedef struct solaris_proxy_context {
-    void *context;
-    void (*retain)(void *context);
-    void (*release)(void *context);
-    uint64_t config_revision, selection_revision;
-} solaris_proxy_context_t;
 enum { SOLARIS_INBOUND_HTTP = 1, SOLARIS_INBOUND_SOCKS5 = 2, SOLARIS_INBOUND_MIXED = 3 };
-enum { SOLARIS_INBOUND_TCP = 6, SOLARIS_INBOUND_UDP = 17 };
-typedef struct solaris_inbound_request {
-    uint32_t protocol, network;
-    uint64_t inbound_id, connection_id;
-    solaris_address_t source, destination;
-    /* Authenticated user name, borrowed to callback return; never password. */
-    const uint8_t *username;
-    size_t username_length;
-} solaris_inbound_request_t;
 typedef struct solaris_proxy_inbound_snapshot {
     solaris_address_t bound;
     uint64_t accepted, rejected, authentication_failed, protocol_failed, udp_dropped;
@@ -90,7 +74,7 @@ solaris_status_t solaris_proxy_inbound_accept_with_context(solaris_proxy_inbound
                                                            const solaris_address_t *peer,
                                                            const solaris_address_t *local, solaris_stream_t *stream,
                                                            solaris_stream_callbacks_t *callbacks, void **stream_context,
-                                                           const solaris_proxy_context_t *capture);
+                                                           const solaris_inbound_admission_t *capture);
 /* Stop new TCP admission and close an owned listener, then naturally drain
  * accepted connections/associations. Does not cancel existing work. Final
  * on_close is the complete resource barrier and expires the handle. */

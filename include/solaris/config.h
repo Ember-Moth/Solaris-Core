@@ -54,23 +54,17 @@ typedef struct solaris_config_node_info {
 } solaris_config_node_info_t;
 
 typedef struct solaris_prepared_config solaris_prepared_config_t;
-enum {
-    SOLARIS_LISTENER_HTTP = 1,
-    SOLARIS_LISTENER_SOCKS5 = 2,
-    SOLARIS_LISTENER_MIXED = 3,
-    SOLARIS_LISTENER_DNS = 4
-};
 typedef struct solaris_config_listener_info {
     uint64_t id;
-    char name[128], address[256];
+    /* type is the Solaris Conf [Listener] module name. */
+    char name[128], type[32], address[256];
     uint16_t port;
     /* Configured value, host-requested value, and actual address/port above. */
     char configured_address[256], requested_address[256];
     uint16_t configured_port, requested_port;
     uint32_t binding_overridden;
-    /* SOLARIS_LISTENER_* protocol. DNS uses one listener ID and address/port
-     * for both TCP and UDP, including after a host ephemeral override. */
-    uint32_t protocol, udp_enabled, authentication_required;
+    /* UDP is available either on this endpoint or through a relay association. */
+    uint32_t udp_enabled, authentication_required;
     /* UINT32_MAX for a compiled listener not assigned to a runtime owner. */
     uint32_t worker_id;
 } solaris_config_listener_info_t;

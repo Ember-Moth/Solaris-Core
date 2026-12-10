@@ -290,19 +290,20 @@ def websocket_reload(runtime, ports):
 
 
 def disabled_listeners(runtime, tcp):
-    conf = '[General]\nconfig-version=1\nmode=direct\nhttp-listen=127.0.0.1:18080\nsocks-listen=127.0.0.1:18081\nmixed-listen=127.0.0.1:18082\n[Rule]\nFINAL,DIRECT\n'
+    conf = ('[General]\nconfig-version=1\nmode=direct\n[Listener]\nhttp=http,127.0.0.1,18080\n'
+            'socks=socks5,127.0.0.1,18081\nmixed=mixed,127.0.0.1,18082\n[Rule]\nFINAL,DIRECT\n')
     prepared, revision = apply(runtime, conf, ephemeral=True)
     ports = by_name(prepared)
     assert set(ports) == {'http', 'socks', 'mixed'} and all(item['port'] for item in ports.values())
     streams = [http_tunnel(ports[name]['port'], tcp) for name in ('http', 'mixed')]
     from runtime_proxy import socks_tcp
     streams.append(socks_tcp(ports['socks']['port'], tcp))
-    prepared, removed = apply(runtime, '[General]\nconfig-version=1\nmode=direct\nhttp-listen=off\nsocks-listen=off\nmixed-listen=off\n[Rule]\nFINAL,DIRECT\n')
+    prepared, removed = apply(runtime, '[General]\nconfig-version=1\nmode=direct\n[Rule]\nFINAL,DIRECT\n')
     assert removed > revision and not prepared['listeners'] and not runtime.command('Q')['listeners']
     for info in ports.values(): no_admission(info['port'])
     for stream in streams:
         assert_echo(stream, b'disabled-listener-removes-only-new-admission'); stream.close()
-    print('SDK L01: HTTP/SOCKS/mixed -> off removes listeners without ephemeral substitutes or killing old streams', flush=True)
+    print('SDK L01: removing HTTP/SOCKS/mixed records leaves no ephemeral substitutes and preserves old streams', flush=True)
 
 
 def test(binary, without_socks=False):

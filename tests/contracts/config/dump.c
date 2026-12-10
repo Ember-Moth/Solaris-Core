@@ -108,17 +108,19 @@ static void dump_listeners(const solaris_config_t *config) {
         fputs("{\"name\":", stdout);
         string(l->name);
         fputs(",\"type\":", stdout);
-        string(l->protocol == 1 ? "http" : l->protocol == 2 ? "socks" : "mixed");
+        string(l->module->name);
         fputs(",\"address\":", stdout);
         string(endpoint);
-        printf(",\"udp\":%s,\"auth\":[", l->udp ? "true" : "false");
-        for (size_t j = 0; j < l->auth_count; ++j) {
+        const solaris_inbound_auth_t *auth = l->info.auth;
+        int udp = l->info.udp_relay || (l->module->transports & SOLARIS_INBOUND_DATAGRAM);
+        printf(",\"udp\":%s,\"auth\":[", udp ? "true" : "false");
+        for (size_t j = 0; auth && j < auth->count; ++j) {
             if (j)
                 putchar(',');
             fputs("{\"username\":", stdout);
-            string(l->auth[j].username);
+            string(auth->users[j].username);
             fputs(",\"password\":", stdout);
-            string(l->auth[j].password);
+            string(auth->users[j].password);
             putchar('}');
         }
         fputs("]}", stdout);

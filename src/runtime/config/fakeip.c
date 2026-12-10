@@ -43,7 +43,6 @@ void solaris_config_fakeip_wire_dns(solaris_config_manager_t *manager, const sol
     options->fakeip_filter = config->fakeip_filter;
     options->fakeip_filter_count = config->fakeip_filter_count;
 }
-#if SOLARIS_HAS_PROXY_INBOUND
 typedef struct fakeip_restore {
     solaris_config_manager_t *manager;
     solaris_executor_t *owner;
@@ -155,7 +154,6 @@ void solaris_config_fakeip_wire_route(solaris_config_manager_t *manager, solaris
         out->cancel_restore = fakeip_cancel_hook;
     }
 }
-#endif
 static solaris_status_t fakeip_create_pool(solaris_config_manager_t *manager, solaris_executor_t *owner,
                                            const solaris_config_dns_t *dns, solaris_error_t *error)
 {

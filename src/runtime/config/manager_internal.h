@@ -11,10 +11,9 @@
 #include "contracts/runtime/network.h"
 #include "contracts/config/dns.h"
 #include "contracts/dns/fakeip.h"
-#include "dns/listener/listener.h"
 #include "observe/log/service.h"
 #include "runtime/engine/internal.h"
-#include "contracts/inbound/proxy.h"
+#include "contracts/inbound/module.h"
 #include <stdatomic.h>
 #include <uv.h>
 
@@ -72,12 +71,10 @@ struct solaris_prepared_config {
 };
 
 struct solaris_config_binding {
-    solaris_config_bundle_t *bundle;
     const solaris_config_listener_t *definition;
     solaris_config_slot_key_t key;
-    solaris_config_slot_t *slot;          /* owner-only */
-    solaris_proxy_inbound_t *inbound;     /* owner-only */
-    solaris_dns_listener_t *dns_listener; /* owner-only */
+    solaris_config_slot_t *slot;         /* owner-only */
+    solaris_inbound_instance_t instance; /* owner-only */
     uint32_t owner_index;
     uint64_t slot_id, auth_revision;
 };
@@ -212,10 +209,8 @@ void solaris_config_admission_retain_hook(void *context);
 void solaris_config_admission_release_hook(void *context);
 solaris_status_t solaris_config_capture_current(solaris_config_manager_t *manager, uint64_t expected,
                                                 solaris_config_admission_t **out);
-#if SOLARIS_HAS_PROXY_INBOUND
 solaris_status_t solaris_config_route(void *context, solaris_executor_t *owner,
                                       const solaris_inbound_request_t *request, solaris_route_options_t *out);
-#endif
 
 /* Listener binding, overrides and slot dispatch (listeners.c) */
 solaris_status_t solaris_config_parse_overrides(solaris_config_request_t *request,
@@ -248,8 +243,6 @@ void solaris_config_fakeip_stop_owner(solaris_config_manager_t *manager, solaris
 void solaris_config_fakeip_destroy(solaris_config_manager_t *manager);
 void solaris_config_fakeip_wire_dns(solaris_config_manager_t *manager, const solaris_config_dns_t *config,
                                     solaris_dns_resolver_view_options_t *options);
-#if SOLARIS_HAS_PROXY_INBOUND
 void solaris_config_fakeip_wire_route(solaris_config_manager_t *manager, solaris_route_options_t *out);
-#endif
 
 #endif

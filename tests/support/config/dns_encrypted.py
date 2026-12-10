@@ -224,7 +224,7 @@ def test(binary, doh_peer):
         relay_port, forwarded = stack.enter_context(proxy_endpoint((dot.port,) + ((doh.port,) if doh else ())))
         origin = EchoPeer()
         stack.callback(origin.socket.close)
-        profile = ("[General]\nconfig-version=1\nsocks-listen=127.0.0.1:7891\n"
+        profile = ("[General]\nconfig-version=1\n[Listener]\nsocks=socks5,127.0.0.1,7891\n"
                    f"[Proxy]\nForward = socks5, 127.0.0.1, {relay_port}\n"
                    f"[DNS]\nenabled=true\nuse-system-hosts=false\nupstream=tcp://127.0.0.1:{plain.port}\n"
                    "[DNS Policy]\n"
@@ -284,7 +284,7 @@ def test(binary, doh_peer):
 
         if doh:
             # DoH over HTTP/2 through the DNS listener and proxied traffic.
-            listening = profile.replace('[DNS]\n', '[DNS]\nlisten=127.0.0.1:5300\n').replace('[Rule]\n', (
+            listening = profile.replace('[Listener]\n', '[Listener]\ndns=dns,127.0.0.1,5300\n').replace('[Rule]\n', (
                 f"DOMAIN-SUFFIX,doh.test,https://127.0.0.1:{doh.port}/dns-query?server-name=dns.test\n"
                 f"DOMAIN-SUFFIX,get.test,https://127.0.0.1:{doh.port}/custom?server-name=dns.test&method=get\n"
                 f"DOMAIN-SUFFIX,hop.test,https://127.0.0.1:{doh.port}?server-name=dns.test&egress=Forward\n"

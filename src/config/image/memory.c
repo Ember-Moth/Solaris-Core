@@ -98,6 +98,8 @@ void solaris_config_release(solaris_config_t *c)
         solaris_route_table_destroy(c->route_table);
         for (size_t i = 0; i < c->snapshot.node_count; ++i)
             solaris_module_config_release(c->nodes[i].module);
+        for (size_t i = 0; i < c->snapshot.listener_count; ++i)
+            c->listeners[i].module->free_config(c->listeners[i].config);
         cfg_arena_clear(&c->arena);
         solaris_memory_free(c);
     }

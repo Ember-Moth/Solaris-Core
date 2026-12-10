@@ -112,10 +112,11 @@ class BrokenUpstream(Peer):
             assert self.tcp_queries == 2, self.tcp_queries
 
 
-def profile(upstream, listen, local='127.0.0.1', transport='udp'):
+def profile(upstream, listen=None, local='127.0.0.1', transport='udp'):
+    listener = f'[Listener]\ndns=dns,{listen[0]},{listen[1]}\n' if listen else ''
     return (f'[General]\nconfig-version=1\nmode=direct\n[DNS]\nenabled=true\nipv6=true\n'
-            f'use-system-hosts=false\nupstream={transport}://127.0.0.1:{upstream}\nlisten={listen}\n'
-            f'[Host]\nlocal.test = {local}\n')
+            f'use-system-hosts=false\nupstream={transport}://127.0.0.1:{upstream}\n'
+            f'[Host]\nlocal.test = {local}\n{listener}')
 
 
 def question(name, qtype=1):
@@ -234,7 +235,7 @@ def inactive(client, endpoint):
 
 def dns_info(snapshot):
     value, = snapshot['listeners']
-    assert value['name'] == 'dns' and value['protocol'] == 4 and value['udp'] == 1
+    assert value['name'] == 'dns' and value['type'] == 'dns' and value['udp'] == 1
     assert value['auth'] == 0 and value['id'] and value['port'] and 0 <= value['worker'] < 2
     return value
 
@@ -251,7 +252,7 @@ def bind_failure(runtime, upstream, block_udp):
             udp.close()
             free_kind = socket.SOCK_DGRAM
         revision = runtime.command('Q')['revision']
-        result = runtime.prepare(12, profile(upstream, f'127.0.0.1:{port}'), expected=None)
+        result = runtime.prepare(12, profile(upstream, ('127.0.0.1', port)), expected=None)
         assert result['status'] != 0 and result['listeners'] == [], result
         assert runtime.command('Q')['revision'] == revision
         # Failed prepare must drain the other half of this pair by its callback.
@@ -268,7 +269,7 @@ def test(binary):
         stack.callback(runtime.abort)
         udp = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         udp.settimeout(3)
-        initial = runtime.prepare(0, profile(upstream.port, '127.0.0.1:5353'), ephemeral=True)
+        initial = runtime.prepare(0, profile(upstream.port, ('127.0.0.1', 5353)), ephemeral=True)
         bound = dns_info(initial)
         endpoint = (bound['address'], bound['port'])
         assert endpoint[0] == '127.0.0.1' and bound['configured_port'] == 5353
@@ -282,9 +283,7 @@ def test(binary):
         check(udp_query(udp, endpoint, 1, 'local.test'), 1, 'local.test', ['127.0.0.1'])
         # The file itself is valid. Reusing the active ephemeral socket makes
         # the candidate's configured client upstream its own effective endpoint.
-        bad_conf = profile(endpoint[1], '127.0.0.1:5354')
-        if endpoint[1] == 5354:
-            bad_conf = profile(endpoint[1], '127.0.0.1:5355')
+        bad_conf = profile(endpoint[1], ('127.0.0.1', 5354 if endpoint[1] != 5354 else 5355))
         rejected = runtime.prepare(12, bad_conf, ephemeral=True, expected=-1)
         assert rejected['listeners'] == [] and runtime.command('Q')['revision'] == revision
         check(udp_query(udp, endpoint, 99, 'local.test'), 99, 'local.test', ['127.0.0.1'])
@@ -369,8 +368,7 @@ def test(binary):
             check(udp_query(udp, endpoint, 10, 'local.test'), 10, 'local.test', ['127.0.0.1'])
             check(tcp_query(old, 11, 'local.test'), 11, 'local.test', ['127.0.0.1'])
 
-        fixed = f'127.0.0.1:{endpoint[1]}'
-        fresh = dns_info(runtime.prepare(1, profile(upstream.port, fixed, '127.0.0.2')))
+        fresh = dns_info(runtime.prepare(1, profile(upstream.port, endpoint, '127.0.0.2')))
         assert fresh['id'] == bound['id'] and fresh['port'] == bound['port']
         assert fresh['configured_port'] == fresh['requested_port'] == fresh['port'] and not fresh['overridden']
         check(udp_query(udp, endpoint, 12, 'local.test'), 12, 'local.test', ['127.0.0.1'])
@@ -390,7 +388,7 @@ def test(binary):
         with socket.create_connection(endpoint, timeout=3) as current:
             check(tcp_query(current, 14, 'local.test'), 14, 'local.test', ['127.0.0.2'])
         check(tcp_query(old, 15, 'local.test'), 15, 'local.test', ['127.0.0.1'])
-        assert runtime.prepare(2, profile(upstream.port, 'off'))['listeners'] == []
+        assert runtime.prepare(2, profile(upstream.port))['listeners'] == []
         runtime.commit(2)
         runtime.command('R', bytes([2]))
         assert runtime.command('Q')['listeners'] == []
@@ -400,7 +398,7 @@ def test(binary):
 
         # The upstream accepts a connection and returns a malformed DNS frame.
         failed_upstream = stack.enter_context(BrokenUpstream())
-        failed_conf = profile(failed_upstream.port, '127.0.0.1:5353', transport='tcp')
+        failed_conf = profile(failed_upstream.port, ('127.0.0.1', 5353), transport='tcp')
         port4 = dns_info(runtime.prepare(5, failed_conf, ephemeral=True))['port']
         runtime.commit(5)
         runtime.command('R', bytes([5]))
@@ -410,7 +408,7 @@ def test(binary):
 
         # Stop with two unanswered upstream requests, then reuse the exact old
         # port on a new generation. A delayed old response must not reach it.
-        fresh = dns_info(runtime.prepare(3, profile(upstream.port, '[::1]:5353'), ephemeral=True))
+        fresh = dns_info(runtime.prepare(3, profile(upstream.port, ('::1', 5353)), ephemeral=True))
         runtime.commit(3)
         runtime.command('R', bytes([3]))
         endpoint6 = ('::1', fresh['port'])
@@ -428,7 +426,7 @@ def test(binary):
             assert runtime.command('Q')['listeners'] == []
             closed(pending)
         runtime.command('N')
-        restarted = dns_info(runtime.prepare(4, profile(upstream.port, f'[::1]:{fresh["port"]}')))
+        restarted = dns_info(runtime.prepare(4, profile(upstream.port, endpoint6)))
         assert restarted['port'] == endpoint6[1]
         runtime.commit(4)
         for name in ('pending-tcp.test', 'pending-udp.test'):

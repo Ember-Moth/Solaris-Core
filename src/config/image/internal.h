@@ -76,7 +76,7 @@ solaris_config_sink_t cfg_sink(cfg_context_t *c, cfg_sink_t *state, const char *
 cfg_node_t *cfg_conf_parse(cfg_context_t *c, const void *bytes, size_t length);
 void cfg_image_compile(cfg_context_t *c, cfg_node_t *root);
 void cfg_dns_compile(cfg_context_t *c, cfg_node_t *root);
-void cfg_add_dns_listener(cfg_context_t *c, cfg_node_t *location, const char *text);
+void cfg_dns_validate_fakeip(cfg_context_t *c, cfg_node_t *root);
 cfg_node_t *cfg_field(cfg_node_t *map, const char *name);
 int cfg_is_null(const cfg_node_t *node);
 const char *cfg_text(cfg_context_t *c, cfg_node_t *map, const char *key, const char *path, int required, size_t limit,

@@ -96,10 +96,10 @@ static void quote(const char *text)
 }
 static void listener(const solaris_config_listener_info_t *info)
 {
-    printf("{\"id\":%llu,\"port\":%u,\"worker\":%u,\"protocol\":%u,\"udp\":%u,"
-           "\"auth\":%u,\"name\":",
-           (unsigned long long)info->id, info->port, info->worker_id, info->protocol, info->udp_enabled,
-           info->authentication_required);
+    printf("{\"id\":%llu,\"port\":%u,\"worker\":%u,\"udp\":%u,\"auth\":%u,\"type\":",
+           (unsigned long long)info->id, info->port, info->worker_id, info->udp_enabled, info->authentication_required);
+    quote(info->type);
+    printf(",\"name\":");
     quote(info->name);
     printf(",\"address\":");
     quote(info->address);

@@ -23,9 +23,9 @@ static const char sample[] =
 #if SOLARIS_HAS_PROXY_INBOUND
 static const char listener_sample[] =
     GENERAL "mode = direct\nauthentication = Local\n"
-            "http-listen = 127.0.0.1:7890\nsocks-listen = [::1]:7891\nmixed-listen = off\n"
             "[Authentication]\nLocal = user=pass, \"user:two\"=\"p,a=ss\\\"\\\\#; //\"\nPrivate = client=synthetic\n"
-            "[Listener]\nprivate = socks5, 127.0.0.2, 1080, authentication=Private, udp-relay=false\n"
+            "[Listener]\nhttp = http, 127.0.0.1, 7890\nsocks = socks5, ::1, 7891\n"
+            "private = socks5, 127.0.0.2, 1080, authentication=Private, udp-relay=false\n"
             "public = mixed, 127.0.0.3, 1081, authentication=\"\"\n";
 #endif
 static solaris_config_t *valid(const char *text) {
@@ -294,28 +294,58 @@ static void protocols(void) {
     expect_node_error("p = anytls, x, 443", NULL, "Proxy[0].password", SOLARIS_EINVAL);
 #endif
 }
+static void listener_error(const char *record, const char *token, const char *path, solaris_status_t expected,
+                            const char *message) {
+    char input[256];
+    const int length = snprintf(input, sizeof(input), DIRECT "[Listener]\n%s\n", record);
+    CHECK(length > 0 && (size_t)length < sizeof(input));
+    solaris_config_t *image = NULL;
+    solaris_diagnostics_t *diagnostics = NULL;
+    CHECK(solaris_config_compile_bytes(input, (size_t)length, NULL, &image, &diagnostics, NULL) == expected);
+    CHECK(!image && solaris_diagnostics_count(diagnostics) == 1);
+    solaris_config_diagnostic_t info;
+    CHECK(solaris_diagnostics_get(diagnostics, 0, &info) == SOLARIS_OK && info.status == expected);
+    const char *position = strstr(record, token);
+    CHECK(position && info.line == 5 && info.column == (uint32_t)(position - record + 1));
+    CHECK(!strcmp(info.path, path) && !strcmp(info.message, message));
+    solaris_diagnostics_release(diagnostics);
+}
 static void listeners(void) {
+    invalid(DIRECT "http-listen = off\n", SOLARIS_ENOTSUP);
+    invalid(DIRECT "socks-listen = off\n", SOLARIS_ENOTSUP);
+    invalid(DIRECT "mixed-listen = off\n", SOLARIS_ENOTSUP);
+    listener_error("x = not-a-kind, 127.0.0.1, 1", "not-a-kind", "Listener[0]", SOLARIS_ENOTSUP,
+                   "unknown or disabled in this build");
+    invalid(DIRECT "authentication=missing\n", SOLARIS_EINVAL);
+    invalid(DIRECT "[Authentication]\np = u=a,u=b\n", SOLARIS_EINVAL);
 #if SOLARIS_HAS_PROXY_INBOUND
     solaris_config_t *c = valid(listener_sample);
     size_t count;
     const solaris_config_listener_t *items = solaris_config_listeners(c, &count);
-    CHECK(count == 4 && items[0].auth_count == 2 && items[1].auth_count == 2 && items[2].auth_count == 1 &&
-          !items[3].auth_count);
-    CHECK(items[0].protocol == 1 && !items[0].udp && items[1].listen.family == SOLARIS_ADDRESS_IPV6 && items[1].udp);
-    CHECK(!items[2].udp && !strcmp(items[2].auth[0].username, "client") &&
-          !strcmp(items[0].auth[1].username, "user:two"));
-    CHECK(!strcmp(items[0].auth[1].password, "p,a=ss\"\\#; //"));
+    CHECK(count == 4 && items[0].info.auth->count == 2 && items[1].info.auth->count == 2 &&
+          items[2].info.auth->count == 1 && !items[3].info.auth);
+    CHECK(!strcmp(items[0].module->name, "http") && !items[0].info.udp_relay);
+    CHECK(items[1].listen.family == SOLARIS_ADDRESS_IPV6 && items[1].info.udp_relay && items[3].info.udp_relay);
+    CHECK(!items[2].info.udp_relay && !strcmp(items[2].info.auth->users[0].username, "client") &&
+          !strcmp(items[0].info.auth->users[1].username, "user:two"));
+    CHECK(!strcmp(items[0].info.auth->users[1].password, "p,a=ss\"\\#; //"));
+    solaris_config_listener_info_t info;
+    CHECK(solaris_config_get_listener(c, 1, &info) == SOLARIS_OK && !strcmp(info.type, "socks5") &&
+          info.udp_enabled && info.authentication_required);
     solaris_config_release(c);
-    invalid(DIRECT "http-listen = 127.0.0.1:7890\nsocks-listen = 127.0.0.1:7890\n", SOLARIS_EINVAL);
-    invalid(DIRECT "http-listen = localhost:7890\n", SOLARIS_EINVAL);
-    invalid(DIRECT "http-listen = 127.0.0.1:0\n", SOLARIS_EINVAL);
+    invalid(DIRECT "[Listener]\nx = http, 127.0.0.1, 7890\ny = socks5, 127.0.0.1, 7890\n", SOLARIS_EINVAL);
+    invalid(DIRECT "[Listener]\nx = http, localhost, 7890\n", SOLARIS_EINVAL);
+    invalid(DIRECT "[Listener]\nx = http, 127.0.0.1, 0\n", SOLARIS_EINVAL);
+    invalid(DIRECT "[Listener]\nx = http, listen=127.0.0.1, port=7890\n", SOLARIS_EINVAL);
     invalid(DIRECT "[Listener]\nx = http, 127.0.0.1, 1, udp-relay=false\n", SOLARIS_ENOTSUP);
     invalid(DIRECT "[Listener]\nx = socks5, 127.0.0.1, 0\n", SOLARIS_EINVAL);
-    invalid(DIRECT "[Listener]\nx = socks5, 127.0.0.1, 1, authentication=missing\n", SOLARIS_EINVAL);
-    invalid(DIRECT "authentication=missing\n", SOLARIS_EINVAL);
-    invalid(DIRECT "[Authentication]\np = u=a,u=b\n", SOLARIS_EINVAL);
+    listener_error("x = socks5, 127.0.0.1, 1, authentication=missing", "missing", "Listener[0].authentication",
+                   SOLARIS_EINVAL, "unknown authentication profile");
 #else
-    invalid(DIRECT "http-listen = 127.0.0.1:7890\n", SOLARIS_ENOTSUP);
+    listener_error("x = http, 127.0.0.1, 7890", "http", "Listener[0]", SOLARIS_ENOTSUP,
+                   "unknown or disabled in this build");
+    invalid(DIRECT "[Listener]\nx = socks5, 127.0.0.1, 7890\n", SOLARIS_ENOTSUP);
+    invalid(DIRECT "[Listener]\nx = mixed, 127.0.0.1, 7890\n", SOLARIS_ENOTSUP);
 #endif
 }
 typedef struct allocation {

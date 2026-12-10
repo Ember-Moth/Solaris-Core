@@ -160,16 +160,13 @@ static void fixture_destroy(fixture_t *f)
 }
 static solaris_config_t *compile(uint16_t port)
 {
-    char binding[64];
-    if (port) (void)snprintf(binding, sizeof(binding), "127.0.0.1:%u", port);
-    else (void)snprintf(binding, sizeof(binding), "off");
     char conf[512]; int size = snprintf(conf, sizeof(conf), "[General]\n"
     "config-version = 1\n"
     "mode = direct\n"
-    "mixed-listen = \"%s\"\n"
-    "\n"
+    "[Listener]\n"
+    "mixed = mixed, 127.0.0.1, %u\n"
     "[Rule]\n"
-    "FINAL,DIRECT\n", binding);
+    "FINAL,DIRECT\n", (unsigned)port);
     solaris_config_t *image; solaris_diagnostics_t *diagnostics = NULL; solaris_error_t error;
     CHECK(solaris_config_compile_bytes(conf, (size_t)size, NULL, &image, &diagnostics, &error) == SOLARIS_OK);
     solaris_diagnostics_release(diagnostics); memset(conf, 0xff, sizeof(conf)); return image;

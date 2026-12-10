@@ -154,9 +154,11 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         add_executable(solaris_runtime_proxy_tests tests/sdk/runtime_proxy.c)
         solaris_configure_target(solaris_runtime_proxy_tests)
         target_link_libraries(solaris_runtime_proxy_tests PRIVATE Solaris::core)
-        add_test(NAME dns_listener_contract COMMAND "${Python3_EXECUTABLE}"
-            "${PROJECT_SOURCE_DIR}/tests/support/config/dns_listener.py" "$<TARGET_FILE:solaris_runtime_proxy_tests>")
-        set_tests_properties(dns_listener_contract PROPERTIES TIMEOUT 120 LABELS "m3;M3-D01;M3-D02;M3-L03")
+        if(SOLARIS_ENABLE_DNS_LISTENER)
+            add_test(NAME dns_listener_contract COMMAND "${Python3_EXECUTABLE}"
+                "${PROJECT_SOURCE_DIR}/tests/support/config/dns_listener.py" "$<TARGET_FILE:solaris_runtime_proxy_tests>")
+            set_tests_properties(dns_listener_contract PROPERTIES TIMEOUT 120 LABELS "m3;M3-D01;M3-D02;M3-L03")
+        endif()
         add_executable(solaris_config_dns_tests tests/contracts/config/dns.c)
         solaris_configure_target(solaris_config_dns_tests)
         target_include_directories(solaris_config_dns_tests PRIVATE src tests "${PROJECT_BINARY_DIR}/generated")
@@ -492,14 +494,16 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
                                 "$<TARGET_FILE:solaris_config_host>" ${dns_roles_args})
                             set_tests_properties(config_dns_roles_contract PROPERTIES TIMEOUT 90 LABELS "m3;M3-D04")
                         endif()
-                        add_test(NAME config_dns_fakeip_contract COMMAND "${Python3_EXECUTABLE}"
-                            "${PROJECT_SOURCE_DIR}/tests/support/config/dns_fakeip.py"
-                            "$<TARGET_FILE:solaris_config_host>")
-                        set_tests_properties(config_dns_fakeip_contract PROPERTIES TIMEOUT 120
-                            LABELS "m3;M3-F01;M3-F02;M3-F03")
+                        if(SOLARIS_ENABLE_DNS_LISTENER)
+                            add_test(NAME config_dns_fakeip_contract COMMAND "${Python3_EXECUTABLE}"
+                                "${PROJECT_SOURCE_DIR}/tests/support/config/dns_fakeip.py"
+                                "$<TARGET_FILE:solaris_config_host>")
+                            set_tests_properties(config_dns_fakeip_contract PROPERTIES TIMEOUT 120
+                                LABELS "m3;M3-F01;M3-F02;M3-F03")
+                        endif()
                         if("dns_dot" IN_LIST solaris_enabled_modules AND SOLARIS_ENABLE_SOCKS5)
                             set(dns_encrypted_args)
-                            if(TARGET solaris_dns_doh_peer)
+                            if(SOLARIS_ENABLE_DNS_LISTENER AND TARGET solaris_dns_doh_peer)
                                 list(APPEND dns_encrypted_args --doh-peer "${solaris_doh_peer}")
                             endif()
                             add_test(NAME config_dns_encrypted_contract COMMAND "${Python3_EXECUTABLE}"
@@ -684,7 +688,7 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         else()
             set(solaris_peer "${SOLARIS_REFERENCE_PEER}")
         endif()
-        if(TARGET solaris_runtime_proxy_tests AND SOLARIS_ENABLE_VLESS AND
+        if(TARGET solaris_runtime_proxy_tests AND SOLARIS_ENABLE_PROXY_INBOUND AND SOLARIS_ENABLE_VLESS AND
            SOLARIS_ENABLE_SHADOWSOCKS AND SOLARIS_ENABLE_ANYTLS AND SOLARIS_ENABLE_SOCKS5)
             add_test(NAME runtime_protocol_contract COMMAND "${Python3_EXECUTABLE}"
                 "${PROJECT_SOURCE_DIR}/tests/support/config/runtime_protocol.py"
@@ -862,7 +866,8 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
             set_tests_properties(shadowsocks_interop_contract PROPERTIES TIMEOUT 120)
         endif()
     endif()
-    if(TARGET solaris_runtime_proxy_tests AND SOLARIS_ENABLE_VLESS AND SOLARIS_ENABLE_SHADOWSOCKS AND SOLARIS_ENABLE_TLS)
+    if(TARGET solaris_runtime_proxy_tests AND SOLARIS_ENABLE_PROXY_INBOUND AND SOLARIS_ENABLE_VLESS AND
+       SOLARIS_ENABLE_SHADOWSOCKS AND SOLARIS_ENABLE_TLS)
         add_test(NAME runtime_advanced_contract COMMAND "${Python3_EXECUTABLE}"
             "${PROJECT_SOURCE_DIR}/tests/support/config/runtime_advanced.py" "$<TARGET_FILE:solaris_runtime_proxy_tests>"
             --xray "${solaris_xray_peer}" --xray-version "${solaris_xray_version}"
@@ -927,7 +932,7 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
             --nm "${CMAKE_NM}" --linker "${CMAKE_LINKER}")
     endif()
     set(solaris_consumer_extra)
-    if(SOLARIS_ENABLE_DIRECT AND SOLARIS_ENABLE_BLOCK)
+    if(SOLARIS_ENABLE_DNS_LISTENER AND SOLARIS_ENABLE_DIRECT AND SOLARIS_ENABLE_BLOCK)
         list(APPEND solaris_consumer_extra --dns-listener)
     endif()
     if(SOLARIS_ENABLE_PROXY_INBOUND AND SOLARIS_ENABLE_DIRECT AND SOLARIS_ENABLE_BLOCK)

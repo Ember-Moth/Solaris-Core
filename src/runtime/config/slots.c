@@ -1,5 +1,6 @@
 #include "runtime/config/slots.h"
 #include "transport/socket/socket.h"
+#include "transport/socket/tcp.h"
 #include <assert.h>
 #include <string.h>
 #include <uv.h>
@@ -31,7 +32,7 @@ struct solaris_config_slot
 };
 static int key_valid(const solaris_config_slot_key_t *key)
 {
-    return key && key->paired_udp <= 1u &&
+    return key && key->transports && key->transports <= SOLARIS_INBOUND_PAIRED &&
            (key->address.family == SOLARIS_ADDRESS_IPV4 || key->address.family == SOLARIS_ADDRESS_IPV6) &&
            (key->address.port ? key->ephemeral_id == 0 : key->ephemeral_id != 0);
 }
@@ -129,7 +130,7 @@ solaris_status_t solaris_config_slots_create(solaris_budget_t *budget, solaris_c
     if (!out)
         return SOLARIS_EINVAL;
     *out = NULL;
-    if (!budget || !accept)
+    if (!budget || (!accept && !packet))
         return SOLARIS_EINVAL;
     solaris_config_slots_t *slots = solaris_memory_allocate(budget, sizeof(*slots));
     if (!slots)
@@ -167,7 +168,9 @@ static solaris_status_t acquire_once(solaris_config_slots_t *slots, solaris_exec
     if (!out)
         return SOLARIS_EINVAL;
     *out = NULL;
-    if (!slots || !owner || !bound || !key_valid(key) || (key->paired_udp && !slots->packet))
+    if (!slots || !owner || !bound || !key_valid(key) ||
+        ((key->transports & SOLARIS_INBOUND_STREAM) && !slots->accept) ||
+        ((key->transports & SOLARIS_INBOUND_DATAGRAM) && !slots->packet))
         return SOLARIS_EINVAL;
     if (!solaris_executor_is_owner(owner))
         return SOLARIS_ETHREAD;
@@ -178,7 +181,7 @@ static solaris_status_t acquire_once(solaris_config_slots_t *slots, solaris_exec
     if (slot)
     {
         solaris_status_t status = slot->closing                ? SOLARIS_EAGAIN
-                                  : slot->key.paired_udp != key->paired_udp ? SOLARIS_ENOTSUP
+                                  : slot->key.transports != key->transports ? SOLARIS_ENOTSUP
                                   : slot->scope.owner != owner ? SOLARIS_ETHREAD
                                                                : SOLARIS_OK;
         if (status == SOLARIS_OK)
@@ -235,26 +238,28 @@ static solaris_status_t acquire_once(solaris_config_slots_t *slots, solaris_exec
     slots->head = slot;
     slots->count++;
     uv_mutex_unlock(&slots->mutex);
-    solaris_dialer_options_t options;
-    solaris_dialer_options_init(&options);
-    options.pending_byte_limit = 262144;
-    options.read_chunk_size = 8192;
-    solaris_address_t actual_bound;
-    status = solaris_tcp_listener_open_scoped(owner, &slot->scope, &key->address, &options, accepted,
-                                              listener_closed, slot, &slot->listener, &actual_bound);
-    if (status != SOLARIS_OK)
-    {
-        solaris_scope_cancel(&slot->scope);
-        return status;
+    solaris_address_t actual_bound = key->address;
+    if (key->transports & SOLARIS_INBOUND_STREAM) {
+        solaris_dialer_options_t options;
+        solaris_dialer_options_init(&options);
+        options.pending_byte_limit = 262144;
+        options.read_chunk_size = 8192;
+        status = solaris_tcp_listener_open_scoped(owner, &slot->scope, &key->address, &options, accepted,
+                                                  listener_closed, slot, &slot->listener, &actual_bound);
+        if (status != SOLARIS_OK) {
+            solaris_scope_cancel(&slot->scope);
+            return status;
+        }
     }
-    if (key->paired_udp) {
+    if (key->transports & SOLARIS_INBOUND_DATAGRAM) {
         const solaris_datagram_callbacks_t callbacks = {.on_packet = packet_received, .on_close = datagram_closed};
         status = solaris_udp_listener_open_scoped(&slot->scope, &actual_bound, &callbacks, slot, &slot->datagram);
         if (status != SOLARIS_OK) {
             /* TCP selected an ephemeral port which the OS can reserve for
              * another UDP socket. Retry with a fresh pair while this scoped
              * attempt drains; keep all attempts behind the prepare fence. */
-            if (key->address.port == 0 && (status == SOLARIS_EIO || status == SOLARIS_EACCESS)) {
+            if (key->transports == SOLARIS_INBOUND_PAIRED && !key->address.port &&
+                (status == SOLARIS_EIO || status == SOLARIS_EACCESS)) {
                 uv_mutex_lock(&slots->mutex);
                 slot->abandoned = 1;
                 uv_mutex_unlock(&slots->mutex);
@@ -262,6 +267,13 @@ static solaris_status_t acquire_once(solaris_config_slots_t *slots, solaris_exec
             }
             solaris_scope_cancel(&slot->scope);
             return status;
+        }
+        if (!actual_bound.port) {
+            status = solaris_datagram_local_address(slot->datagram, &actual_bound);
+            if (status != SOLARIS_OK) {
+                solaris_scope_cancel(&slot->scope);
+                return status;
+            }
         }
     }
     slot->references = 1;

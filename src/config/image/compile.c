@@ -189,11 +189,33 @@ static solaris_config_node_t *node_add(cfg_context_t *c, uint64_t id, const char
                                    .column = column};
     return out;
 }
-/* Reserved parameters the common compiler consumes; the rest, including the
- * server and port positionals, goes to the module as strings with positions. */
-static int common_key(const char *key) {
-    const char *common[] = {"name", "type", "udp-relay", "network"};
-    return name_in(key, common, sizeof(common) / sizeof(*common));
+/* A borrowed view of the positional/parameter fields not consumed by the core. */
+static int module_view(cfg_context_t *c, cfg_node_t *map, const char *path, const char *const *common,
+                       size_t common_count, solaris_config_view_t *view) {
+    size_t count = 0;
+    for (cfg_node_t *key = map->children; key; key = key->next->next)
+        count += !name_in(key->scalar, common, common_count);
+    solaris_config_field_t *fields = count ? cfg_alloc(&c->ast, count * sizeof(*fields)) : NULL;
+    if (count && !fields) {
+        cfg_fail(c, map, path, SOLARIS_ENOMEM, "configuration memory budget exhausted");
+        return 0;
+    }
+    *view = (solaris_config_view_t){.kind = SOLARIS_CONFIG_MAP, .line = map->line, .column = map->column};
+    view->value.map.fields = fields;
+    for (cfg_node_t *key = map->children; key; key = key->next->next) {
+        cfg_node_t *value = key->next;
+        if (name_in(key->scalar, common, common_count))
+            continue;
+        fields[view->value.map.count++] = (solaris_config_field_t){
+            .name = key->scalar,
+            .line = key->line,
+            .column = key->column,
+            .value = {.kind = SOLARIS_CONFIG_STRING,
+                      .line = value->line,
+                      .column = value->column,
+                      .value.string = {value->scalar, value->length}}};
+    }
+    return 1;
 }
 static void node_compile(cfg_context_t *c, cfg_node_t *map, size_t index) {
     char path[256];
@@ -231,36 +253,16 @@ static void node_compile(cfg_context_t *c, cfg_node_t *map, size_t index) {
             cfg_fail(c, network, full, SOLARIS_ENOTSUP, "only TCP carrier is implemented");
     }
     int udp = bool_field(c, map, "udp-relay", path, module->udp_default);
-    size_t count = 0;
-    for (cfg_node_t *key = map->children; key; key = key->next->next)
-        count += !common_key(key->scalar);
-    solaris_config_field_t *fields = cfg_alloc(&c->ast, (count ? count : 1) * sizeof(*fields));
-    solaris_config_view_t *view = cfg_alloc(&c->ast, sizeof(*view));
-    if (!fields || !view) {
-        cfg_fail(c, map, path, SOLARIS_ENOMEM, "configuration memory budget exhausted");
+    const char *const common[] = {"name", "type", "udp-relay", "network"};
+    solaris_config_view_t view;
+    if (!module_view(c, map, path, common, sizeof(common) / sizeof(*common), &view))
         return;
-    }
-    *view = (solaris_config_view_t){.kind = SOLARIS_CONFIG_MAP, .line = map->line, .column = map->column};
-    view->value.map.fields = fields;
-    for (cfg_node_t *key = map->children; key; key = key->next->next) {
-        cfg_node_t *value = key->next;
-        if (common_key(key->scalar))
-            continue;
-        fields[view->value.map.count++] = (solaris_config_field_t){
-            .name = key->scalar,
-            .line = key->line,
-            .column = key->column,
-            .value = {.kind = SOLARIS_CONFIG_STRING,
-                      .line = value->line,
-                      .column = value->column,
-                      .value.string = {value->scalar, value->length}}};
-    }
     /* The node is registered even when invalid, so references to it do not
      * cascade into further diagnostics; such an image is never published. */
     solaris_config_node_t *node = node_add(c, id, name, module->name, udp, NULL, map->line, map->column);
     if (c->errors != errors)
         return;
-    node->module = module_compile(c, module, view, path, map->line, map->column);
+    node->module = module_compile(c, module, &view, path, map->line, map->column);
     node->requirements = solaris_module_config_requirements(node->module);
     if (node->module && module->address) {
         node->server = cfg_string(&c->image->arena, server->scalar, server->length);
@@ -430,26 +432,21 @@ static void rules_compile(cfg_context_t *c, cfg_node_t *rules, cfg_node_t *gener
     } else
         solaris_rule_builder_destroy(builder);
 }
-typedef struct auth_profile {
-    const char *name;
-    const solaris_config_auth_t *users;
-    size_t count;
-} auth_profile_t;
-static auth_profile_t *auth_compile(cfg_context_t *c, cfg_node_t *map, size_t *count) {
+static solaris_inbound_auth_t *auth_compile(cfg_context_t *c, cfg_node_t *map, size_t *count) {
     *count = map ? map->count / 2 : 0;
     if (!*count)
         return NULL;
-    auth_profile_t *profiles = cfg_alloc(&c->image->arena, *count * sizeof(*profiles));
+    solaris_inbound_auth_t *profiles = cfg_alloc(&c->image->arena, *count * sizeof(*profiles));
     if (!profiles) {
         cfg_fail(c, map, "Authentication", SOLARIS_ENOMEM, "configuration memory budget exhausted");
         return NULL;
     }
     size_t index = 0;
     for (cfg_node_t *key = map->children; key; key = key->next->next, ++index) {
-        auth_profile_t *profile = &profiles[index];
+        solaris_inbound_auth_t *profile = &profiles[index];
         profile->name = string_value(c, key, "Authentication.name", 127, 0);
         cfg_node_t *users = key->next;
-        solaris_config_auth_t *items = cfg_alloc(&c->image->arena, users->count / 2 * sizeof(*items));
+        solaris_inbound_user_t *items = cfg_alloc(&c->image->arena, users->count / 2 * sizeof(*items));
         if (!items) {
             cfg_fail(c, key, "Authentication", SOLARIS_ENOMEM, "configuration memory budget exhausted");
             return profiles;
@@ -458,162 +455,110 @@ static auth_profile_t *auth_compile(cfg_context_t *c, cfg_node_t *map, size_t *c
         for (cfg_node_t *user = users->children; user; user = user->next->next) {
             const char *name = string_value(c, user, "Authentication.username", 255, 0);
             const char *password = string_value(c, user->next, "Authentication.password", 255, 0);
-            items[profile->count++] = (solaris_config_auth_t){name, password};
+            items[profile->count++] = (solaris_inbound_user_t){name, password};
         }
     }
     return profiles;
 }
-static const auth_profile_t *auth_select(cfg_context_t *c, cfg_node_t *ref, const auth_profile_t *profiles,
-                                         size_t count, const auth_profile_t *fallback) {
+static const solaris_inbound_auth_t *auth_default(cfg_context_t *c, cfg_node_t *ref,
+                                                  const solaris_inbound_auth_t *profiles, size_t count) {
     if (!ref)
-        return fallback;
-    const char *name = string_value(c, ref, "authentication", 127, 1);
+        return NULL;
+    const char *name = string_value(c, ref, "General.authentication", 127, 1);
     if (!name || !*name)
         return NULL;
     for (size_t i = 0; profiles && i < count; ++i)
         if (profiles[i].name && !strcmp(profiles[i].name, name))
             return &profiles[i];
-    cfg_fail(c, ref, "authentication", SOLARIS_EINVAL, "unknown authentication profile");
+    cfg_fail(c, ref, "General.authentication", SOLARIS_EINVAL, "unknown authentication profile");
     return NULL;
 }
 static int wildcard_listener(const solaris_address_t *address) {
     static const uint8_t zero[16] = {0};
     return !memcmp(address->ip, zero, address->family == SOLARIS_ADDRESS_IPV4 ? 4 : 16);
 }
-static void add_listener(cfg_context_t *c, cfg_node_t *location, const char *path, const char *name, uint32_t protocol,
-                         const char *host, uint64_t port, int udp, const solaris_config_auth_t *auth,
-                         size_t auth_count) {
-    if (!port)
+static void listener_compile(cfg_context_t *c, cfg_node_t *map, size_t index,
+                             solaris_inbound_compile_context_t *context) {
+    char path[256];
+    (void)snprintf(path, sizeof(path), "Listener[%zu]", index);
+    const char *name = text_field(c, map, "name", path, 1, 127, 0);
+    const char *type = text_field(c, map, "type", path, 1, 31, 0);
+    if (!name || !type)
         return;
-#if !SOLARIS_HAS_PROXY_INBOUND
-    if (protocol != SOLARIS_LISTENER_DNS) {
-        cfg_fail(c, location, path, SOLARIS_ENOTSUP, "proxy inbound support is disabled in this build");
-        return;
-    }
-#endif
-    solaris_address_t address;
-    if (solaris_address_parse(host, (uint16_t)port, &address) != SOLARIS_OK ||
-        address.family == SOLARIS_ADDRESS_DOMAIN) {
-        cfg_fail(c, location, path, SOLARIS_EINVAL, "listener address must be numeric");
+    const solaris_inbound_module_t *module = solaris_inbound_module_find(type);
+    if (!module) {
+        cfg_fail(c, get(map, "type"), path, SOLARIS_ENOTSUP, "unknown or disabled in this build");
         return;
     }
-    if (protocol == SOLARIS_LISTENER_DNS && solaris_config_dns_self_upstream(c->image->dns, &address)) {
-        cfg_fail(c, location, path, SOLARIS_EINVAL, "DNS listener would forward to itself");
+    const char *host = text_field(c, map, "listen", path, 1, 255, 0);
+    uint64_t port = uint_field(c, map, "port", path, 0, 1, 65535, 1);
+    if (!host || !port)
+        return;
+    solaris_address_t *address = &context->listen;
+    if (strchr(host, '%') || solaris_address_parse(host, (uint16_t)port, address) != SOLARIS_OK ||
+        address->family == SOLARIS_ADDRESS_DOMAIN) {
+        cfg_fail(c, get(map, "listen"), path, SOLARIS_EINVAL, "listener address must be numeric and unscoped");
         return;
     }
     uint64_t id = identity(name);
     for (size_t i = 0; i < c->image->snapshot.listener_count; ++i) {
         const solaris_config_listener_t *old = &c->image->listeners[i];
         if (old->id == id) {
-            cfg_fail(c, location, path, SOLARIS_EINVAL, "duplicate listener name or identity collision");
+            cfg_fail(c, map, path, SOLARIS_EINVAL, "duplicate listener name or identity collision");
             return;
         }
-        if (solaris_address_equal(&old->listen, &address)) {
-            cfg_fail(c, location, path, SOLARIS_EINVAL, "duplicate enabled listener endpoint");
+        if (!old->module->transports || !module->transports)
+            continue;
+        if (solaris_address_equal(&old->listen, address)) {
+            cfg_fail(c, map, path, SOLARIS_EINVAL, "duplicate listener endpoint");
             return;
         }
-        if (protocol == SOLARIS_LISTENER_DNS && old->listen.family == address.family &&
-            old->listen.port == address.port && (wildcard_listener(&old->listen) || wildcard_listener(&address))) {
-            cfg_fail(c, location, path, SOLARIS_EINVAL, "DNS listener overlaps another listener's wildcard binding");
+        if (old->listen.family == address->family && old->listen.port == address->port &&
+            (wildcard_listener(&old->listen) || wildcard_listener(address))) {
+            cfg_fail(c, map, path, SOLARIS_EINVAL, "listener overlaps another listener's wildcard binding");
             return;
         }
     }
-    solaris_config_listener_t *out = &c->image->listeners[c->image->snapshot.listener_count++];
-    *out = (solaris_config_listener_t){.id = id,
-                                       .name = name,
-                                       .protocol = protocol,
-                                       .udp = (uint32_t)udp,
-                                       .listen = address,
-                                       .auth = auth,
-                                       .auth_count = auth_count};
-}
-static int endpoint(const char *text, char host[256], uint16_t *port) {
-    const char *start = text, *end = NULL, *number = NULL;
-    if (*text == '[') {
-        start = text + 1;
-        end = strchr(start, ']');
-        if (!end || end[1] != ':')
-            return 0;
-        number = end + 2;
-    } else {
-        end = strrchr(text, ':');
-        if (!end || strchr(text, ':') != end)
-            return 0;
-        number = end + 1;
-    }
-    if (!*number || end == start || (size_t)(end - start) > 255)
-        return 0;
-    cfg_node_t value = {.kind = CFG_SCALAR, .scalar = number, .length = strlen(number)};
-    int64_t parsed;
-    if (!integer_value(&value, &parsed) || parsed < 1 || parsed > 65535)
-        return 0;
-    memcpy(host, start, (size_t)(end - start));
-    host[end - start] = 0;
-    *port = (uint16_t)parsed;
-    return 1;
-}
-void cfg_add_dns_listener(cfg_context_t *c, cfg_node_t *location, const char *text) {
-    char host[256];
-    uint16_t port;
-    if (!endpoint(text, host, &port) || strchr(host, '%') || (*text == '[' && !strchr(host, ':'))) {
-        cfg_fail(c, location, "DNS.listen", SOLARIS_EINVAL,
-                 "DNS listener requires an unscoped numeric IPv4:port or [IPv6]:port in 1..65535");
+    const char *const common[] = {"name", "type", "listen", "port"};
+    solaris_config_view_t view;
+    if (!module_view(c, map, path, common, sizeof(common) / sizeof(*common), &view))
+        return;
+    cfg_sink_t state;
+    solaris_config_sink_t sink = cfg_sink(c, &state, path, map->line, map->column);
+    solaris_config_listener_t result = {.id = id, .name = name, .listen = *address, .module = module};
+    solaris_status_t rc = module->compile(&view, context, c->budget, &result.config, &result.info, &sink);
+    if (rc != SOLARIS_OK) {
+        if (!state.reported)
+            cfg_fail(c, map, path, rc, rc == SOLARIS_ENOMEM ? "configuration memory budget exhausted"
+                                                         : "invalid listener");
+        module->free_config(result.config);
         return;
     }
-    add_listener(c, location, "DNS.listen", "dns", SOLARIS_LISTENER_DNS, host, port, 1, NULL, 0);
+    c->image->listeners[c->image->snapshot.listener_count++] = result;
 }
 static void listeners_compile(cfg_context_t *c, cfg_node_t *root, cfg_node_t *general) {
+    solaris_inbound_compile_context_t context = {0};
+    context.profiles = auth_compile(c, get(root, "Authentication"), &context.profile_count);
+    context.default_auth = auth_default(c, get(general, "authentication"), context.profiles, context.profile_count);
+    if (!context.profiles)
+        context.profile_count = 0;
     cfg_node_t *listeners = get(root, "Listener");
-    size_t extra = listeners ? listeners->count : 0;
-    size_t capacity = extra + 3 + (get(get(root, "DNS"), "listen") != NULL);
-    c->image->listeners = cfg_alloc(&c->image->arena, capacity * sizeof(*c->image->listeners));
+    if (!listeners || !listeners->count)
+        return;
+    c->image->listeners = cfg_alloc(&c->image->arena, listeners->count * sizeof(*c->image->listeners));
     if (!c->image->listeners) {
-        cfg_fail(c, root, "Listener", SOLARIS_ENOMEM, "configuration memory budget exhausted");
+        cfg_fail(c, listeners, "Listener", SOLARIS_ENOMEM, "configuration memory budget exhausted");
         return;
     }
-    size_t auth_count;
-    auth_profile_t *profiles = auth_compile(c, get(root, "Authentication"), &auth_count);
-    const auth_profile_t *default_auth = auth_select(c, get(general, "authentication"), profiles, auth_count, NULL);
-    const char *keys[] = {"http-listen", "socks-listen", "mixed-listen"};
-    const char *names[] = {"http", "socks", "mixed"};
-    for (size_t i = 0; i < 3; ++i) {
-        const char *value = text_field(c, general, keys[i], "General", 0, 300, 0);
-        if (!value || !strcmp(value, "off"))
-            continue;
-        char host[256];
-        uint16_t port;
-        if (!endpoint(value, host, &port)) {
-            cfg_fail(c, get(general, keys[i]), "General.listen", SOLARIS_EINVAL,
-                     "listener requires numeric address:port in 1..65535 or off");
-            continue;
-        }
-        add_listener(c, get(general, keys[i]), "General.listen", names[i], (uint32_t)i + 1, host, port, i != 0,
-                     default_auth ? default_auth->users : NULL, default_auth ? default_auth->count : 0);
+    const solaris_config_dns_t *dns = c->image->dns;
+    if (dns && dns->enabled) {
+        const size_t role = SOLARIS_DNS_CLIENT_QUERY - 1;
+        context.client_upstreams = dns->upstreams[role];
+        context.client_upstream_count = dns->upstream_count[role];
     }
     size_t index = 0;
-    for (cfg_node_t *map = listeners ? listeners->children : NULL; map; map = map->next, ++index) {
-        char path[256];
-        (void)snprintf(path, sizeof(path), "Listener[%zu]", index);
-        const char *allowed[] = {"name", "type", "listen", "port", "udp-relay", "authentication"};
-        fields_check(c, map, path, allowed, 6);
-        const char *name = text_field(c, map, "name", path, 1, 127, 0),
-                   *type = text_field(c, map, "type", path, 1, 31, 0),
-                   *listen = text_field(c, map, "listen", path, 1, 255, 0);
-        if (!name || !type || !listen)
-            continue;
-        uint32_t protocol = !strcmp(type, "http") ? 1 : !strcmp(type, "socks5") ? 2 : !strcmp(type, "mixed") ? 3 : 0;
-        if (!protocol) {
-            cfg_fail(c, get(map, "type"), path, SOLARIS_ENOTSUP, "unsupported listener protocol");
-            continue;
-        }
-        uint64_t port = uint_field(c, map, "port", path, 0, 1, 65535, 1);
-        int udp = bool_field(c, map, "udp-relay", path, protocol != 1);
-        if (protocol == 1 && get(map, "udp-relay"))
-            cfg_fail(c, get(map, "udp-relay"), path, SOLARIS_ENOTSUP, "HTTP listener has no UDP capability");
-        const auth_profile_t *auth = auth_select(c, get(map, "authentication"), profiles, auth_count, default_auth);
-        add_listener(c, map, path, name, protocol, listen, port, udp, auth ? auth->users : NULL,
-                     auth ? auth->count : 0);
-    }
+    for (cfg_node_t *map = listeners->children; map; map = map->next)
+        listener_compile(c, map, index++, &context);
 }
 void cfg_image_compile(cfg_context_t *c, cfg_node_t *root) {
     if (!root || root->kind != CFG_MAP) {
@@ -625,7 +570,7 @@ void cfg_image_compile(cfg_context_t *c, cfg_node_t *root) {
         cfg_fail(c, root, "General", SOLARIS_EINVAL, "[General] with config-version = 1 is required");
         return;
     }
-    const char *allowed[] = {"config-version", "mode", "http-listen", "socks-listen", "mixed-listen", "authentication"};
+    const char *allowed[] = {"config-version", "mode", "authentication"};
     fields_check(c, general, "General", allowed, sizeof(allowed) / sizeof(*allowed));
     cfg_node_t *version = get(general, "config-version");
     if (!version || strcmp(version->scalar, "1")) {
@@ -688,8 +633,9 @@ void cfg_image_compile(cfg_context_t *c, cfg_node_t *root) {
     }
     groups_compile(c, get(root, "Proxy Group"));
     rules_compile(c, get(root, "Rule"), general);
-    listeners_compile(c, root, general);
     cfg_dns_compile(c, root);
+    listeners_compile(c, root, general);
+    cfg_dns_validate_fakeip(c, root);
     uint64_t fingerprint = UINT64_C(14695981039346656037);
     for (size_t i = 0; i < c->image->snapshot.node_count; ++i) {
         fingerprint ^= c->image->nodes[i].id;

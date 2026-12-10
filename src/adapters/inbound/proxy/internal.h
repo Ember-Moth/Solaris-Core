@@ -24,6 +24,7 @@ typedef struct proxy_connection proxy_connection_t;
 struct solaris_proxy_inbound {
     solaris_scope_t scope;
     solaris_proxy_inbound_options_t options;
+    solaris_inbound_instance_t *instance;
     solaris_proxy_inbound_snapshot_t stats;
     solaris_tcp_listener_t *listener;
     solaris_udp_dispatcher_t *udp;
@@ -45,7 +46,7 @@ struct proxy_connection {
     /* Fake-IP mapping pin from routing; held until this flow is destroyed. */
     solaris_route_lease_t restore_lease;
     int context_retained;
-    solaris_proxy_context_t capture;
+    solaris_inbound_admission_t capture;
     solaris_tracked_flow_t *flow;
     solaris_deferred_t deferred;
     solaris_http_request_t *http;
@@ -72,6 +73,8 @@ struct proxy_connection {
     solaris_io_done_fn shutdown_done;
     void *shutdown_context;
 };
+solaris_status_t solaris_proxy_create(const solaris_proxy_inbound_options_t *options, solaris_proxy_inbound_t **out,
+                                      int detached, solaris_inbound_instance_t *instance);
 void solaris_proxy_schedule(proxy_connection_t *connection);
 void solaris_proxy_cancel(proxy_connection_t *connection, solaris_status_t status);
 void solaris_proxy_consume(proxy_connection_t *connection, size_t length);

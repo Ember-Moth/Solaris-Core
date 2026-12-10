@@ -2,7 +2,7 @@
 #define SOLARIS_CONFIG_IMAGE_H
 #include <solaris/config.h>
 #include "contracts/module/config.h"
-#include "contracts/policy/route.h"
+#include "contracts/inbound/module.h"
 
 typedef struct solaris_config_node {
     uint64_t id;
@@ -30,15 +30,13 @@ typedef struct solaris_config_group {
     size_t member_count;
     uint64_t selected_id;
 } solaris_config_group_t;
-typedef struct solaris_config_auth { const char *username, *password; } solaris_config_auth_t;
 typedef struct solaris_config_listener {
     uint64_t id;
     const char *name;
-    /* SOLARIS_LISTENER_*; DNS uses both TCP and UDP on the same endpoint. */
-    uint32_t protocol, udp;
     solaris_address_t listen;
-    const solaris_config_auth_t *auth;
-    size_t auth_count;
+    const solaris_inbound_module_t *module;
+    void *config; /* Owned by the image; immutable after compile. */
+    solaris_inbound_config_info_t info;
 } solaris_config_listener_t;
 /* Borrowed accessors require the caller to hold a config reference. IDs are
  * stable name-derived identities (collisions rejected), always qualified by

@@ -24,6 +24,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | Solaris Conf `.conf` | 已接原生 lexer/AST、严格字段编译、C SDK、样例、配置发布与安装宿主；字节/文件入口唯一格式 | CFG-01–04 / 原生 G-CONFIG |
 | 旧 mihomo YAML 入口 | 已移除；历史参考工具独立归档，不在默认构建/CI/安装中 | [历史证据](../../tests/archive/yaml/README.md) |
 | 模块化索引路由与异步 route job | 已实现 5 成员规则模块契约（`rule_domain`/`rule_cidr`/`rule_port`/`rule_network`/`rule_set`，均可单独裁剪）、合并开放寻址域名表 + 目的/源前缀 trie + 剪枝 residual 列表、`RULE-SET` 宿主命名编译资源、rule/global/direct、一次惰性 DNS、UDP 能力过滤、固定 plan、取消/超时/stop；已接入 TCP/UDP 入站并经差分与端到端代理流量验证 | M2-02a–e / CFG-06 |
+| 入站模块登记与裁剪 | `[Listener]` 类型名直接查找静态模块；`SOLARIS_ENABLE_PROXY_INBOUND` 裁剪 http/socks5/mixed，`SOLARIS_ENABLE_DNS_LISTENER` 独立裁剪 dns（保留内部 resolver）。旧快捷监听字段不接受；SDK 快照报告类型名而非枚举 | CFG-07 |
 | SOCKS5/HTTP/mixed 内部入站 | TCP、UDP ASSOCIATE、认证、多监听器、WebSocket Upgrade/CONNECT WS/WSS 和回环互通已实现；普通 HTTP 每连接单请求；已有 `.conf`/公开 SDK 激活与更新入口；[用法与限制](PROXY_INBOUND.md) | M2-04 内部路径已实现 / G-LIFE/G-UDP |
 | 配置与控制 SDK | 离线编译、prepare/commit、模式/节点选择、owned 节点组/连接快照、连接关闭、流量、可取消测速与有界日志已公开；取消、乱序完成与回调屏障已实现 | M2-05a–d 已接通 |
 | prepare/commit/retire 配置事务 | 运行时 bundle、全局 revision CAS、物理监听复用/端口交换、失败回滚及旧连接/UDP lane 保活已接通；显式 stop 清空并排空全部代际 | M2-06 主配置/监听路径；完整配置差分与 M2-07 证据见开发计划 |

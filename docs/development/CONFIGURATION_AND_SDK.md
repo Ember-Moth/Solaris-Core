@@ -24,12 +24,12 @@ Solaris Conf v1 是当前字节/文件入口的原生格式。下面第 1–2 �
 
 | 段 | 内容 | 支持状态 |
 | --- | --- | --- |
-| `[General]` | 版本、初始模式、三个快捷监听、默认认证 profile | 必须出现 |
+| `[General]` | 版本、初始模式、默认认证 profile | 必须出现 |
 | `[Proxy]` | 命名出站记录 | direct、reject、socks5、ss、vless、anytls；受构建裁剪约束 |
 | `[Proxy Group]` | 命名手动选择组 | 平面 select，成员只能是出站节点 |
 | `[Rule]` | 有序规则行 | 基础 matcher 与唯一且末尾的 FINAL |
-| `[Listener]` | 命名 HTTP/SOCKS5/mixed 监听 | 多监听、UDP 开关、独立认证选择 |
-| `[Authentication]` | 命名用户密码集合 | 可被 General/Listener 引用 |
+| `[Listener]` | 命名入站模块实例 | http、socks5、mixed、dns；受构建裁剪约束 |
+| `[Authentication]` | 命名用户密码集合 | 可被 General 和支持认证的入站模块引用 |
 | `[DNS]` | 内部 DNS 服务配置 | 数值上游 URI、解析角色、出口、失败转移、hosts/cache；详见 1.7 |
 | `[DNS Policy]` | 有序域名策略 | 按域名/后缀选择有序上游列表；详见 1.7 |
 | `[Host]` | 数值地址集合或域名别名 | 双栈、多地址、别名与循环检测 |
@@ -43,12 +43,9 @@ TUN 内部组件或加密 DNS 组件的存在不表示其原生配置入口已�
 | --- | --- | --- |
 | `config-version` | 必填，精确值 `1` | 其他值拒绝 |
 | `mode` | `rule`（缺省）、`global`、`direct` | 空值拒绝 |
-| `http-listen` / `socks-listen` / `mixed-listen` | 数字 `IPv4:port` 或 `[IPv6]:port`；缺省或 `off` 不创建对应监听 | port 仅 1–65535；0 拒绝 |
-| `authentication` | `[Authentication]` 中的 profile 名称；缺省或 `""` 无认证 | 不接受不存在的 profile |
+| `authentication` | 支持认证的入站模块缺省使用的 `[Authentication]` profile；缺省或 `""` 无认证 | 不接受不存在的 profile |
 
-快捷监听的名称分别为 `http`、`socks`、`mixed`。HTTP 无 UDP；SOCKS5/mixed 默认启用 UDP。
-快捷监听与命名监听共享名称/地址检查，重复名称或完全相同的已启用 endpoint 拒绝。
-宿主需要临时端口时，在 prepare 中按已有 listener ID 显式覆盖为端口 0；这不会使 `off` 的监听出现。
+所有监听只在 `[Listener]` 中声明。要禁用某个监听，应移除该条目。
 
 rule 模式要求 `[Rule]`；direct/global 可以不带规则。没有规则的配置不能通过控制 API 切到 rule。
 reload 保留当前模式：若提交时仍为 rule 而候选没有规则，提交失败并保留旧配置；不隐式重置模式或补入 Direct。
@@ -123,11 +120,21 @@ LocalUsers = alice="p,a=ss", bob="another password"
 Web = http, 127.0.0.1, 7890, authentication=LocalUsers
 Socks = socks5, ::1, 7891, udp-relay=true, authentication=LocalUsers
 Public = mixed, 127.0.0.1, 7892, authentication=""
+Resolver = dns, 127.0.0.1, 1053
 ```
 
-监听前三个位置为 `http/socks5/mixed,数字地址,端口`。与 Proxy 的端口一样仅 1–65535，地址不经过 DNS。
-SOCKS5/mixed 可用 udp-relay，缺省 true；HTTP 上出现该字段即报不支持。
-authentication 缺省继承 General；显式 `""` 禁用认证；填 profile 则替换继承集合。
+每条记录是 `名称 = 类型, 数字地址, 端口[, 参数=值...]`。端口仅 1–65535，地址不经过 DNS；IPv6 地址不加方括号、不带 scope。
+重名、相同端点或同地址族同端口的通配地址重叠均拒绝。宿主需要临时端口时，在 prepare 中按已有 listener ID 显式覆盖端口为 0。
+类型是模块注册名；未知或已裁掉的类型报同一条 `SOLARIS_ENOTSUP`（unknown or disabled in this build）。
+
+| 类型 | 参数与传输 |
+| --- | --- |
+| `http` | TCP；可选 `authentication`；不支持 `udp-relay` |
+| `socks5`、`mixed` | TCP；可选 `authentication` 和 `udp-relay`，后者缺省 true（每条 SOCKS5 UDP 控制连接自有 UDP socket） |
+| `dns` | TCP/UDP 同端口；不接受监听参数，使用第 1.7 节的 `[DNS]` resolver 配置（必须启用） |
+
+HTTP/SOCKS5/mixed 的 `authentication` 缺省继承 General；显式 `""` 禁用认证；非空 profile 替换继承集合。
+`SOLARIS_ENABLE_PROXY_INBOUND` 一起裁剪 `http`、`socks5`、`mixed`；`SOLARIS_ENABLE_DNS_LISTENER` 独立裁剪 `dns`，不影响内部解析或 DNS 上游传输。
 
 Authentication 每个 profile 是逗号分隔的 `用户名=密码` 列表，至少一个用户；用户名与密码各为 1–255 字节。
 同一集合内的重复用户名拒绝。用户名中的等号、逗号可以整体引用；冒号是普通字符，不用于切分凭据。
@@ -136,10 +143,12 @@ Authentication 每个 profile 是逗号分隔的 `用户名=密码` 列表，至
 ### 1.7 DNS、DNS Policy 与 Host
 
 ```ini
+[Listener]
+Resolver = dns, 127.0.0.1, 1053
+
 [DNS]
 enabled = true
 use-system-hosts = false
-listen = 127.0.0.1:1053
 upstream = udp://127.0.0.1:5353, tcp://[::1]:5353
 proxy-upstream = 127.0.0.2
 failover-rcodes = servfail, refused
@@ -174,7 +183,6 @@ alias.example = api.example
 | `fake-ip-ttl` | 合成答复的 TTL，秒，1–3600，缺省 1 |
 | `cache-algorithm` | 缺省或 lru |
 | `cache-size` | 缺省/0 使用现有 4096 项上限，也可显式 4096；其他值暂不支持 |
-| `listen` | 缺省、空字符串或 `off` 关闭监听。启用时填写数字 IPv4:port 或 [IPv6]:port，端口 1–65535，同时设置 `enabled=true` |
 
 **上游 URI。** 写法为 `[scheme://]地址[:端口][?参数]`，列表在引号外的逗号处分隔。
 地址必须是数字 IPv4 或带方括号的 IPv6，不带 scope；主机名返回 ENOTSUP（上游主机名的 bootstrap 解析尚未实现），不经过 DNS 或系统查询。
@@ -234,7 +242,7 @@ DOMAIN 只匹配该名称；DOMAIN-SUFFIX 匹配该名称及其按 label 对齐�
 运行时再按查询角色检查：代理服务器与 bootstrap 角色的查询若在出口选到域名服务器节点（例如组切换后的成员），该上游以 EDEADLOCK 失败并转到下一个，不发起递归解析；
 请求的绝对期限贯穿出口连接、节点建连及其内部解析，重试不延长期限。网络代际变化仍按终止错误结束请求，不当作普通失败继续选路。
 
-示例在 IPv4 回环端口 1053 上提供 UDP 和 TCP，并使用端口 5353 上的独立上游。宿主只需一条名为 `dns`、协议为 `SOLARIS_LISTENER_DNS` 的监听记录。使用该 ID 在 prepare 时覆盖为端口 0，两个传输会绑定同一临时端口。prepared 与 active 的监听快照均报告真实端点。DNS 监听使用客户端查询角色的 `upstream`，并遵循 `use-hosts`。
+示例中的 `Resolver` 监听类型为 `dns`，在 IPv4 回环端口 1053 提供 UDP 和 TCP，并使用端口 5353 的独立上游。`[DNS]` 不声明监听；若不提供 DNS 监听，可省略 `[Listener]` 中的 `dns` 条目，内部解析仍可使用。使用监听 ID 在 prepare 时覆盖为端口 0，两个传输会绑定同一临时端口。prepared 与 active 的监听快照均报告真实端点。DNS 监听使用客户端查询角色的 `upstream`，并遵循 `use-hosts`。
 
 prepare 成对绑定两个 socket，commit 发布后接纳查询。任一绑定失败会回收候选的两个端点，旧配置继续服务。编译检查明确的上游自引用，prepare 再按宿主覆盖后的实际端点检查，通配监听会核对同端口的本机接口地址。同端点的 DNS 配置热更新复用物理监听。原有 TCP 连接和在途 UDP 请求沿用接纳时的配置，新连接和新数据报使用已发布的配置。`stop` 会关闭接纳并排空连接、查询回调与发送。
 
@@ -276,6 +284,7 @@ source_name 上限 511 字节，base_directory 上限 4095 字节；`resources` 
 出站节点只做所有协议共有的部分：按协议词在生成的描述符数组里查找模块、检查位置参数个数、处理 `name`/`type`/`udp-relay`/`network`，
 其余字段以带源位置的字符串交给该模块的 compile。模块 compile 是字段、默认值、范围和跨字段规则的唯一来源，
 通过诊断接收器报告任意多条错误，image 编译器把它们换算为带路径与行列号的 NORMALIZE 诊断。每个节点只在这里编译一次。
+入站同样按类型查找静态描述符，只离线编译一次。通用编译器仅处理监听名称、类型、地址和端口；其余参数和跨段校验由模块通过窄编译上下文完成。
 
 image 用自己的预算持有每个节点编译好的模块配置，以及配置需要的宿主输入标记（例如 TLS 信任）；释放 image 时由模块清零密钥。
 prepare 不重新编译节点，也不把证书注入节点配置：若有节点需要信任，就检查宿主是否提供了 PEM，并为这次 prepare 创建一个

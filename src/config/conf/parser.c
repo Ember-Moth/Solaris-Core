@@ -179,7 +179,8 @@ static cfg_node_t *record(cfg_context_t *c, cfg_node_t *name, span_t s, const ch
     if (!type || c->errors)
         return out;
     int group = !strcmp(section, "Proxy Group");
-    const char *positionals[] = {!strcmp(section, "Listener") ? "listen" : "server", "port"};
+    int listener = !strcmp(section, "Listener");
+    const char *positionals[] = {listener ? "listen" : "server", "port"};
     size_t pos = 0;
     int leading = 1;
     cfg_node_t *members = group ? node(c, CFG_SEQUENCE, s) : NULL;
@@ -193,6 +194,10 @@ static cfg_node_t *record(cfg_context_t *c, cfg_node_t *name, span_t s, const ch
             cfg_node_t *value = scalar(c, token, section);
             pair(c, out, literal(c, positionals[pos++], token), value, section);
         } else {
+            if (listener && pos < 2) {
+                fail(c, token, section, SOLARIS_EINVAL, "listener parameters must follow the address and port");
+                break;
+            }
             leading = 0;
             parameter(c, out, token, section);
         }

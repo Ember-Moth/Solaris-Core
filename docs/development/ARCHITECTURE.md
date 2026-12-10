@@ -76,6 +76,17 @@ flowchart TD
 接口采用 opaque state、C 结构体和 const vtable 组合。规则、DNS upstream、provider 使用各自的窄接口，不加入一个覆盖所有业务的巨型 vtable。
 DNS upstream 传输（udp/tcp/tls/https）与 outbound 一样以清单描述符登记并可单独裁剪（`src/contracts/dns/transport.h`）；域名规范化与 EXACT/SUFFIX/KEYWORD 匹配是路由与 DNS 共用的独立组件（`src/core/domain/`）。
 
+### 入站模块契约
+
+`src/contracts/inbound/module.h` 定义 5 成员 `solaris_inbound_module_t`：`name`（`[Listener]` 类型词）、`transports`、`compile`、`free_config` 和 `create`。
+描述符通过 `modules/builtin.json` 的 `inbound_descriptors` 生成静态查找表；未知与被裁掉的类型同样返回 `SOLARIS_ENOTSUP`。
+新增入站类型只需要自己的模块目录与清单条目，核心编译器、监听绑定和公开 SDK 不添加类型分支。SDK 公开类型名称字符串，仍由 ID/名称标识逻辑监听。
+
+- 离线 `compile` 接收通用位置参数之外的带源位置字段、诊断接收器与预算。编译上下文只提供模块需要的只读跨段数据，例如认证 profile 和 DNS 客户端上游；模块验证支持的字段、缺省值与引用。image 持有不可变编译结果并通过 `free_config` 释放。
+- 核心根据 `transports` 管理物理 TCP、UDP 或同端口 TCP+UDP 的 slot、owner、绑定覆盖、通配冲突、端口复用及失败回滚。`create` 在 owner 上接收窄 services（scope、路由、认证、观测与 resolver 等），不接收 manager，也不创建这些物理监听 socket。
+- 实例 ops 仅处理已接纳 stream、datagram、`retire` 和 `close`。核心从当前 publication 捕获 admission lease（UDP 同时保活物理回复端点）；模块可保留 lease 供旧流排空。`retire` 禁止新接纳、保留已有工作，`close` 取消并排空，owner scope 是最终析构屏障。
+- `transports = 0` 保留给自有包源的入站（例如未来的 TUN）；创建实例不需要核心分配 socket slot。这里仅预留契约，不接线 TUN 的配置、设备或宿主 SDK。
+
 ### 路由规则模块契约与语义契约
 
 路由规则采用 5 成员窄描述符 `solaris_rule_module_t`（`src/contracts/policy/rule.h`），通过 `modules/builtin.json` 的 `rule_descriptors` 静态注册并可单独裁剪：

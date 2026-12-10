@@ -123,10 +123,10 @@ static void diagnostics(void) {
     CHECK(item.stage == SOLARIS_CONFIG_PARSE && item.line == 4 && item.column == 1 && item.related_line == 3 &&
           item.related_column == 1);
     solaris_diagnostics_release(items);
-    input = DIRECT "[Proxy]\np = socks5, x, bad\n";
+    input = DIRECT "[Proxy]\np = direct, udp-relay=bad\n";
     CHECK(solaris_config_compile_bytes(input, strlen(input), &o, &image, &items, &error) == SOLARIS_EINVAL);
-    CHECK(solaris_diagnostics_get(items, 0, &item) == SOLARIS_OK && item.line == 5 && item.column == 16 &&
-          strstr(item.path, "port"));
+    CHECK(solaris_diagnostics_get(items, 0, &item) == SOLARIS_OK && item.line == 5 && item.column == 23 &&
+          strstr(item.path, "udp-relay"));
     solaris_diagnostics_release(items);
 }
 static void retained_input(void) {

@@ -131,6 +131,7 @@ def test(args):
         initial = host.ready
         ports = {entry['name']: entry['port'] for entry in initial['listeners']}
         assert ports['web'] and ports['socks'] and len(set(ports.values())) == 2
+        assert {entry['name']: entry['type'] for entry in initial['listeners']} == {'web': 'http', 'socks': 'socks5'}
         assert all(entry['requested_port'] == 0 and entry['configured_port'] and entry['overridden'] for entry in initial['listeners'])
         state = host.command('nodes')
         assert {entry['name'] for entry in state['nodes']} >= {'DIRECT', 'REJECT'}

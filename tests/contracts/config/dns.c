@@ -14,8 +14,12 @@
     } while (0)
 #define DIRECT "[General]\nconfig-version=1\nmode=direct\n"
 static const char sample[] =
-    DIRECT "[Host]\napi.test = 127.0.0.2, ::1\nalias.test = api.test\n"
-           "[DNS]\nenabled=true\nlisten=127.0.0.1:5300\nipv6=true\nipv6-wait-ms=75\nuse-hosts=false\nuse-system-hosts=false\n"
+    DIRECT
+#if SOLARIS_HAS_DNS_LISTENER
+           "[Listener]\nresolver = dns, 127.0.0.1, 5300\n"
+#endif
+           "[Host]\napi.test = 127.0.0.2, ::1\nalias.test = api.test\n"
+           "[DNS]\nenabled=true\nipv6=true\nipv6-wait-ms=75\nuse-hosts=false\nuse-system-hosts=false\n"
            "upstream = 127.0.0.1:5353, tcp://[::1]:5354\nproxy-upstream=udp://127.0.0.3:5355\n"
            "direct-upstream=tcp://127.0.0.4:5356\nbootstrap-upstream=127.0.0.5\nfailover-rcodes=servfail\n"
            "[DNS Policy]\nDOMAIN-SUFFIX,Corp.Test.,tcp://127.0.0.6:5357,[::1]\n";
@@ -87,8 +91,7 @@ static size_t allocation_case(size_t failure) {
     return a.calls;
 }
 static void listener_contract(void) {
-    static const char *disabled[] = {DIRECT, DIRECT "[DNS]\nenabled=false\nlisten=off\n",
-                                     DIRECT "[DNS]\nenabled=false\nlisten=\"\"\n",
+    static const char *disabled[] = {DIRECT, DIRECT "[DNS]\nenabled=false\n",
                                      DIRECT "[DNS]\nenabled=true\nupstream=127.0.0.1:5354\n"};
     for (size_t i = 0; i < sizeof(disabled) / sizeof(*disabled); ++i) {
         solaris_config_t *image = valid(disabled[i]);
@@ -97,17 +100,21 @@ static void listener_contract(void) {
         solaris_config_release(image);
     }
 
+    invalid(DIRECT "[DNS]\nlisten=off\n", SOLARIS_ENOTSUP);
+    invalid(DIRECT "[DNS]\nlisten=127.0.0.1:53\n", SOLARIS_ENOTSUP);
+#if SOLARIS_HAS_DNS_LISTENER
     uint64_t dns_id = 0;
     static const char *addresses[] = {"127.0.0.1", "::1"};
-    static const char *inputs[] = {DIRECT "[DNS]\nenabled=true\nlisten=127.0.0.1:5353\nupstream=127.0.0.1:5354\n",
-                                   DIRECT "[DNS]\nenabled=true\nlisten=[::1]:5353\nupstream=tcp://[::1]:5354\n"};
+    static const char *inputs[] = {
+        DIRECT "[DNS]\nenabled=true\nupstream=127.0.0.1:5354\n[Listener]\nresolver=dns,127.0.0.1,5353\n",
+        DIRECT "[DNS]\nenabled=true\nupstream=tcp://[::1]:5354\n[Listener]\nresolver=dns,::1,5353\n"};
     for (size_t i = 0; i < sizeof(inputs) / sizeof(*inputs); ++i) {
         solaris_config_t *image = valid(inputs[i]);
         solaris_config_listener_info_t info;
         solaris_config_snapshot_t snapshot;
         CHECK(solaris_config_get_snapshot(image, &snapshot) == SOLARIS_OK && snapshot.listener_count == 1);
-        CHECK(solaris_config_get_listener(image, 0, &info) == SOLARIS_OK && info.protocol == SOLARIS_LISTENER_DNS);
-        CHECK(info.id && !strcmp(info.name, "dns") && !strcmp(info.address, addresses[i]) && info.port == 5353);
+        CHECK(solaris_config_get_listener(image, 0, &info) == SOLARIS_OK && !strcmp(info.type, "dns"));
+        CHECK(info.id && !strcmp(info.name, "resolver") && !strcmp(info.address, addresses[i]) && info.port == 5353);
         CHECK(!strcmp(info.configured_address, addresses[i]) && info.configured_port == info.port);
         CHECK(!strcmp(info.requested_address, addresses[i]) && info.requested_port == info.port);
         CHECK(!info.binding_overridden && info.udp_enabled && !info.authentication_required && info.worker_id == UINT32_MAX);
@@ -118,25 +125,37 @@ static void listener_contract(void) {
         solaris_config_release(image);
     }
 
-#define DNS_LISTEN DIRECT "[DNS]\nenabled=true\nupstream=127.0.0.1:5454\nlisten="
-    static const char *bad[] = {DIRECT "[DNS]\nlisten=127.0.0.1:53\n",
-                                DNS_LISTEN "resolver.test:53", DNS_LISTEN "127.0.0.1", DNS_LISTEN "127.0.0.1:0",
-                                DNS_LISTEN "127.0.0.1:65536", DNS_LISTEN "::1:53", DNS_LISTEN "[::1%test]:53",
-                                DNS_LISTEN "[127.0.0.1]:53", DNS_LISTEN "udp://127.0.0.1:53",
-                                DNS_LISTEN "127.0.0.1:5454", DNS_LISTEN "0.0.0.0:5454",
-                                DIRECT "[DNS]\nenabled=true\nlisten=[::]:53\nupstream=[::1]:53",
-                                DIRECT "[DNS]\nenabled=true\nlisten=127.0.0.1:53\n"
-                                       "upstream=127.0.0.1:5454,tcp://[::ffff:127.0.0.1]:53"};
+#define DNS_UPSTREAM DIRECT "[DNS]\nenabled=true\nupstream=127.0.0.1:5454\n"
+#define DNS_LISTEN DNS_UPSTREAM "[Listener]\nresolver=dns,"
+    static const char *bad[] = {
+        DIRECT "[Listener]\nresolver=dns,127.0.0.1,53\n",
+        DNS_LISTEN "resolver.test,53", DNS_LISTEN "127.0.0.1", DNS_LISTEN "127.0.0.1,0",
+        DNS_LISTEN "127.0.0.1,65536", DNS_LISTEN "::1:53", DNS_LISTEN "::1%test,53",
+        DNS_LISTEN "[127.0.0.1],53", DNS_LISTEN "udp://127.0.0.1,53",
+        DNS_LISTEN "127.0.0.1,5454", DNS_LISTEN "0.0.0.0,5454",
+        DIRECT "[DNS]\nenabled=true\nupstream=[::1]:53\n[Listener]\nresolver=dns,::,53",
+        DIRECT "[DNS]\nenabled=true\nupstream=127.0.0.1:5454,tcp://[::ffff:127.0.0.1]:53\n"
+               "[Listener]\nresolver=dns,127.0.0.1,53"};
     for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
         invalid(bad[i], SOLARIS_EINVAL);
-    solaris_config_t *roles = valid(DNS_LISTEN "127.0.0.1:5353\ndirect-upstream=127.0.0.1:5353");
+    invalid(DNS_LISTEN "127.0.0.1,5353,udp-relay=false", SOLARIS_ENOTSUP);
+    invalid(DNS_LISTEN "127.0.0.1,5353,authentication=missing", SOLARIS_ENOTSUP);
+    solaris_config_t *roles = valid(DNS_UPSTREAM "direct-upstream=127.0.0.1:5353\n"
+                                                "[Listener]\nresolver=dns,127.0.0.1,5353\nv6=dns,::1,5353\n");
+    solaris_config_snapshot_t snapshot;
+    CHECK(solaris_config_get_snapshot(roles, &snapshot) == SOLARIS_OK && snapshot.listener_count == 2);
     solaris_config_release(roles);
 #if SOLARIS_HAS_PROXY_INBOUND
-    invalid(DNS_LISTEN "127.0.0.1:5353\n[Listener]\ndns=socks5,127.0.0.1,5354", SOLARIS_EINVAL);
-    invalid(DNS_LISTEN "127.0.0.1:5353\n[Listener]\nweb=http,127.0.0.1,5353", SOLARIS_EINVAL);
-    invalid(DNS_LISTEN "127.0.0.1:5353\n[Listener]\nweb=http,0.0.0.0,5353", SOLARIS_EINVAL);
+    invalid(DNS_LISTEN "127.0.0.1,5353\nresolver=socks5,127.0.0.1,5354", SOLARIS_EINVAL);
+    invalid(DNS_LISTEN "127.0.0.1,5353\nweb=http,127.0.0.1,5353", SOLARIS_EINVAL);
+    invalid(DNS_LISTEN "127.0.0.1,5353\nweb=http,0.0.0.0,5353", SOLARIS_EINVAL);
+    invalid(DNS_UPSTREAM "[Listener]\nweb=http,0.0.0.0,5353\nresolver=dns,127.0.0.1,5353", SOLARIS_EINVAL);
 #endif
 #undef DNS_LISTEN
+#undef DNS_UPSTREAM
+#else
+    invalid(DIRECT "[Listener]\nresolver=dns,127.0.0.1,5353\n", SOLARIS_ENOTSUP);
+#endif
 }
 static void policy_contract(void) {
 #define ENABLED DIRECT "[DNS]\nenabled=true\nupstream=127.0.0.1:5353\n"
@@ -299,8 +318,10 @@ static void fakeip_contract(void) {
     dns = solaris_config_dns(image);
     CHECK(dns->fakeip && !dns->fakeip_prefix[0] && dns->fakeip_prefix[1] == 120 && dns->fakeip_ttl == 1);
     solaris_config_release(image);
+#if SOLARIS_HAS_SOCKS5
     image = valid(FAKE "fake-ip-range=198.18.0.0/16\n[Proxy]\np=socks5,127.0.0.9,1080\n");
     solaris_config_release(image);
+#endif
     static const char *bad[] = {
         FAKE,
         DIRECT "[DNS]\nupstream=127.0.0.1\nmode=fake-ip\nfake-ip-range=198.18.0.0/16\n",
@@ -319,9 +340,11 @@ static void fakeip_contract(void) {
         FAKE "fake-ip-range=127.0.0.0/8\n",
         DIRECT "[DNS]\nenabled=true\nupstream=127.0.0.1\nmode=fake-ip\nfake-ip-range=10.0.0.0/8\n"
                "[DNS Policy]\nDOMAIN,corp.example,10.1.2.3\n",
-        FAKE "fake-ip-range=198.18.0.0/16\nlisten=198.18.0.53:53\n",
+#if SOLARIS_HAS_DNS_LISTENER
+        FAKE "fake-ip-range=198.18.0.0/16\n[Listener]\nresolver=dns,198.18.0.53,53\n",
+#endif
         FAKE "fake-ip-range=198.18.0.0/16\n[Host]\nfixed.example=198.18.3.4\n",
-        FAKE "fake-ip-range=198.18.0.0/16\n[Proxy]\np=socks5,198.18.0.9,1080\n",
+
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
         invalid(bad[i], SOLARIS_EINVAL);

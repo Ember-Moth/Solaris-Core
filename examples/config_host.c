@@ -211,9 +211,11 @@ static void print_listener(const solaris_config_listener_info_t *listener)
     quote(listener->name);
     printf(",\"address\":");
     quote(listener->address);
-    printf(",\"port\":%u,\"id\":%" PRIu64 ",\"protocol\":%u,\"udp\":%u,\"worker\":%u,"
+    printf(",\"type\":");
+    quote(listener->type);
+    printf(",\"port\":%u,\"id\":%" PRIu64 ",\"udp\":%u,\"worker\":%u,"
            "\"configured_port\":%u,\"requested_port\":%u,\"overridden\":%u}",
-           (unsigned)listener->port, listener->id, listener->protocol, listener->udp_enabled, listener->worker_id,
+           (unsigned)listener->port, listener->id, listener->udp_enabled, listener->worker_id,
            (unsigned)listener->configured_port, (unsigned)listener->requested_port, listener->binding_overridden);
 }
 static void status(host_t *host, const char *command)

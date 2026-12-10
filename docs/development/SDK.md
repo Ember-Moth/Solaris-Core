@@ -38,7 +38,7 @@ cmake --build host-build
 ./host-build/solaris_config_host /path/to/config-host/config_host.conf --ephemeral
 ```
 
-`--ephemeral` 将已启用的监听显式覆盖为临时端口，输出 configured/requested/actual；不启用 General 中缺省或 off 的监听。
+`--ephemeral` 将 `[Listener]` 中已声明的监听显式覆盖为临时端口，输出 configured/requested/actual；不会创建其他监听。
 `--trust CA.pem` 提供 TLS/HTTPS 的显式信任。命令支持 `nodes`、`mode`、`select`、`probe`、`connections`、`traffic`、
 `logs`、`close`、`load`、`stop` 和 `start`；失败 load 保留旧配置，EOF/quit 排空并销毁。
 完整语法见 [样例说明](../../examples/config_host/README.md)。`installed_consumer` 会从搬迁后的包复制、独立构建并运行此样例。
@@ -114,7 +114,7 @@ int inspect_config(const char *path) {
 | `solaris_prepared_config_get_snapshot/get_listener` | 拷贝候选状态、运行 generation、base/applied revision 与真实监听地址 |
 | `solaris_prepared_config_retain/release` | 跨线程管理候选元数据；释放最后一个未提交引用会异步放弃候选资源 |
 | `solaris_engine_get_config_snapshot/get_bound_listener` | 读取当前配置和实际监听，读取列表时携带 active revision 防止跨版本拼接 |
-| `solaris_config_get_listener` | 获取离线监听 ID、名称和编译地址；尚未分配 worker，`worker_id=UINT32_MAX` |
+| `solaris_config_get_listener` | 获取离线监听 ID、名称、类型名与编译地址；尚未分配 worker，`worker_id=UINT32_MAX` |
 
 接入顺序：
 
@@ -138,8 +138,8 @@ prepare 必须在已启动的 runtime 上执行。它可提前绑定并 listen�
 这两项是宿主声明，核心无法独立验证；地址池已运行时忽略。
 
 宿主可用 `bindings` 按已存在的 listener ID 覆盖数字地址和端口。地址 NULL 保留编译地址，端口 0 明确请求临时端口；
-原生配置的端口 0 被拒绝，禁用快捷监听使用 off。公开监听快照同时提供 configured、requested 和实际地址/端口，以及 `binding_overridden`。
-固定端口相同的物理监听可以复用，逻辑入口交换端口和认证变更在 commit 一次切换；通配地址与具体地址的重叠变更返回 ENOTSUP，需 stop/start。
+原生配置的端口 0 被拒绝；禁用监听应移除对应 `[Listener]` 条目。编译、候选与 active 快照的 `solaris_config_listener_info_t.type` 都是模块类型名字符串；宿主仍按 ID/名称识别监听。快照同时提供 configured、requested 和实际地址/端口，以及 `binding_overridden`。
+同地址、端口和传输组合的物理监听可以复用，逻辑入口交换端口和认证变更在 commit 一次切换；重叠端点的传输组合变更或通配地址与具体地址的重叠变更返回 ENOTSUP，需 stop/start。
 
 同一 engine 同时只执行一项 prepare；另一项开始执行时若已有 prepare，会以 EBUSY 完成。可以依次准备并持有多个候选。
 base revision 在 prepare 开始执行时固定，后台工作期间发生的提交不会改变它；先成功提交的候选推进 revision，其余旧 base 候选 commit 返回 EAGAIN 并撤销。

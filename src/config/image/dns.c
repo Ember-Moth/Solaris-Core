@@ -3,36 +3,6 @@
 #include <stdio.h>
 #include <string.h>
 
-static int is_self_endpoint(const solaris_address_t *listener, const solaris_address_t *upstream) {
-    static const uint8_t zero[16] = {0};
-    static const uint8_t v6_loopback[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
-    static const uint8_t mapped_prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
-    if (listener->port != upstream->port)
-        return 0;
-    if (solaris_address_equal(listener, upstream))
-        return 1;
-    if (listener->family == SOLARIS_ADDRESS_IPV4) {
-        const uint8_t *ip = upstream->ip;
-        if (upstream->family == SOLARIS_ADDRESS_IPV6 && !memcmp(ip, mapped_prefix, sizeof(mapped_prefix)))
-            ip += sizeof(mapped_prefix);
-        else if (upstream->family != SOLARIS_ADDRESS_IPV4)
-            return 0;
-        return !memcmp(listener->ip, ip, 4) || (!memcmp(listener->ip, zero, 4) && ip[0] == 127);
-    }
-    return listener->family == SOLARIS_ADDRESS_IPV6 && upstream->family == SOLARIS_ADDRESS_IPV6 &&
-           !memcmp(listener->ip, zero, sizeof(zero)) && !memcmp(upstream->ip, v6_loopback, sizeof(v6_loopback));
-}
-
-int solaris_config_dns_self_upstream(const solaris_config_dns_t *dns, const solaris_address_t *listener) {
-    if (!dns || !listener || !listener->port)
-        return 0;
-    const size_t role = SOLARIS_DNS_CLIENT_QUERY - 1;
-    for (size_t i = 0; i < dns->upstream_count[role]; ++i)
-        if (is_self_endpoint(listener, &dns->upstreams[role][i].address))
-            return 1;
-    return 0;
-}
-
 static const solaris_config_node_t *find_node(const solaris_config_t *image, uint64_t id) {
     for (size_t i = 0; i < image->snapshot.node_count; ++i)
         if (image->nodes[i].id == id)
@@ -600,7 +570,6 @@ void cfg_dns_compile(cfg_context_t *c, cfg_node_t *root) {
                                 "bootstrap-upstream",
                                 "proxy-upstream",
                                 "direct-upstream",
-                                "listen",
                                 "mode",
                                 "cache-algorithm",
                                 "cache-size",
@@ -617,7 +586,6 @@ void cfg_dns_compile(cfg_context_t *c, cfg_node_t *root) {
         dns->use_hosts = (uint32_t)cfg_bool(c, map, "use-hosts", "DNS", 1);
         dns->use_system_hosts = (uint32_t)cfg_bool(c, map, "use-system-hosts", "DNS", 1);
         dns->ipv6_wait_ms = (uint32_t)cfg_uint(c, map, "ipv6-wait-ms", "DNS", 100, 0, 10000, 0);
-        const char *listen = cfg_text(c, map, "listen", "DNS", 0, 512, 1);
         const char *mode = cfg_text(c, map, "mode", "DNS", 0, 32, 0);
         const char *algorithm = cfg_text(c, map, "cache-algorithm", "DNS", 0, 32, 0);
         uint64_t cache_size = cfg_uint(c, map, "cache-size", "DNS", 0, 0, 65536, 0);
@@ -663,21 +631,12 @@ void cfg_dns_compile(cfg_context_t *c, cfg_node_t *root) {
         }
         if (!c->errors)
             cycles(c, dns, role_sources);
-        if (!c->errors && listen && *listen && strcmp(listen, "off")) {
-            cfg_node_t *location = cfg_field(map, "listen");
-            if (!dns->enabled)
-                cfg_fail(c, location, "DNS.listen", SOLARIS_EINVAL, "DNS listener requires enabled=true");
-            else
-                cfg_add_dns_listener(c, location, listen);
-        }
         if (dns->upstream_count[SOLARIS_DNS_CLIENT_QUERY - 1] > 1)
             cfg_diagnostic(c, map, "DNS.upstream", SOLARIS_DIAGNOSTIC_WARNING, SOLARIS_CONFIG_NORMALIZE, SOLARIS_OK,
                            "DNS upstreams currently use ordered transport failover, not parallel racing");
     }
     if (policy_section && !c->errors)
         policies(c, policy_section, dns);
-    if (dns->fakeip && !c->errors)
-        fakeip_conflicts(c, map, dns);
     if (c->errors)
         return;
     solaris_hosts_t *compiled = NULL;
@@ -696,4 +655,10 @@ void cfg_dns_compile(cfg_context_t *c, cfg_node_t *root) {
         cfg_fail(c, location, path, rc, diagnostic.message);
     } else
         dns->validated_hosts = compiled;
+}
+
+void cfg_dns_validate_fakeip(cfg_context_t *c, cfg_node_t *root) {
+    const solaris_config_dns_t *dns = c->image->dns;
+    if (dns && dns->fakeip && !c->errors)
+        fakeip_conflicts(c, cfg_field(root, "DNS"), dns);
 }

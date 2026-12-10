@@ -4,8 +4,9 @@
 `SOLARIS_ENABLE_PROXY_INBOUND`（默认开启）会构建全部三个入口并链接固定版本 llhttp；设为
 `OFF` 后这些源码和 llhttp 依赖均移除。它不依赖 SOCKS5 出站、TLS 或 TUN 模块。
 
-内部入口位于 `src/contracts/inbound/proxy.h`，供内核集成使用。宿主通过公开 Solaris Conf 编译和 prepare/commit
-激活、更新监听，见 [SDK 用法](SDK.md)。HTTP 代理监听本身是明文 TCP；HTTPS 目标通过 CONNECT 隧道访问。
+`http`、`socks5`、`mixed` 是分别登记的 `[Listener]` 模块类型；写法为 `名称 = 类型, 数字地址, 端口[, 参数=值...]`，参数与认证规则见 [配置规范](CONFIGURATION_AND_SDK.md#16-listener-与-authentication)。
+核心拥有物理 TCP 监听，按通用入站实例 ops 派发新连接。内部代理协议接口位于 `src/contracts/inbound/proxy.h`。
+宿主通过 Solaris Conf 编译和 prepare/commit 激活、更新监听，见 [SDK 用法](SDK.md)。HTTP 代理监听本身是明文 TCP；HTTPS 目标通过 CONNECT 隧道访问。
 
 ## 能力与边界
 

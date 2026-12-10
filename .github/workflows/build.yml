@@ -75,12 +75,24 @@ jobs:
             block: "OFF"
           - direct: "OFF"
             block: "OFF"
+          - direct: "ON"
+            block: "ON"
+            proxy_inbound: "OFF"
+          - direct: "ON"
+            block: "ON"
+            dns_listener: "OFF"
+          - direct: "ON"
+            block: "ON"
+            proxy_inbound: "OFF"
+            dns_listener: "OFF"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Configure module subset
         run: >-
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_SHARED_LIBS=OFF
           -DSOLARIS_ENABLE_DIRECT=${{ matrix.direct }} -DSOLARIS_ENABLE_BLOCK=${{ matrix.block }}
+          -DSOLARIS_ENABLE_PROXY_INBOUND=${{ matrix.proxy_inbound || 'ON' }}
+          -DSOLARIS_ENABLE_DNS_LISTENER=${{ matrix.dns_listener || 'ON' }}
           -DSOLARIS_ENABLE_VLESS=OFF -DSOLARIS_ENABLE_SHADOWSOCKS=OFF -DSOLARIS_ENABLE_ANYTLS=OFF -DSOLARIS_ENABLE_SOCKS5=OFF
           -DSOLARIS_ENABLE_PROXY_TRANSPORT=OFF -DSOLARIS_ENABLE_TLS=OFF
       - name: Build

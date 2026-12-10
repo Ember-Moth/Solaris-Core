@@ -18,7 +18,9 @@ directory on `PATH`. No repository checkout or internal headers are required.
 
 `--ephemeral` explicitly overrides the enabled listeners to ephemeral ports;
 reported metadata includes the configured, requested and actual ports. Without
-it, the supplied sample uses ports 7890 and 7891. General listen=off disables a listener; configuration port zero is rejected. `--workers N` selects 1–32 I/O workers. `--trust CA.pem` supplies
+it, the sample uses ports 7890 and 7891. Remove a `[Listener]` entry to disable it;
+configuration port zero is rejected. The listener snapshot reports the module name
+in `type`. `--workers N` selects 1–32 I/O workers. `--trust CA.pem` supplies
 explicit trust for configured TLS proxies and HTTPS probes; there is no implicit
 system-trust lookup. `--check` performs offline compilation only, without proving
 that trust material or listener resources can be prepared.

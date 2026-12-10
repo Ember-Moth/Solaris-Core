@@ -100,7 +100,7 @@ static void run(void *context, solaris_status_t status)
         f->copy = NULL;
         /* Moving an explicit ephemeral override back to its actual fixed
          * endpoint still reuses the physical socket. */
-        solaris_config_slot_key_t fixed = {.address = f->a_bound};
+        solaris_config_slot_key_t fixed = {.address = f->a_bound, .transports = SOLARIS_INBOUND_STREAM};
         CHECK(solaris_config_slot_acquire(f->slots, owner, NULL, &fixed, &f->copy, &bound) == SOLARIS_OK);
         CHECK(f->copy == f->a);
     }
@@ -132,7 +132,7 @@ static void run(void *context, solaris_status_t status)
     }
     else if (f->command == 5)
     {
-        solaris_config_slot_key_t overlap = {0};
+        solaris_config_slot_key_t overlap = {.transports = SOLARIS_INBOUND_STREAM};
         CHECK(solaris_address_parse("0.0.0.0", f->a_bound.port, &overlap.address) == SOLARIS_OK);
         CHECK(solaris_config_slot_acquire(f->slots, owner, NULL, &overlap, &unexpected, &bound) ==
               SOLARIS_ENOTSUP);
@@ -234,7 +234,8 @@ static void pair_round(fixture_t *f, int fail_after, int gate)
 }
 static void paired_rollback(fixture_t *f)
 {
-    f->pair = (solaris_config_slot_key_t){.address = f->first.address, .ephemeral_id = 3, .paired_udp = 1};
+    f->pair = (solaris_config_slot_key_t){.address = f->first.address, .ephemeral_id = 3,
+                                         .transports = SOLARIS_INBOUND_PAIRED};
     pair_round(f, -1, 0);
     f->pair.address = f->pair_bound;
     f->pair.ephemeral_id = 0;
@@ -275,6 +276,7 @@ int main(void)
     CHECK(solaris_config_slots_create(f.budget, accept_stream, unexpected_packet, &f, &f.slots) == SOLARIS_OK);
     CHECK(solaris_address_parse("127.0.0.1", 0, &f.first.address) == SOLARIS_OK);
     f.first.ephemeral_id = 1;
+    f.first.transports = SOLARIS_INBOUND_STREAM;
     f.second = f.first;
     f.second.ephemeral_id = 2;
     command(&f, 0, 0);
@@ -291,11 +293,19 @@ int main(void)
     int size = sizeof(address);
     CHECK(!uv_tcp_getsockname(&blocker, (struct sockaddr *)&address, &size));
     CHECK(solaris_address_parse("127.0.0.1", ntohs(address.sin_port), &f.conflict.address) == SOLARIS_OK);
+    f.conflict.transports = SOLARIS_INBOUND_STREAM;
     command(&f, 2, 0);
     solaris_test_event_wait(&f.drained);
     command(&f, 3, 0);
     solaris_test_event_wait(&f.drained);
     command(&f, 5, 0);
+    /* Datagram-only binding also reports and releases its actual ephemeral port. */
+    f.pair = (solaris_config_slot_key_t){.address = f.first.address, .ephemeral_id = 4,
+                                        .transports = SOLARIS_INBOUND_DATAGRAM};
+    pair_round(&f, -1, 0);
+    f.pair.address = f.pair_bound;
+    f.pair.ephemeral_id = 0;
+    pair_round(&f, -1, 0);
     paired_rollback(&f);
     command(&f, 4, 0);
     solaris_test_event_wait(&f.drained);
