@@ -235,8 +235,9 @@ def run_matrix(h, peer, start, other):
     # ---- interim responses, trailers ----
     for name in ('info103', 'info100'):
         result, _ = h.run(peer, [], [name]); ok(result)
+    # The client aborts these responses, so a peer still writing (infoflood) may see a closed socket.
     for name in ('info101', 'infoflood', 'infoend', 'trailers'):
-        result, _ = h.run(peer, [], [name]); failed(result, status=EIO)
+        result, _ = h.run(peer, [], [name], allowed_bad=('write:',)); failed(result, status=EIO)
     # ---- DNS message validation ----
     for name in ('badid', 'badq', 'tc', 'query', 'garbage', 'short', 'empty', 'emptyend', 'clshort', 'cllong', 'clbad'):
         result, _ = h.run(peer, [], [name]); failed(result)
