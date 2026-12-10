@@ -93,44 +93,48 @@ static solaris_status_t open_datagram(void *state, uint32_t family,
 }
 static void retire(void *state) { ((vless_outbound_t *)state)->retired = 1; }
 static const solaris_outbound_ops_t outbound_ops = {capabilities, open_stream, open_datagram, retire};
-static solaris_status_t compile(const solaris_config_view_t *view, solaris_budget_t *budget, void **out, solaris_error_t *error)
+static solaris_status_t compile(const solaris_config_view_t *view, const solaris_config_sink_t *sink,
+                                solaris_budget_t *budget, void **out)
 {
-    static const char *const fields[] = {SOLARIS_PROXY_CONFIG_FIELDS, "uuid", "encryption", "flow"};
-    solaris_status_t rc = solaris_config_check_fields(view, fields, sizeof(fields) / sizeof(fields[0]), error);
-    if (rc != SOLARIS_OK) return rc;
-    char uuid[37];
-    rc = solaris_config_string(view, "uuid", 1, uuid, sizeof(uuid), error);
-    if (rc != SOLARIS_OK) return rc;
+    static const char *const fields[] = {SOLARIS_PROXY_CONFIG_FIELDS, SOLARIS_PROXY_TLS_FIELDS,
+                                         "uuid", "encryption", "flow", "packet-encoding"};
+    solaris_status_t rc = solaris_config_check_fields(view, fields, sizeof(fields) / sizeof(fields[0]), sink);
     vless_config_t *config = solaris_memory_allocate(budget, sizeof(*config));
     if (config == NULL) return SOLARIS_ENOMEM;
     memset(config, 0, sizeof(*config)); *out = config;
-    if (!parse_uuid(uuid, config->uuid)) return solaris_config_error(view, "uuid", "expected hexadecimal UUID", error);
-    if (solaris_config_get(view, "encryption") != NULL) {
-        char encryption[SOLARIS_VLESS_ENCRYPTION_TEXT];
-        rc = solaris_config_string(view, "encryption", 1, encryption, sizeof(encryption), error);
-        if (rc != SOLARIS_OK) return rc;
-        rc = solaris_vless_encryption_config_parse(encryption, &config->encryption);
-        if (rc != SOLARIS_OK) return solaris_config_error(view, "encryption", "invalid or unsupported VLESS encryption parameters", error);
-    }
-    char flow[32] = {0}; const solaris_config_view_t *flow_value = solaris_config_get(view, "flow");
-    if (flow_value == NULL || flow_value->kind != SOLARIS_CONFIG_STRING || flow_value->value.string.data == NULL ||
-        flow_value->value.string.length != 0u) rc = solaris_config_string(view, "flow", 0, flow, sizeof(flow), error);
-    if (rc != SOLARIS_OK) return rc;
-    if (flow[0] != '\0') {
+    char uuid[37], flow[32], packet[33], encryption[SOLARIS_VLESS_ENCRYPTION_TEXT];
+    rc = solaris_config_first(rc, solaris_config_string(view, "uuid", SOLARIS_CONFIG_REQUIRED, uuid, sizeof(uuid), sink));
+    if (rc == SOLARIS_OK && !parse_uuid(uuid, config->uuid))
+        rc = solaris_config_fail(sink, solaris_config_get(view, "uuid"), "uuid", SOLARIS_EINVAL, "expected hexadecimal UUID");
+    rc = solaris_config_first(rc, solaris_config_string(view, "encryption", 0u, encryption, sizeof(encryption), sink));
+    if (rc == SOLARIS_OK && encryption[0] != '\0' && strcmp(encryption, "none") != 0 &&
+        solaris_vless_encryption_config_parse(encryption, &config->encryption) != SOLARIS_OK)
+        rc = solaris_config_fail(sink, solaris_config_get(view, "encryption"), "encryption", SOLARIS_EINVAL,
+                                 "invalid or unsupported VLESS encryption parameters");
+    rc = solaris_config_first(rc, solaris_config_string(view, "flow", SOLARIS_CONFIG_EMPTY, flow, sizeof(flow), sink));
+    if (rc == SOLARIS_OK && flow[0] != '\0') {
         config->vision = 1;
         if (strcmp(flow, "xtls-rprx-vision-udp443") == 0) config->allow_udp443 = 1;
-        else if (strcmp(flow, "xtls-rprx-vision") != 0) return solaris_config_error(view, "flow", "unsupported VLESS flow", error);
+        else if (strcmp(flow, "xtls-rprx-vision") != 0)
+            rc = solaris_config_fail(sink, solaris_config_get(view, "flow"), "flow", SOLARIS_ENOTSUP, "unsupported VLESS flow");
     }
-    rc = solaris_proxy_config_compile(view, budget, &config->proxy, error);
-    if (rc != SOLARIS_OK) return rc;
-    if (config->vision && config->encryption.key_count == 0u) {
-        if (config->proxy.tls == NULL) return solaris_config_error(view, "flow", "Vision requires TLS or VLESS encryption", error);
+    rc = solaris_config_first(rc, solaris_config_string(view, "packet-encoding", 0u, packet, sizeof(packet), sink));
+    if (rc == SOLARIS_OK && packet[0] != '\0' && strcmp(packet, "xudp") != 0)
+        rc = solaris_config_fail(sink, solaris_config_get(view, "packet-encoding"), "packet-encoding", SOLARIS_ENOTSUP,
+                                 "only XUDP packet encoding is implemented");
+    rc = solaris_config_first(rc, solaris_proxy_config_compile(view, sink, SOLARIS_PROXY_TLS_OPTIONAL, &config->proxy));
+    if (rc == SOLARIS_OK && config->vision && config->encryption.key_count == 0u) {
+        if (!config->proxy.tls)
+            return solaris_config_fail(sink, solaris_config_get(view, "flow"), "flow", SOLARIS_EINVAL,
+                                       "Vision requires TLS or VLESS encryption");
         config->proxy.tls_minimum_version = SOLARIS_TLS_1_3;
     }
-    return SOLARIS_OK;
+    return rc;
 }
+static uint32_t requirements(const void *config)
+{ return ((const vless_config_t *)config)->proxy.tls ? SOLARIS_MODULE_REQUIRES_TRUST : 0u; }
 static void free_config(void *state)
-{ vless_config_t *config = state; if (config == NULL) return; solaris_proxy_config_clear(&config->proxy); solaris_memory_free(config); }
+{ solaris_memory_free(state); }
 static uint64_t now_ns(void *context) { return solaris_executor_now_ns(context); }
 static solaris_status_t create(const void *compiled, const solaris_module_services_t *services,
     void **state, solaris_outbound_t **out, solaris_error_t *error)
@@ -158,5 +162,7 @@ static void destroy(void *state)
     solaris_vless_encryption_client_release(vless->encryption); solaris_memory_free(vless);
 }
 const solaris_outbound_module_t solaris_vless_module = {
-    "vless", NULL, 0u, NULL, 0u, VLESS_CAPS, compile, free_config, create, retire, destroy
+    .name = "vless", .address = 1, .udp_default = 0, .capabilities = VLESS_CAPS,
+    .compile = compile, .requirements = requirements, .free_config = free_config,
+    .create = create, .retire = retire, .destroy = destroy
 };
