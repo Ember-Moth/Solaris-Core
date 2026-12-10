@@ -121,9 +121,11 @@ Web = http, 127.0.0.1, 7890, authentication=LocalUsers
 Socks = socks5, ::1, 7891, udp-relay=true, authentication=LocalUsers
 Public = mixed, 127.0.0.1, 7892, authentication=""
 Resolver = dns, 127.0.0.1, 1053
+Tun0 = tun, stack=lwip, inet4=198.19.0.1/16, inet6=fd00::1/64, mtu=1500, dns-hijack="198.19.0.2:53, [fd00::2]:53"
 ```
 
-每条记录是 `名称 = 类型, 数字地址, 端口[, 参数=值...]`。端口仅 1–65535，地址不经过 DNS；IPv6 地址不加方括号、不带 scope。
+套接字监听 `名称 = 类型, 数字地址, 端口[, 参数=值...]` 的端口仅 1–65535，地址不经过 DNS；IPv6 地址不加方括号、不带 scope。
+自有包源的 `tun` 监听写作 `名称 = tun[, 参数=值...]`，没有地址/端口位置参数，不接受 socket bind override。
 重名、相同端点或同地址族同端口的通配地址重叠均拒绝。宿主需要临时端口时，在 prepare 中按已有 listener ID 显式覆盖端口为 0。
 类型是模块注册名；未知或已裁掉的类型报同一条 `SOLARIS_ENOTSUP`（unknown or disabled in this build）。
 
@@ -132,9 +134,10 @@ Resolver = dns, 127.0.0.1, 1053
 | `http` | TCP；可选 `authentication`；不支持 `udp-relay` |
 | `socks5`、`mixed` | TCP；可选 `authentication` 和 `udp-relay`，后者缺省 true（每条 SOCKS5 UDP 控制连接自有 UDP socket） |
 | `dns` | TCP/UDP 同端口；不接受监听参数，使用第 1.7 节的 `[DNS]` resolver 配置（必须启用） |
+| `tun` | 不分配 socket slot；按 listener ID 接受宿主提供的 FD 或 packet I/O；配置见 [TUN](TUN.md) |
 
 HTTP/SOCKS5/mixed 的 `authentication` 缺省继承 General；显式 `""` 禁用认证；非空 profile 替换继承集合。
-`SOLARIS_ENABLE_PROXY_INBOUND` 一起裁剪 `http`、`socks5`、`mixed`；`SOLARIS_ENABLE_DNS_LISTENER` 独立裁剪 `dns`，不影响内部解析或 DNS 上游传输。
+`SOLARIS_ENABLE_PROXY_INBOUND` 一起裁剪 `http`、`socks5`、`mixed`；`SOLARIS_ENABLE_DNS_LISTENER` 独立裁剪 `dns`，不影响内部解析、TUN DNS 劫持或 DNS 上游传输。`SOLARIS_ENABLE_TUN=OFF` 裁剪 `tun` 与两种栈。
 
 Authentication 每个 profile 是逗号分隔的 `用户名=密码` 列表，至少一个用户；用户名与密码各为 1–255 字节。
 同一集合内的重复用户名拒绝。用户名中的等号、逗号可以整体引用；冒号是普通字符，不用于切分凭据。
@@ -200,15 +203,15 @@ alias.example = api.example
 多个上游按顺序尝试。传输失败（含连接、出口、协议校验错误）和 `failover-rcodes` 列出的 RCODE 进入下一个上游；NOERROR、NXDOMAIN 与 NODATA 是最终答复。
 全部失败时，若收到过 DNS 答复则返回最后一个，否则返回最后的传输错误。单个上游超时会耗尽同一请求的总期限（缺省 5 秒），不会再尝试后续上游。
 
-**Fake-IP。** 只有客户端查询角色（DNS 监听）的 IN A/AAAA 查询会得到合成地址；路由目的、Direct、代理服务器与 bootstrap 角色始终查询真实上游。
+**Fake-IP。** 只有客户端查询角色（DNS 监听或 TUN 的 UDP/TCP DNS 劫持）的 IN A/AAAA 查询会得到合成地址；路由目的、Direct、代理服务器与 bootstrap 角色使用真实地址。设置 `use-hosts=false` 可仅对客户端 wire 查询忽略 `[Host]`，同时保留出站拨号时的 `[Host]` 地址解析。
 Host 命中、`fake-ip-filter` 命中及其他类型（含 HTTPS/SVCB）照常解析。查询地址族没有地址池时返回无答案的 NOERROR，不向上游补查真实地址；
 地址池耗尽返回 SERVFAIL。合成答复不设 AA/AD、不进入 DNS 缓存，每次答复都把该地址的可见期延长到本次 TTL 结束。
 地址池范围不得与配置中的 DNS 上游、监听、Host 地址或数字节点服务器地址重叠，编译时报 EINVAL。
 
-HTTP/SOCKS5/mixed 代理入站连接或发送到地址池内的数字地址时，路由前先在 worker 0 的地址池按地址恢复域名：
+TUN 或 HTTP/SOCKS5/mixed 入站连接或发送到地址池内的数字地址时，路由前先在 worker 0 的地址池按地址恢复域名：
 规则按该域名匹配（IP 规则仍可触发一次真实解析），出站拨号使用域名而非合成地址。TCP 流在整个生命周期持有该映射的租约；
 UDP association 的每个目的映射各自持有租约，回复报文的来源报告为客户端发送时使用的合成地址与端口。
-地址落在池内但没有映射时以 EACCESS 拒绝（fail-closed），不会把合成地址当作真实目的拨出。
+地址落在池内但没有映射，或已过最后一次可见 TTL 且没有任何租约时，以 EACCESS 拒绝（即使地址仍处于复用隔离期）；不会把合成地址当作真实目的拨出。
 共享 lane 的出站（如 Direct UDP）上，若两个映射解析到同一个真实 IP:port，后出现的映射在首次发送前改用独立 lane，回复不会被归到错误的合成地址；lane 资源不足时该报文明确失败。
 
 地址池属于 engine，在第一次启用 Fake-IP 的 prepare 时创建，数值范围在 engine 生命周期内固定；之后 prepare 不同范围返回 ENOTSUP，需要新 engine。

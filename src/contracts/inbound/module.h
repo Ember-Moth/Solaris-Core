@@ -2,6 +2,7 @@
 #define SOLARIS_INBOUND_MODULE_H
 
 #include "contracts/dns/service.h"
+#include "contracts/inbound/admission.h"
 #include "contracts/module/config.h"
 #include "contracts/policy/route.h"
 
@@ -42,6 +43,8 @@ typedef struct solaris_inbound_compile_context {
 typedef struct solaris_inbound_config_info {
     const solaris_inbound_auth_t *auth;
     int udp_relay; /* May admit routed UDP associations, independent of listening sockets. */
+    /* Optional structural equality for a module-owned packet source. */
+    int (*source_equal)(const void *a, const void *b);
 } solaris_inbound_config_info_t;
 
 typedef struct solaris_tracker solaris_tracker_t;
@@ -58,22 +61,19 @@ typedef struct solaris_inbound_services {
                                      const uint8_t *password, size_t password_length);
     solaris_status_t (*route)(void *context, solaris_executor_t *owner, const solaris_inbound_request_t *request,
                               solaris_route_options_t *out);
-    solaris_dns_binding_t *dns_binding;
-    const solaris_dns_lookup_view_t *dns_view;
+    /* Only for a module-owned packet source. The attachment stays alive until
+     * instance drain. Active runs on owner and is false before publication. */
+    const solaris_config_packet_source_t *attachment;
+    uint64_t source_generation;
+    int (*active)(void *context);
+    solaris_status_t (*capture)(void *context, solaris_inbound_admission_t *out);
 } solaris_inbound_services_t;
 
-/* Keep the capture for async work by retaining it. A datagram admission also
- * pins the physical reply endpoint; send is valid while that lease is held. */
-typedef struct solaris_inbound_admission {
-    void *context;
-    void (*retain)(void *context);
-    void (*release)(void *context);
-    uint64_t config_revision, selection_revision;
-} solaris_inbound_admission_t;
 typedef struct solaris_inbound_sender {
     void *context;
-    solaris_status_t (*send)(void *context, const solaris_address_t *peer, const solaris_slice_t *data,
-                             solaris_io_done_fn done, void *user);
+    solaris_status_t (*send)(void *context, const solaris_address_t *local, const solaris_address_t *peer,
+                             const solaris_slice_t *data, solaris_io_done_fn done, void *user);
+    solaris_address_t local; /* Client-visible source of replies for this datagram. */
 } solaris_inbound_sender_t;
 
 /* Owner-only. On accept success the module owns the stream and supplies its
@@ -86,6 +86,7 @@ typedef struct solaris_inbound_ops {
                                const solaris_buffer_t *packet, const solaris_inbound_admission_t *admission);
     void (*retire)(void *state);
     void (*close)(void *state);
+    solaris_status_t (*input)(void *state, const uint8_t *packet, size_t length);
 } solaris_inbound_ops_t;
 
 /* Owned by the listener binding, at a stable address. Its state is owner-only.
@@ -98,6 +99,7 @@ typedef struct solaris_inbound_instance {
 typedef struct solaris_inbound_module {
     const char *name;
     unsigned transports;
+    int address; /* Whether the record requires numeric address and port positionals. */
     solaris_status_t (*compile)(const solaris_config_view_t *view, const solaris_inbound_compile_context_t *context,
                                  solaris_budget_t *budget, void **config, solaris_inbound_config_info_t *info,
                                  const solaris_config_sink_t *diag);

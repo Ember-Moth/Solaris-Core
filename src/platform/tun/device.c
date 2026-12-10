@@ -19,6 +19,7 @@ static void destroyed(void *context)
     solaris_tun_device_t *d = context;
     d->ops->dispose(d);
     if (d->accepted) d->options.on_close(d->options.context, d->status);
+    if (d->options.parent) solaris_scope_release(d->options.parent);
     solaris_memory_free(d);
 }
 solaris_status_t solaris_tun_device_normalize(const solaris_tun_device_options_t *options, solaris_tun_device_options_t *out)
@@ -27,6 +28,8 @@ solaris_status_t solaris_tun_device_normalize(const solaris_tun_device_options_t
         options->kind < SOLARIS_TUN_DEVICE_FD || options->kind > SOLARIS_TUN_DEVICE_WINTUN ||
         options->framing > SOLARIS_TUN_FRAMING_DARWIN) return SOLARIS_EINVAL;
     if (!solaris_executor_is_owner(options->owner)) return SOLARIS_ETHREAD;
+    if (options->parent && (options->parent->owner != options->owner || options->parent->cancelled ||
+        options->parent->finishing)) return SOLARIS_EINVAL;
     if (!solaris_executor_accepting(options->owner)) return SOLARIS_ECLOSED;
     *out = *options;
     if (out->mtu == 0u) out->mtu = 1500u;
@@ -43,7 +46,9 @@ solaris_status_t solaris_tun_device_init(solaris_tun_device_t *d,
     d->ops = ops; d->options = *options;
     if (name != NULL) memcpy(d->name, name, strlen(name) + 1u);
     d->options.name = d->name; d->options.wintun_library = NULL;
-    return solaris_scope_init(&d->scope, options->owner, cancelled, destroyed, d);
+    solaris_status_t rc = solaris_scope_init(&d->scope, options->owner, cancelled, destroyed, d);
+    if (rc == SOLARIS_OK && options->parent) solaris_scope_retain(options->parent);
+    return rc;
 }
 void solaris_tun_device_fail(solaris_tun_device_t *d, solaris_status_t status)
 {

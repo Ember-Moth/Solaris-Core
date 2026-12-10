@@ -150,8 +150,11 @@ static void child_closed(void *context, solaris_stream_t *stream, solaris_status
 }
 static const solaris_stream_callbacks_t stream_callbacks = {child_opened, child_data, child_eof, NULL, child_closed};
 static solaris_status_t accept_connection(void *context, const solaris_address_t *source,
-    const solaris_address_t *destination, solaris_stream_callbacks_t *callbacks, void **stream_context)
+    const solaris_address_t *destination, solaris_stream_t *stream, solaris_stream_callbacks_t *callbacks,
+    void **stream_context, const solaris_inbound_admission_t *admission)
 {
+    (void)stream;
+    (void)admission;
     environment_t *env = context;
     CHECK(solaris_address_equal(source, &env->original_source) && solaris_address_equal(destination, &env->original_destination));
     CHECK(++env->accepted == 1u); *callbacks = stream_callbacks; *stream_context = env;

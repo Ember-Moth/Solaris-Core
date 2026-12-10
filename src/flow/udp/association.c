@@ -911,7 +911,7 @@ solaris_status_t solaris_udp_dispatcher_create(const solaris_udp_dispatcher_opti
     if (out == NULL)
         return SOLARIS_EINVAL;
     *out = NULL;
-    if (options == NULL || options->budget == NULL || options->select == NULL || options->workers == NULL ||
+    if (options == NULL || options->budget == NULL || options->workers == NULL ||
         options->worker_count == 0u || options->workers[0] == NULL ||
         ((options->resolve == NULL) != (options->cancel_resolve == NULL)))
         return SOLARIS_EINVAL;
@@ -996,6 +996,8 @@ static solaris_status_t submit(solaris_udp_dispatcher_t *dispatcher, const solar
         reply->retain == NULL || reply->release == NULL || normalize_key(key, &normalized_key) != SOLARIS_OK ||
         normalize_address(target, &normalized_target, 0) != SOLARIS_OK || normalized_target.port == 0u)
         return SOLARIS_EINVAL;
+    if (!routed && !dispatcher->options.select)
+        return SOLARIS_ENOTSUP;
     if (payload->length > 65527u)
         return SOLARIS_EMSGSIZE;
     /* Observed admissions are owner operations, so registration and the first

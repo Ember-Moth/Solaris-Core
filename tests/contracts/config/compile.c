@@ -337,6 +337,7 @@ static void listeners(void) {
     invalid(DIRECT "[Listener]\nx = http, localhost, 7890\n", SOLARIS_EINVAL);
     invalid(DIRECT "[Listener]\nx = http, 127.0.0.1, 0\n", SOLARIS_EINVAL);
     invalid(DIRECT "[Listener]\nx = http, listen=127.0.0.1, port=7890\n", SOLARIS_EINVAL);
+    invalid(DIRECT "[Listener]\nx = socks5, udp-relay=false\n", SOLARIS_EINVAL);
     invalid(DIRECT "[Listener]\nx = http, 127.0.0.1, 1, udp-relay=false\n", SOLARIS_ENOTSUP);
     invalid(DIRECT "[Listener]\nx = socks5, 127.0.0.1, 0\n", SOLARIS_EINVAL);
     listener_error("x = socks5, 127.0.0.1, 1, authentication=missing", "missing", "Listener[0].authentication",

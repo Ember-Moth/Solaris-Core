@@ -54,8 +54,10 @@ def decode(wire):
 
 
 class Harness:
-    def __init__(self, binary):
-        self.process = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    def __init__(self, binary, arguments=(), fds=()):
+        kwargs = {'pass_fds': fds} if fds else {}
+        self.process = subprocess.Popen([binary, *arguments], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, bufsize=0, **kwargs)
         self.chunks = queue.Queue()
         self.reader = threading.Thread(target=self._read_pipe, daemon=True)
         self.reader.start()

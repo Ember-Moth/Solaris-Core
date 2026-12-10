@@ -17,8 +17,7 @@
 #ifdef __APPLE__
 #include <TargetConditionals.h>
 #if !TARGET_OS_IPHONE
-#include <sys/kern_control.h>
-#include <sys/sys_domain.h>
+#include "platform/tun/darwin.h"
 #endif
 #elif defined(__linux__)
 #include <linux/if.h>
@@ -138,7 +137,7 @@ static solaris_status_t native_open(const solaris_tun_device_options_t *options,
     int value = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
     if (value < 0) return error_status(errno);
     struct ctl_info info; memset(&info, 0, sizeof(info));
-    memcpy(info.ctl_name, "com.apple.net.utun_control", sizeof("com.apple.net.utun_control"));
+    memcpy(info.ctl_name, SOLARIS_UTUN_CONTROL_NAME, sizeof(SOLARIS_UTUN_CONTROL_NAME));
     struct sockaddr_ctl address; memset(&address, 0, sizeof(address));
     address.sc_len = sizeof(address); address.sc_family = AF_SYSTEM; address.ss_sysaddr = AF_SYS_CONTROL;
     solaris_status_t rc = SOLARIS_OK;
@@ -146,7 +145,7 @@ static solaris_status_t native_open(const solaris_tun_device_options_t *options,
     address.sc_id = info.ctl_id; address.sc_unit = unit;
     if (rc == SOLARIS_OK && connect(value, (struct sockaddr *)&address, sizeof(address)) != 0) rc = error_status(errno);
     socklen_t size = 128u;
-    if (rc == SOLARIS_OK && getsockopt(value, SYSPROTO_CONTROL, 2 /* UTUN_OPT_IFNAME */, name, &size) != 0) rc = error_status(errno);
+    if (rc == SOLARIS_OK && getsockopt(value, SYSPROTO_CONTROL, UTUN_OPT_IFNAME, name, &size) != 0) rc = error_status(errno);
     name[127] = '\0';
     if (rc != SOLARIS_OK) { close(value); return rc; }
     *fd = value; *framing = SOLARIS_TUN_FRAMING_DARWIN; return SOLARIS_OK;

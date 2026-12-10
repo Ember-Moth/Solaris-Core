@@ -23,6 +23,7 @@ typedef struct system_entry {
     system_stack_t *stack;
     system_family_t *family;
     solaris_address_t source, destination;
+    solaris_inbound_admission_t admission;
     system_child_t *child;
     uint64_t expires_ns, generation;
     uint32_t initial_sequence;
@@ -67,6 +68,8 @@ static void release_entry(system_entry_t *entry)
     assert(port->owner != 0u);
     port->owner = 0u; port->available_ns = later(now_ns(entry->stack), SYSTEM_QUARANTINE_NS);
     entry->state = ENTRY_FREE;
+    if (entry->admission.release) entry->admission.release(entry->admission.context);
+    entry->admission = (solaris_inbound_admission_t){0};
 }
 static void expire_entry(system_entry_t *entry, solaris_status_t status)
 {
@@ -107,6 +110,7 @@ static void destroyed(void *context)
     system_stack_t *stack = context;
     assert(stack->ipv4.listener == NULL && stack->ipv6.listener == NULL && stack->timer == NULL && stack->children == NULL);
     if (stack->accepted) stack->options.on_close(stack->options.context, stack->status);
+    if (stack->scope.owner && stack->options.parent) solaris_scope_release(stack->options.parent);
     solaris_memory_free(stack->ipv4.ports); solaris_memory_free(stack->ipv6.ports);
     solaris_memory_free(stack->entries); solaris_memory_free(stack->scratch); solaris_memory_free(stack);
 }
@@ -208,9 +212,15 @@ static solaris_status_t accepted(void *context, const solaris_address_t *peer, c
     stack->children = child; solaris_scope_retain(&stack->scope);
     /* Copy addresses: accept may close the stack or retire/reuse this slot. */
     solaris_address_t source = entry->source, destination = entry->destination;
+    solaris_inbound_admission_t admission = entry->admission;
+    entry->admission = (solaris_inbound_admission_t){0};
     solaris_status_t rc = stack->options.accept(stack->options.context, &source, &destination,
-        &child->callbacks, &child->context);
-    if (rc != SOLARIS_OK) { child_unlink(child); return rc; }
+        stream, &child->callbacks, &child->context, &admission);
+    if (admission.release) admission.release(admission.context);
+    if (rc != SOLARIS_OK) {
+        if (entry->state == ENTRY_PENDING && entry->generation == child->generation) release_entry(entry);
+        child_unlink(child); return rc;
+    }
     /* Success transfers callback/context ownership even if accept reentered
      * close or replaced the mapping. Such a child still gets open then close. */
     child->stream = stream;
@@ -290,6 +300,10 @@ static solaris_status_t allocate_entry(system_stack_t *stack, system_family_t *f
         memset(entry, 0, sizeof(*entry)); entry->stack = stack; entry->family = family;
         entry->source = packet->source; entry->destination = packet->destination; entry->port = port;
         entry->generation = ++stack->generation; entry->initial_sequence = sequence; entry->state = ENTRY_PENDING;
+        if (stack->options.capture) {
+            solaris_status_t rc = stack->options.capture(stack->options.context, &entry->admission);
+            if (rc != SOLARIS_OK) { entry->state = ENTRY_FREE; return rc; }
+        }
         candidate->owner = (uint32_t)slot + 1u; touch(entry, now); *out = entry; return SOLARIS_OK;
     }
     return SOLARIS_EAGAIN;
@@ -341,7 +355,8 @@ static solaris_status_t input(void *context, const uint8_t *bytes, size_t size)
     }
     if (created && rc != SOLARIS_OK && entry->state == ENTRY_PENDING) {
         /* Rejected emit owns nothing, so no kernel connection can exist. */
-        family->ports[entry->port].owner = 0u; entry->state = ENTRY_FREE;
+        release_entry(entry);
+        family->ports[entry->port].available_ns = 0; /* Never exposed to the host stack. */
     } else if (rc == SOLARIS_OK && entry->state != ENTRY_FREE) {
         if (entry->state != ENTRY_DRAINING) touch(entry, now);
         /* Forward RST like any TCP segment. Its sequence validity belongs to
@@ -363,6 +378,8 @@ solaris_status_t solaris_tun_system_create_with_services(const solaris_tun_stack
     if (options == NULL || options->owner == NULL || options->emit == NULL || options->accept == NULL || options->on_close == NULL)
         return SOLARIS_EINVAL;
     if (!solaris_executor_is_owner(options->owner)) return SOLARIS_ETHREAD;
+    if (options->parent && (options->parent->owner != options->owner || options->parent->cancelled ||
+        options->parent->finishing)) return SOLARIS_EINVAL;
     if (options->include_all_networks) return SOLARIS_ENOTSUP;
     if (!valid_pair(&options->address4, &options->peer4, SOLARIS_ADDRESS_IPV4) ||
         !valid_pair(&options->address6, &options->peer6, SOLARIS_ADDRESS_IPV6) ||
@@ -387,6 +404,7 @@ solaris_status_t solaris_tun_system_create_with_services(const solaris_tun_stack
     memset(stack->entries, 0, selected.flow_limit * sizeof(*stack->entries));
     solaris_status_t rc = solaris_scope_init(&stack->scope, options->owner, cancelled, destroyed, stack);
     if (rc != SOLARIS_OK) { destroyed(stack); return rc; }
+    if (options->parent) solaris_scope_retain(options->parent);
     rc = create_family(stack, &stack->ipv4, &selected.address4, &selected.peer4);
     if (rc == SOLARIS_OK) rc = create_family(stack, &stack->ipv6, &selected.address6, &selected.peer6);
     if (rc == SOLARIS_OK) rc = schedule_timer(stack);

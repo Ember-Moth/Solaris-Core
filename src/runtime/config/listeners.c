@@ -22,9 +22,11 @@ solaris_status_t solaris_config_get_listener(const solaris_config_t *config, siz
     out->id = source->id;
     (void)snprintf(out->name, sizeof(out->name), "%s", source->name);
     (void)snprintf(out->type, sizeof(out->type), "%s", source->module->name);
-    solaris_status_t rc = address_text(&source->listen, out->address);
-    if (rc != SOLARIS_OK)
-        return rc;
+    if (source->module->address) {
+        solaris_status_t rc = address_text(&source->listen, out->address);
+        if (rc != SOLARIS_OK)
+            return rc;
+    }
     memcpy(out->configured_address, out->address, sizeof(out->address));
     memcpy(out->requested_address, out->address, sizeof(out->address));
     out->port = out->configured_port = out->requested_port = source->listen.port;
@@ -197,8 +199,15 @@ solaris_status_t solaris_config_plan_bindings(solaris_config_bundle_t *bundle, s
         if (binding->owner_index >= bundle->owner_count || bundle->owners[binding->owner_index].owner != owner)
             return SOLARIS_EINVAL;
         solaris_status_t rc = assign_auth_revision(manager, binding, previous);
+        if (rc == SOLARIS_OK && !binding->key.transports)
+            rc = solaris_config_source_plan(binding, request, previous, owner, bundle->revision,
+                                            &bundle->infos[i].source_generation);
         if (rc != SOLARIS_OK)
             return rc;
+        if (binding->source_rebuild) {
+            bundle->infos[i].source_interrupted = 1;
+            bundle->source_rebuild_count++;
+        }
     }
     return SOLARIS_OK;
 }
@@ -230,12 +239,19 @@ solaris_status_t solaris_config_owner_bind_listeners(solaris_config_owner_t *own
             bundle->infos[i].port = bound.port;
             (void)address_text(&bound, bundle->infos[i].address);
         }
+        if (binding->source) {
+            if (!binding->source_rebuild) {
+                solaris_status_t rc = solaris_config_source_start(binding, &owner->scope, &owner->error);
+                if (rc != SOLARIS_OK) return rc;
+            }
+            continue;
+        }
         const solaris_config_listener_t *definition = binding->definition;
         const solaris_inbound_services_t services = {
             .owner = owner->owner, .scope = &owner->scope, .bound = bound, .id = definition->id,
             .tracker = bundle->manager->tracker, .traffic = bundle->manager->traffic,
             .context = binding, .authenticate = definition->info.auth ? authenticate : NULL,
-            .route = solaris_config_route, .dns_binding = bundle->dns_binding, .dns_view = &bundle->dns_lookup_view
+            .route = solaris_config_route
         };
         solaris_error_t *error = &owner->error;
         solaris_status_t rc = definition->module->create(definition->config, &services, &binding->instance, error);
@@ -254,6 +270,7 @@ void solaris_config_owner_detach_listeners(solaris_config_owner_t *owner, int fo
         solaris_config_binding_t *binding = &bundle->bindings[i];
         if (binding->owner_index != owner->index)
             continue;
+        solaris_config_source_detach(binding, &owner->scope);
         if (binding->slot) {
             solaris_config_slot_t *slot = binding->slot;
             binding->slot = NULL;
@@ -289,16 +306,18 @@ static solaris_status_t capture_slot(solaris_config_manager_t *manager, solaris_
     *out = NULL;
     return SOLARIS_ECLOSED;
 }
-static solaris_status_t send_reply(void *context, const solaris_address_t *peer, const solaris_slice_t *slice,
-                                   solaris_io_done_fn done, void *user)
+static solaris_status_t send_reply(void *context, const solaris_address_t *local, const solaris_address_t *peer,
+                                   const solaris_slice_t *slice, solaris_io_done_fn done, void *user)
 {
+    (void)local;
     return solaris_config_slot_send(context, peer, slice, done, user);
 }
-static solaris_inbound_admission_t capture_view(solaris_config_admission_t *admission)
+solaris_inbound_admission_t solaris_config_admission_view(solaris_config_admission_t *admission)
 {
     return (solaris_inbound_admission_t){.context = admission,
         .retain = solaris_config_admission_retain_hook, .release = solaris_config_admission_release_hook,
-        .config_revision = admission->bundle->revision, .selection_revision = admission->control->revision};
+        .config_revision = admission->bundle->revision, .selection_revision = admission->control->revision,
+        .dns_binding = admission->bundle->dns_binding, .dns_view = &admission->bundle->dns_lookup_view};
 }
 void solaris_config_slot_packet(void *context, solaris_config_slot_t *slot, solaris_executor_t *owner,
                                 const solaris_address_t *peer, const solaris_buffer_t *packet)
@@ -310,8 +329,8 @@ void solaris_config_slot_packet(void *context, solaris_config_slot_t *slot, sola
     if (instance->state && instance->ops->packet) {
         solaris_config_slot_retain(slot);
         admission->udp_reply_slot = slot;
-        const solaris_inbound_sender_t sender = {slot, send_reply};
-        const solaris_inbound_admission_t capture = capture_view(admission);
+        const solaris_inbound_sender_t sender = {.context = slot, .send = send_reply};
+        const solaris_inbound_admission_t capture = solaris_config_admission_view(admission);
         (void)instance->ops->packet(instance->state, &sender, peer, packet, &capture);
     }
     solaris_config_admission_release(admission);
@@ -325,8 +344,9 @@ solaris_status_t solaris_config_slot_accept(void *context, solaris_config_slot_t
     solaris_status_t rc = capture_slot(context, slot, owner, &admission);
     if (rc != SOLARIS_OK)
         return rc;
+    admission->recapture_udp = 1;
     solaris_inbound_instance_t *instance = &admission->binding->instance;
-    const solaris_inbound_admission_t capture = capture_view(admission);
+    const solaris_inbound_admission_t capture = solaris_config_admission_view(admission);
     rc = instance->state && instance->ops->accept
              ? instance->ops->accept(instance->state, peer, local, stream, callbacks, stream_context, &capture)
              : SOLARIS_ECLOSED;

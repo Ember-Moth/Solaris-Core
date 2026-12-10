@@ -29,8 +29,8 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | 配置与控制 SDK | 离线编译、prepare/commit、模式/节点选择、owned 节点组/连接快照、连接关闭、流量、可取消测速与有界日志已公开；取消、乱序完成与回调屏障已实现 | M2-05a–d 已接通 |
 | prepare/commit/retire 配置事务 | 运行时 bundle、全局 revision CAS、物理监听复用/端口交换、失败回滚及旧连接/UDP lane 保活已接通；显式 stop 清空并排空全部代际 | M2-06 主配置/监听路径；完整配置差分与 M2-07 证据见开发计划 |
 | 最小系统域名解析 | TCP 与 UDP association 使用 getaddrinfo；底层 Direct UDP send 仍只接收数值地址 | M1-04/M1-05 |
-| DNS policy/DoH/DoT/Fake-IP | DNS/hosts/cache、UDP/TCP 服务、原生域名策略、RCODE 失败转移、经节点/组的 TCP 上游出口与静态/运行时依赖环检查已接入并经 `.conf` → SDK 验证；Fake-IP 答复与代理入站恢复已接入；`tls://` DoT 与 `https://` DoH（仅 HTTP/2）连接池已接入；DoH HTTP/1.1、TUN 接线未完成 | M3-01–M3-03 / G-UDP |
-| 双栈 TUN 内部入站 | lwIP/system TCP、UDP association、宿主 packet/FD、Apple/Linux native 与 Wintun backend 已实现；合成 IP、回环 socket、模拟 ring 验证，真实系统路由/驱动未验收；[限制与用法](TUN.md) | M3-04 部分提前实现 / G-LIFE/G-UDP |
+| DNS policy/DoH/DoT/Fake-IP | DNS/hosts/cache、UDP/TCP 服务、原生域名策略、RCODE 失败转移、经节点/组的 TCP 上游出口与静态/运行时依赖环检查已接入并经 `.conf` → SDK 验证；Fake-IP 答复与代理入站恢复已接入；`tls://` DoT 与 `https://` DoH（仅 HTTP/2）连接池已接入；DoH HTTP/1.1 未完成 | M3-01–M3-03 / G-UDP |
+| 双栈 TUN 入站 | `[Listener]` 的 `tun` 类型和 C SDK 的 FD/packet I/O，lwIP/system、异步规则路由、UDP/TCP DNS 劫持、Fake-IP 恢复；Apple 提供 NetworkExtension utun FD 查找；native/Wintun 仍为内部接口。[限制与用法](TUN.md) | M3-T01/T03/C01 部分，实际 Extension/驱动与多 owner 待验证 |
 | Android/Apple 系统 VPN 与薄绑定 | 尚未实现/真机未验证 | M3-05–M3-06 / G-DEVICE |
 | Provider、健康策略、Geo/进程/逻辑规则、持久化 | 尚未实现（`RULE-SET` 宿主命名资源已随 CFG-06 交付，不含自动下载/Geo `.dat`/逻辑组合） | M4 / G-CONFIG/G-RELOAD |
 | 内部 select/固定 plan | 共享选择修订、worker 实例、存量 plan 固定；公开 mode/select 使用配置 revision 检查；reload 在提交点迁移最新仍有效选择，快照提供重置原因 | M1-07 / M2-01 / G-WORKER |

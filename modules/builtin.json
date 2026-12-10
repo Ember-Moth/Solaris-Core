@@ -8,7 +8,8 @@
         "src/api/common/version.c",
         "src/api/observe/probe.c",
         "src/api/observe/observe.c",
-        "src/api/platform/network.c"
+        "src/api/platform/network.c",
+        "src/platform/tun/discovery.c"
       ],
       "dependencies": []
     },
@@ -29,6 +30,7 @@
         "src/runtime/config/worker.c",
         "src/runtime/config/manager.c",
         "src/runtime/config/listeners.c",
+        "src/runtime/config/sources.c",
         "src/runtime/config/dns_service.c",
         "src/runtime/config/fakeip.c",
         "src/runtime/config/route.c",
@@ -145,7 +147,8 @@
       "sources": [
         "src/dns/service/view.c",
         "src/dns/service/service.c",
-        "src/dns/service/lookup.c"
+        "src/dns/service/lookup.c",
+        "src/dns/listener/listener.c"
       ],
       "dependencies": [],
       "requires": [
@@ -159,7 +162,7 @@
       "name": "dns_listener",
       "option": "SOLARIS_ENABLE_DNS_LISTENER",
       "inbound_descriptors": ["solaris_inbound_dns"],
-      "sources": ["src/dns/listener/listener.c"],
+      "sources": ["src/dns/listener/module.c"],
       "dependencies": [],
       "requires": ["dns_service"]
     },
@@ -496,13 +499,17 @@
       "dependencies": [],
       "requires": [
         "io",
-        "runtime"
+        "runtime",
+        "route_policy",
+        "connection_observation"
       ]
     },
     {
       "name": "tun",
       "option": "SOLARIS_ENABLE_TUN",
+      "inbound_descriptors": ["solaris_inbound_tun"],
       "sources": [
+        "src/adapters/inbound/tun/module.c",
         "src/adapters/inbound/tun/inbound.c",
         "src/platform/tun/device.c",
         "src/platform/tun/posix.c",
@@ -517,7 +524,8 @@
         "io",
         "ip_packet",
         "tcp_relay",
-        "udp_association"
+        "udp_association",
+        "dns_service"
       ]
     },
     {
@@ -760,6 +768,8 @@
     "solaris_log_snapshot_get_record",
     "solaris_socket_policy_complete",
     "solaris_platform_get_capabilities",
+    "solaris_platform_find_utun",
+    "solaris_engine_input_packet",
     "solaris_network_options_init",
     "solaris_network_snapshot_create",
     "solaris_network_snapshot_retain",

@@ -256,9 +256,14 @@ solaris_status_t solaris_fakeip_reverse(solaris_fakeip_store_t *s, const solaris
     solaris_status_t rc = owner(s); if (rc != SOLARIS_OK) return rc;
     if (!s->running) return SOLARIS_ECLOSED;
     if (!a || (a->family != 4u && a->family != 6u) || a->scope_id) return SOLARIS_EINVAL;
-    observe_all(s, now_ms(s));
+    uint64_t now = now_ms(s);
+    observe_all(s, now);
     fakeip_entry_t *e = find_address(s, a);
-    return e ? make_lease(s, e, out) : SOLARIS_EACCESS;
+    /* Quarantine reserves the number, not a usable mapping. Existing
+     * flows with a pin still hold their name after the advertised TTL. */
+    if (!e || (now >= e->visible_until && !atomic_load_explicit(&e->pins, memory_order_acquire)))
+        return SOLARIS_EACCESS;
+    return make_lease(s, e, out);
 }
 solaris_status_t solaris_fakeip_mark_visible(solaris_fakeip_store_t *s, const solaris_fakeip_lease_t *lease, uint64_t ttl)
 {

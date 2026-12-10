@@ -2,6 +2,7 @@
 #include "contracts/flow/tcp.h"
 #include "contracts/flow/udp.h"
 #include "codec/ip/packet.h"
+#include "dns/listener/listener.h"
 #include "solaris_builtin_modules.h"
 #include <assert.h>
 #include <string.h>
@@ -18,11 +19,13 @@ struct solaris_tun {
     solaris_tun_device_t *device;
     solaris_udp_dispatcher_t *udp;
     solaris_udp_reply_endpoint_t reply;
+    solaris_inbound_instance_t dns;
     tcp_entry_t *tcp;
     solaris_tun_snapshot_t stats;
     solaris_status_t status;
     uint32_t fragment_id;
     int accepted, input_active, emitting;
+    solaris_address_t dns_targets[];
 };
 static void close_with_status(solaris_tun_t *tun, solaris_status_t status)
 {
@@ -34,6 +37,7 @@ static void cancel(void *context)
 {
     solaris_tun_t *tun = context;
     tun->stats.closing = 1;
+    if (tun->dns.state) tun->dns.ops->close(tun->dns.state);
     if (tun->device) solaris_tun_device_close(tun->device);
     if (tun->stack) tun->stack->ops->close(tun->stack->state);
     if (tun->udp) (void)solaris_udp_dispatcher_close(tun->udp);
@@ -42,12 +46,13 @@ static void cancel(void *context)
 static void finished(void *context)
 {
     solaris_tun_t *tun = context;
-    assert(!tun->device && !tun->stack && !tun->tcp);
+    assert(!tun->device && !tun->stack && !tun->tcp && !tun->dns.state);
     if (tun->udp) {
         solaris_status_t rc = solaris_udp_dispatcher_destroy(tun->udp);
         assert(rc == SOLARIS_OK); (void)rc;
     }
     if (tun->accepted) tun->options.on_close(tun->options.context, &tun->stats, tun->status);
+    if (tun->options.parent) solaris_scope_release(tun->options.parent);
     solaris_memory_free(tun);
 }
 static solaris_status_t emit(void *context, const uint8_t *packet, size_t length)
@@ -76,37 +81,57 @@ static void tcp_closed(void *context, solaris_status_t status)
     solaris_memory_free(entry);
     solaris_scope_release(&tun->scope);
 }
+static solaris_status_t capture(void *context, solaris_inbound_admission_t *out)
+{
+    solaris_tun_t *tun = context;
+    return tun->scope.cancelled ? SOLARIS_ECLOSED : tun->options.capture(tun->options.context, out);
+}
+static solaris_status_t route_options(solaris_tun_t *tun, const solaris_inbound_admission_t *admission,
+    uint32_t protocol, const solaris_address_t *source, const solaris_address_t *destination,
+    solaris_route_options_t *out)
+{
+    const solaris_inbound_request_t request = {.protocol = protocol, .network = protocol,
+        .inbound_id = tun->options.inbound_id, .source = *source, .destination = *destination};
+    solaris_status_t rc = tun->options.route(admission->context, tun->scope.owner, &request, out);
+    if (rc == SOLARIS_OK) {
+        out->metadata.source = *source;
+        out->metadata.destination = *destination;
+        out->metadata.inbound_id = request.inbound_id;
+        out->metadata.network = protocol;
+        out->timeout_ms = tun->options.open_timeout_ms;
+    }
+    return rc;
+}
+static int dns_target(const solaris_tun_t *tun, const solaris_address_t *destination)
+{
+    for (size_t i = 0; i < tun->options.dns_target_count; ++i)
+        if (solaris_address_equal(&tun->dns_targets[i], destination)) return 1;
+    return 0;
+}
 static solaris_status_t accept_tcp(void *context, const solaris_address_t *source,
-    const solaris_address_t *destination, solaris_stream_callbacks_t *callbacks, void **stream_context)
+    const solaris_address_t *destination, solaris_stream_t *stream, solaris_stream_callbacks_t *callbacks,
+    void **stream_context, const solaris_inbound_admission_t *admission)
 {
     solaris_tun_t *tun = context;
     if (tun->scope.cancelled) return SOLARIS_ECLOSED;
+    if (dns_target(tun, destination))
+        return tun->dns.ops->accept(tun->dns.state, source, destination, stream, callbacks, stream_context, admission);
     if (tun->stats.active_tcp >= tun->options.tcp_flow_limit) return SOLARIS_EAGAIN;
     tcp_entry_t *entry = solaris_memory_allocate(solaris_executor_budget(tun->scope.owner), sizeof(*entry));
     if (!entry) return SOLARIS_ENOMEM;
     memset(entry, 0, sizeof(*entry)); entry->tun = tun;
-    solaris_dial_plan_t plan; memset(&plan, 0, sizeof(plan));
-    solaris_status_t rc = tun->options.select(tun->options.context, tun->scope.owner, SOLARIS_IP_TCP,
-        source, destination, &plan);
-    if (rc == SOLARIS_OK && tun->scope.cancelled) rc = SOLARIS_ECLOSED;
+    solaris_route_options_t route = {0};
+    solaris_status_t rc = route_options(tun, admission, SOLARIS_IP_TCP, source, destination, &route);
     if (rc == SOLARIS_OK) {
-        solaris_tcp_relay_options_t options = {.owner = tun->scope.owner, .destination = *destination,
+        solaris_tcp_relay_options_t options = {.owner = tun->scope.owner, .route = &route, .tracker = tun->options.tracker,
             .pending_byte_limit = tun->options.pending_byte_limit, .context = entry, .on_close = tcp_closed};
-        rc = solaris_tcp_relay_prepare(&options, &plan, callbacks, stream_context, &entry->relay);
+        rc = solaris_tcp_relay_prepare(&options, NULL, callbacks, stream_context, &entry->relay);
+        if (route.release) route.release(route.context);
     }
-    if (rc != SOLARIS_OK) {
-        (void)solaris_dial_plan_release(&plan); solaris_memory_free(entry); return rc;
-    }
+    if (rc != SOLARIS_OK) { solaris_memory_free(entry); return rc; }
     entry->next = tun->tcp; tun->tcp = entry; tun->stats.active_tcp++;
     solaris_scope_retain(&tun->scope);
     return SOLARIS_OK;
-}
-static solaris_status_t udp_select(void *context, solaris_executor_t *owner,
-    const solaris_udp_key_t *key, const solaris_address_t *destination, solaris_udp_plan_t *out)
-{
-    solaris_tun_t *tun = context;
-    if (tun->scope.cancelled) return SOLARIS_ECLOSED;
-    return tun->options.select(tun->options.context, owner, SOLARIS_IP_UDP, &key->source, destination, out);
 }
 static void retain(void *context) { solaris_scope_retain(&((solaris_tun_t *)context)->scope); }
 static void release(void *context) { solaris_scope_release(&((solaris_tun_t *)context)->scope); }
@@ -149,16 +174,47 @@ static solaris_status_t emit_udp(solaris_tun_t *tun, const solaris_buffer_t *buf
     }
     solaris_buffer_release(fragment); return rc;
 }
+static solaris_status_t reply_packet(solaris_tun_t *tun, const solaris_address_t *source,
+    const solaris_address_t *peer, const solaris_slice_t *payload)
+{
+    if (tun->scope.cancelled) return SOLARIS_ECLOSED;
+    solaris_buffer_t *packet;
+    solaris_status_t rc = solaris_ip_udp(solaris_executor_budget(tun->scope.owner), source, peer,
+        solaris_buffer_data(payload->buffer) + payload->offset, payload->length, &packet);
+    if (rc != SOLARIS_OK) return rc;
+    rc = emit_udp(tun, packet); solaris_buffer_release(packet); return rc;
+}
 static solaris_status_t udp_reply(void *context, uint64_t generation, const solaris_udp_key_t *key,
     const solaris_address_t *peer, const solaris_buffer_t *payload)
 {
     solaris_tun_t *tun = context;
-    if (tun->scope.cancelled || generation != tun->options.generation) return SOLARIS_ECLOSED;
-    solaris_buffer_t *packet;
-    solaris_status_t rc = solaris_ip_udp(solaris_executor_budget(tun->scope.owner), peer, &key->source,
-        solaris_buffer_data(payload), solaris_buffer_length(payload), &packet);
-    if (rc != SOLARIS_OK) return rc;
-    rc = emit_udp(tun, packet); solaris_buffer_release(packet); return rc;
+    if (generation != tun->options.generation) return SOLARIS_ECLOSED;
+    const solaris_slice_t slice = {payload, 0, solaris_buffer_length(payload)};
+    return reply_packet(tun, peer, &key->source, &slice);
+}
+typedef struct dns_write {
+    solaris_deferred_t deferred;
+    solaris_io_done_fn done;
+    void *context;
+} dns_write_t;
+static void dns_write_done(void *context)
+{
+    dns_write_t *write = context;
+    write->done(write->context, SOLARIS_OK);
+    solaris_memory_free(write);
+}
+static solaris_status_t dns_send(void *context, const solaris_address_t *local, const solaris_address_t *peer,
+    const solaris_slice_t *payload, solaris_io_done_fn done, void *user)
+{
+    solaris_tun_t *tun = context;
+    dns_write_t *write = solaris_memory_allocate(solaris_executor_budget(tun->scope.owner), sizeof(*write));
+    if (!write) return SOLARIS_ENOMEM;
+    solaris_status_t rc = reply_packet(tun, local, peer, payload);
+    if (rc != SOLARIS_OK) { solaris_memory_free(write); return rc; }
+    *write = (dns_write_t){.deferred = {.run = dns_write_done, .context = write}, .done = done, .context = user};
+    rc = solaris_executor_defer(tun->scope.owner, &write->deferred);
+    assert(rc == SOLARIS_OK); (void)rc;
+    return SOLARIS_OK;
 }
 static void udp_sent(void *context, solaris_status_t status)
 {
@@ -194,7 +250,7 @@ solaris_status_t solaris_tun_create(const solaris_tun_options_t *options, solari
 {
     if (!out) return SOLARIS_EINVAL;
     *out = NULL;
-    if (!options || !options->owner || !options->select || !options->on_close ||
+    if (!options || !options->owner || !options->capture || !options->route || !options->on_close ||
         (!options->device.kind && !options->emit) ||
         (options->stack != SOLARIS_TUN_STACK_LWIP && options->stack != SOLARIS_TUN_STACK_SYSTEM) ||
         options->mtu < 576u || options->mtu > 65535u ||
@@ -204,31 +260,46 @@ solaris_status_t solaris_tun_create(const solaris_tun_options_t *options, solari
         !options->udp_mapping_limit || !options->pending_packet_limit ||
         options->pending_byte_limit < 65536u || options->pending_byte_limit > 16777216u ||
         !options->idle_timeout_ms || options->idle_timeout_ms > 86400000u ||
+        options->dns_target_count > SOLARIS_TUN_DNS_MAX_TARGETS ||
+        (options->dns_target_count && !options->dns_targets) ||
         !options->open_timeout_ms || options->open_timeout_ms > 3600000u) return SOLARIS_EINVAL;
     if (!solaris_executor_is_owner(options->owner)) return SOLARIS_ETHREAD;
+    if (options->parent && (options->parent->owner != options->owner || options->parent->cancelled ||
+        options->parent->finishing)) return SOLARIS_EINVAL;
     /* System listeners bind the host's configured interface addresses. A new
      * native device cannot be configured inside this one-stage constructor.
      * Open/configure it first, then use host packet I/O or a preconfigured fd. */
     if (options->stack == SOLARIS_TUN_STACK_SYSTEM && options->device.kind &&
         options->device.kind != SOLARIS_TUN_DEVICE_FD) return SOLARIS_ENOTSUP;
-    solaris_tun_t *tun = solaris_memory_allocate(solaris_executor_budget(options->owner), sizeof(*tun));
+    size_t dns_bytes = options->dns_target_count * sizeof(*options->dns_targets);
+    solaris_tun_t *tun = solaris_memory_allocate(solaris_executor_budget(options->owner), sizeof(*tun) + dns_bytes);
     if (!tun) return SOLARIS_ENOMEM;
     memset(tun, 0, sizeof(*tun)); tun->options = *options; tun->status = SOLARIS_ECANCELLED;
+    if (dns_bytes) memcpy(tun->dns_targets, options->dns_targets, dns_bytes);
+    tun->options.dns_targets = NULL;
     if (!tun->options.generation) tun->options.generation = solaris_executor_generation(options->owner);
     tun->reply = (solaris_udp_reply_endpoint_t){ tun, tun->options.generation, retain, release, udp_reply };
     solaris_status_t rc = solaris_scope_init(&tun->scope, options->owner, cancel, finished, tun);
     if (rc != SOLARIS_OK) { solaris_memory_free(tun); return rc; }
+    if (options->parent) solaris_scope_retain(options->parent);
+    if (dns_bytes) {
+        rc = solaris_dns_client_listener_create(&tun->scope, &tun->dns);
+        if (rc != SOLARIS_OK) goto fail;
+    }
     solaris_executor_t *workers[] = { options->owner };
     solaris_udp_dispatcher_options_t udp; memset(&udp, 0, sizeof(udp));
     udp.workers = workers; udp.worker_count = 1; udp.budget = solaris_executor_budget(options->owner);
+    udp.tracker = options->tracker;
     udp.association_limit = options->udp_association_limit; udp.mapping_limit = options->udp_mapping_limit;
     udp.pending_byte_limit = options->pending_byte_limit; udp.pending_packet_limit = options->pending_packet_limit;
     udp.idle_timeout_ms = options->idle_timeout_ms; udp.open_timeout_ms = options->open_timeout_ms;
-    udp.context = tun; udp.select = udp_select;
+    udp.context = tun;
     rc = solaris_udp_dispatcher_create(&udp, &tun->udp);
     if (rc != SOLARIS_OK) goto fail;
     solaris_tun_stack_options_t stack; memset(&stack, 0, sizeof(stack));
-    stack.owner = options->owner; stack.context = tun; stack.emit = emit; stack.accept = accept_tcp;
+    stack.owner = options->owner; stack.parent = &tun->scope;
+    stack.context = tun; stack.emit = emit; stack.accept = accept_tcp;
+    stack.capture = capture;
     stack.on_close = stack_closed; stack.address4 = options->address4; stack.peer4 = options->peer4;
     stack.address6 = options->address6; stack.peer6 = options->peer6; stack.mtu = options->mtu;
     stack.flow_limit = options->tcp_flow_limit; stack.pending_byte_limit = options->pending_byte_limit;
@@ -245,7 +316,8 @@ solaris_status_t solaris_tun_create(const solaris_tun_options_t *options, solari
     if (rc != SOLARIS_OK) { solaris_scope_release(&tun->scope); goto fail; }
     if (options->device.kind) {
         solaris_tun_device_options_t device = options->device;
-        device.owner = options->owner; device.context = tun; device.mtu = options->mtu;
+        device.owner = options->owner; device.parent = &tun->scope;
+        device.context = tun; device.mtu = options->mtu;
         device.queue_packet_limit = options->pending_packet_limit; device.queue_byte_limit = options->pending_byte_limit;
         device.on_packet = device_packet; device.on_writable = NULL; device.on_close = device_closed;
         solaris_scope_retain(&tun->scope);
@@ -282,7 +354,23 @@ static solaris_status_t input_packet(solaris_tun_t *tun, const uint8_t *packet, 
             key.inbound_id = tun->options.inbound_id; key.inbound_generation = tun->options.generation;
             key.source = ip.source;
             solaris_slice_t slice = { payload, 0, ip.payload_length };
-            rc = solaris_udp_submit(tun->udp, &key, &ip.destination, &slice, &tun->reply, udp_sent, tun, NULL);
+            solaris_inbound_admission_t admission = {0};
+            rc = capture(tun, &admission);
+            if (rc == SOLARIS_OK) {
+                if (dns_target(tun, &ip.destination)) {
+                    const solaris_inbound_sender_t sender = {.context = tun, .send = dns_send, .local = ip.destination};
+                    rc = tun->dns.ops->packet(tun->dns.state, &sender, &ip.source, payload, &admission);
+                } else {
+                    solaris_route_options_t route = {0};
+                    rc = route_options(tun, &admission, SOLARIS_IP_UDP, &ip.source, &ip.destination, &route);
+                    if (rc == SOLARIS_OK) {
+                        rc = solaris_udp_submit_routed(tun->udp, &key, &ip.destination, &slice, &tun->reply,
+                            udp_sent, tun, NULL, &route);
+                        if (route.release) route.release(route.context);
+                    }
+                }
+                if (admission.release) admission.release(admission.context);
+            }
             solaris_buffer_release(payload);
         }
     } else {
@@ -315,6 +403,7 @@ solaris_status_t solaris_tun_input(solaris_tun_t *tun, const uint8_t *packet, si
     if (!solaris_executor_is_owner(tun->scope.owner)) return SOLARIS_ETHREAD;
     if (tun->scope.cancelled) return SOLARIS_ECLOSED;
     if (tun->input_active || tun->emitting) return SOLARIS_EBUSY;
+    if (tun->options.active && !tun->options.active(tun->options.context)) return SOLARIS_ECLOSED;
     tun->input_active = 1;
     solaris_status_t rc = input_packet(tun, packet, length);
     tun->input_active = 0;

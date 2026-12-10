@@ -28,7 +28,7 @@ def udp(source, destination, sport, dport, payload):
     return ip_packet(source, destination, 17, struct.pack('!HHHH', sport, dport, len(payload) + 8, 0) + payload)
 
 
-def take_udp(h, version, sport, dport):
+def take_udp(h, version, sport, dport, source=None, destination=None):
     fragments, size, ident = {}, None, None
     while size is None or sum(map(len, fragments.values())) != size:
         wire = h.take('P', lambda p: p[0] >> 4 == version and (p[9] == 17 if version == 4 else p[6] in (17, 44)))
@@ -61,8 +61,8 @@ def take_udp(h, version, sport, dport):
     assert struct.unpack_from('!HHH', segment) == (sport, dport, len(segment))
     pseudo = src + dst + (struct.pack('!BBH', 0, 17, size) if version == 4 else struct.pack('!I3xB', size, 17))
     assert checksum(pseudo + segment) == 0
-    assert str(ipaddress.ip_address(src)) == ('127.0.0.1' if version == 4 else '::1')
-    assert str(ipaddress.ip_address(dst)) == ('10.12.0.2' if version == 4 else 'fd12::2')
+    assert str(ipaddress.ip_address(src)) == (source or ('127.0.0.1' if version == 4 else '::1'))
+    assert str(ipaddress.ip_address(dst)) == (destination or ('10.12.0.2' if version == 4 else 'fd12::2'))
     return segment[8:]
 
 

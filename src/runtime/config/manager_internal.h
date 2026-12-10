@@ -22,10 +22,16 @@ typedef struct solaris_config_owner solaris_config_owner_t;
 typedef struct solaris_config_binding solaris_config_binding_t;
 typedef struct solaris_config_request solaris_config_request_t;
 typedef struct solaris_config_dns_egress solaris_config_dns_egress_t;
+typedef struct solaris_config_source solaris_config_source_t;
+typedef struct solaris_config_source_input {
+    solaris_config_packet_source_t attachment; /* Holds a duplicate in FD mode. */
+    int host_fd;
+} solaris_config_source_input_t;
 
 typedef enum solaris_bundle_state {
     BUNDLE_PREPARING = 0,
     BUNDLE_READY,
+    BUNDLE_SWITCHING, /* owner-level replacement or rollback is in flight */
     BUNDLE_ACTIVE,
     BUNDLE_RETIRING, /* superseded: listeners not yet detached */
     BUNDLE_DRAINING, /* listeners detached: waiting for active leases to hit 1 */
@@ -74,7 +80,11 @@ struct solaris_config_binding {
     const solaris_config_listener_t *definition;
     solaris_config_slot_key_t key;
     solaris_config_slot_t *slot;         /* owner-only */
-    solaris_inbound_instance_t instance; /* owner-only */
+    solaris_inbound_instance_t instance; /* socket module, owner-only */
+    solaris_config_source_t *source;     /* immutable allocation retained by the bundle */
+    int source_using;                   /* owner-only */
+    int source_rebuild;                 /* dormant until commit; replaces same listener ID */
+    int source_reused;                  /* shares the live instance of the base, never reopens it */
     uint32_t owner_index;
     uint64_t slot_id, auth_revision;
 };
@@ -108,7 +118,7 @@ struct solaris_config_bundle {
     solaris_dns_binding_t *dns_binding;
     solaris_dns_lookup_view_t dns_lookup_view;
     solaris_config_dns_egress_t *dns_egress; /* borrowed through dns_view */
-    size_t owner_count, binding_count, group_count;
+    size_t owner_count, binding_count, group_count, source_rebuild_count;
     uint64_t base_revision, revision, runtime_generation;
     solaris_bundle_state_t state;
     int dns_pending;
@@ -124,6 +134,8 @@ struct solaris_config_request {
     solaris_config_bind_override_t *overrides;
     solaris_address_t *override_addresses;
     size_t override_count;
+    solaris_config_source_input_t *source_inputs;
+    size_t source_count;
     void *trust;
     size_t trust_length;
     uint32_t fakeip_flags;
@@ -139,6 +151,14 @@ struct solaris_config_request {
     solaris_dns_lookup_view_t dns_lookup_view;
     solaris_config_dns_egress_t *dns_egress; /* borrowed through dns_view */
     solaris_snapshot_ref_t base;
+    /* Exactly one replacement or restoration is dispatched at a time. The
+     * base pin covers its old binding; the manager holds the candidate. */
+    solaris_deferred_t switch_owner;
+    solaris_control_completion_t switch_done;
+    size_t switch_cursor, switch_index;
+    solaris_status_t switch_status;
+    solaris_error_t switch_error;
+    int switch_revert, switch_restore_failed, switch_interrupted, switch_touched;
     solaris_config_bundle_t *bundle;
     solaris_prepared_config_t *prepared, *output;
     solaris_config_prepare_callback_t prepare_callback;
@@ -152,6 +172,7 @@ struct solaris_config_admission {
     solaris_control_view_t *control;
     solaris_config_slot_t *udp_reply_slot; /* owner-only retained reply endpoint */
     solaris_config_binding_t *binding;     /* optional logical/auth identity for TCP-to-UDP admission */
+    int recapture_udp;                     /* only a socket control stream can admit UDP later */
 };
 
 struct solaris_config_manager {
@@ -166,7 +187,7 @@ struct solaris_config_manager {
     solaris_traffic_counter_t *traffic;
     solaris_log_service_t *log;
     solaris_config_bundle_t *bundles;
-    solaris_config_request_t *preparing;
+    solaris_config_request_t *preparing, *switching;
     solaris_control_completion_t wake;
     int wake_pending, progressing;
     solaris_manager_lifecycle_t lifecycle;
@@ -211,6 +232,19 @@ solaris_status_t solaris_config_capture_current(solaris_config_manager_t *manage
                                                 solaris_config_admission_t **out);
 solaris_status_t solaris_config_route(void *context, solaris_executor_t *owner,
                                       const solaris_inbound_request_t *request, solaris_route_options_t *out);
+
+/* Module-owned packet sources (sources.c) */
+solaris_status_t solaris_config_copy_sources(solaris_config_request_t *request,
+    const solaris_config_listener_t *listeners, size_t count, const solaris_config_prepare_options_t *options);
+void solaris_config_dispose_sources(solaris_config_request_t *request);
+solaris_status_t solaris_config_source_plan(solaris_config_binding_t *binding, solaris_config_request_t *request,
+    const solaris_config_bundle_t *previous, solaris_executor_t *owner, uint64_t generation, uint64_t *effective);
+solaris_status_t solaris_config_source_start(solaris_config_binding_t *binding, solaris_scope_t *parent,
+    solaris_error_t *error);
+void solaris_config_source_detach(solaris_config_binding_t *binding, solaris_scope_t *parent);
+void solaris_config_source_release(solaris_config_source_t *source);
+void solaris_config_source_switch_owner(void *context);
+solaris_inbound_admission_t solaris_config_admission_view(solaris_config_admission_t *admission);
 
 /* Listener binding, overrides and slot dispatch (listeners.c) */
 solaris_status_t solaris_config_parse_overrides(solaris_config_request_t *request,

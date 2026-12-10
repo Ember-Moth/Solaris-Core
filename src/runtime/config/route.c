@@ -175,7 +175,7 @@ solaris_status_t solaris_config_route(void *context, solaris_executor_t *owner,
                                       const solaris_inbound_request_t *request, solaris_route_options_t *out)
 {
     solaris_config_admission_t *captured = context, *admission = captured;
-    if (request->network == SOLARIS_INBOUND_UDP) {
+    if (captured->recapture_udp && request->network == SOLARIS_INBOUND_UDP) {
         solaris_status_t rc = recapture_udp_admission(captured, &admission);
         if (rc != SOLARIS_OK)
             return rc;

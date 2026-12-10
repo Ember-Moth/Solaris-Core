@@ -166,7 +166,7 @@ M3 可在该模型上继续集成；加密 DNS URI、Fake-IP 答复、TUN/设备
 
 `src/contracts/inbound/module.h` 定义 5 成员描述符、窄编译上下文、owner services 与 4 个实例 ops。`http`、`socks5`、`mixed` 共用 `SOLARIS_ENABLE_PROXY_INBOUND`，`dns` 使用 `SOLARIS_ENABLE_DNS_LISTENER` 独立裁剪；描述符均由 `modules/builtin.json` 生成并经符号审计。`[Listener]` 是唯一入口，旧快捷字段报 `SOLARIS_ENOTSUP`，SDK 返回类型名而非协议枚举。
 
-核心继续管理物理 slot、成对绑定回滚、owner、入口覆盖和接纳 lease。认证、UDP 中继缺省和 DNS 自引用由各模块编译或 prepare 校验。TUN 未接线。
+核心继续管理物理 slot、成对绑定回滚、owner、入口覆盖和接纳 lease。认证、UDP 中继缺省和 DNS 自引用由各模块编译或 prepare 校验。该批未接线 TUN；后续接线证据见 §6.11。
 
 本机验证（macOS arm64，AppleClang 21）：
 
@@ -1124,6 +1124,13 @@ M3-F01/F03（`config_dns_fakeip_contract`、`route_contract`、`fakeip_pool_cont
 未验证：Linux/Windows、TSan、远端 CI；DoT/DoH 的 strict TUN 保护路径（M3-D06）不在本批范围。
 
 后续 M3-01 优先项为严格网络模式下各角色的集成验收。
+
+**TUN 第一阶段（M3-C01/T01/T03 局部证据）。** `[Listener]` 已可配置无 socket 位置参数的 `tun`；prepare 按 ID 注入 FD 或 packet I/O，TCP 在 SYN 固定 admission，UDP 首包固定 route plan。同一 owner 内走标准异步 route job，DNS 劫持进入共享 DNS handler；未分配和可见期已过且无引用的 Fake-IP 均在选路前拒绝。未改设备结构的 reload 保持流和 source generation；结构变化在 commit 排空旧 attachment，再启动并发布替换，失败尝试恢复旧设备但报告流中断。阶段二多 owner bridge、sniff、移动绑定不在此批。
+
+- `tun_sdk_lwip_contract` / `tun_sdk_system_contract`（macOS arm64）：原生配置、缺失附件诊断、UDP DNS/Fake-IP echo、规则索引、TUN 结构的正常及失败提交。lwIP 还验证 TCP DNS、Fake-IP TCP 回环、SYN 跨 commit、旧 TCP/UDP 流保留、候选放弃及 stale 回滚；system 合成包 TCP 需要宿主回注路由，本机由 `tun_system_contract` 验证 TCP 栈，真实路径待 Linux 验证。
+- `tun_sdk_fd_contract` 证明 SDK 接纳后原 fd 可关闭，裸 IP/Darwin framing 仍可收发。`tun_sdk_trim_contract` 验证 TUN-off 编译返回 ENOTSUP；仅裁剪 `dns` listener 不影响 TUN 劫持。
+- `tun_apple_contract` 在非 root macOS 上验证找不到 utun，创建 native utun 的部分跳过；iOS arm64 helper 通过语法编译，不代表 Extension 真机。`tun_linux_real_contract` 在本机打印 SKIP；Linux VM root 下执行 `SOLARIS_TEST_REAL_TUN=1 ctest --test-dir build -R '^tun_linux_real_contract$' -V`，需要 `/dev/net/tun`、`unshare` 和 `ip`。测试只在独立 network namespace 配置地址/路由。2026-12-10 在 Ubuntu 26.10 aarch64 VM（GCC 15.3）以 root 执行：lwIP 与 system 两种栈均通过真实 TUN FD 的 TCP/UDP DNS 劫持、Fake-IP 恢复与真实 TCP/UDP echo；同次 Linux 全量构建无警告。
+- macOS arm64 AppleClang 21：Debug 共享库、`BUILD_SHARED_LIBS=OFF`、`SOLARIS_SANITIZER=address` 的全量 `ctest --output-on-failure` 各 116/116（含上述 opt-in 跳过），Release 完整构建通过。`SOLARIS_ENABLE_TUN=OFF` 全量 106/106；独立裁剪 lwIP/system 的 SDK 用例 1/1 和 2/2。CI 的静态模块裁剪六组依次 52/52、56/56、52/52、63/63、75/75、62/62。MinGW GCC Debug Windows DLL 编译通过，未运行；该工具链的额外 Release 尝试被既有 AnyTLS 初始化分析及配置 `-Wformat-truncation`/`-Wrestrict` 告警阻断，非本机 Release 检查。
 
 ## 7. M4：按需策略与资源管理
 

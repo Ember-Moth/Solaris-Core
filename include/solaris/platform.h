@@ -100,6 +100,17 @@ typedef struct solaris_platform_capabilities {
     size_t dns_server_limit, system_host_limit, addresses_per_host_limit, total_host_address_limit;
 } solaris_platform_capabilities_t;
 
+typedef struct solaris_utun_info {
+    int fd; /* Borrowed from the host process, not duplicated. */
+    uint32_t interface_index;
+    char name[16];
+} solaris_utun_info_t;
+
+/* Apple NetworkExtension: call after setTunnelNetworkSettings completes.
+ * Do not read packetFlow afterwards. If several utuns exist in this process,
+ * the lowest matching fd is returned. ECLOSED means none was found; non-Apple
+ * returns ENOTSUP. On failure, fd is -1 and the other outputs are empty. */
+SOLARIS_API solaris_status_t solaris_platform_find_utun(solaris_utun_info_t *out);
 SOLARIS_API solaris_status_t solaris_platform_get_capabilities(solaris_platform_capabilities_t *out);
 SOLARIS_API void solaris_network_options_init(solaris_network_options_t *options);
 /* Pure bounded construction: no sockets, resolver, files, interface discovery,

@@ -88,7 +88,7 @@ static solaris_status_t create(const void *opaque, const solaris_inbound_service
     {                                                                                                                  \
         return compile_proxy(protocol, view, context, budget, config, info, diag);                                      \
     }                                                                                                                  \
-    const solaris_inbound_module_t solaris_inbound_##type = {#type, SOLARIS_INBOUND_STREAM, compile_##type,              \
+    const solaris_inbound_module_t solaris_inbound_##type = {#type, SOLARIS_INBOUND_STREAM, 1, compile_##type,              \
                                                             solaris_memory_free, create}
 
 PROXY_MODULE(http, SOLARIS_INBOUND_HTTP);

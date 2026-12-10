@@ -75,20 +75,34 @@ static solaris_status_t emit(void *context, const uint8_t *bytes, size_t length)
     event(test, 'P', bytes, (uint32_t)length);
     return SOLARIS_OK;
 }
-static solaris_status_t select_plan(void *context, solaris_executor_t *owner, uint8_t protocol,
-                                    const solaris_address_t *source, const solaris_address_t *destination,
-                                    solaris_dial_plan_t *out)
+static solaris_status_t capture(void *context, solaris_inbound_admission_t *out)
+{
+    *out = (solaris_inbound_admission_t){.context = context};
+    return SOLARIS_OK;
+}
+static solaris_status_t acquire(void *context, solaris_executor_t *owner, uint64_t target,
+                                solaris_dial_plan_t *out, uint32_t *capabilities)
 {
     fixture_t *test = context;
-    CHECK(owner == test->owner && source->port && destination->port);
+    CHECK(owner == test->owner && (target == SOLARIS_NETWORK_TCP || target == SOLARIS_NETWORK_UDP));
     if (test->mode == 3)
         return SOLARIS_EACCESS;
     solaris_status_t rc = solaris_module_plan_acquire(test->module, 1, out);
+    if (rc == SOLARIS_OK)
+        rc = solaris_outbound_capabilities(out->outbound, capabilities);
     if (test->mode == 4)
         CHECK(solaris_tun_close(test->tun) == SOLARIS_OK);
-    if (protocol == 6)
+    if (target == SOLARIS_NETWORK_TCP)
         status_event(test, 'O', test->connections++, rc);
     return rc;
+}
+static solaris_status_t route(void *context, solaris_executor_t *owner, const solaris_inbound_request_t *request,
+                              solaris_route_options_t *out)
+{
+    CHECK(request->source.port && request->destination.port);
+    *out = (solaris_route_options_t){.owner = owner, .context = context, .acquire = acquire,
+                                    .mode = SOLARIS_MODE_DIRECT, .direct_target = request->network};
+    return SOLARIS_OK;
 }
 static void closed(void *context, const solaris_tun_snapshot_t *snapshot, solaris_status_t status)
 {
@@ -133,7 +147,8 @@ static void execute(void *context, solaris_status_t status)
         options.owner = test->owner;
         options.context = test;
         options.emit = emit;
-        options.select = select_plan;
+        options.capture = capture;
+        options.route = route;
         options.on_close = closed;
         options.tcp_flow_limit = 16;
         options.idle_timeout_ms = 10000;

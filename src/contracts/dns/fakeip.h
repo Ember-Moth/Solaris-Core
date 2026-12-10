@@ -52,6 +52,8 @@ solaris_status_t solaris_fakeip_destroy(solaris_fakeip_store_t *store);
 solaris_status_t solaris_fakeip_acquire(solaris_fakeip_store_t *store,
                                       const char *name, uint32_t family,
                                       solaris_fakeip_lease_t **out);
+/* EACCESS for absent or expired, unpinned mappings, including addresses
+ * still reserved in quarantine. Existing pins remain usable after TTL. */
 solaris_status_t solaris_fakeip_reverse(solaris_fakeip_store_t *store,
                                       const solaris_address_t *address,
                                       solaris_fakeip_lease_t **out);

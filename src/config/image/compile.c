@@ -490,14 +490,22 @@ static void listener_compile(cfg_context_t *c, cfg_node_t *map, size_t index,
         cfg_fail(c, get(map, "type"), path, SOLARIS_ENOTSUP, "unknown or disabled in this build");
         return;
     }
-    const char *host = text_field(c, map, "listen", path, 1, 255, 0);
-    uint64_t port = uint_field(c, map, "port", path, 0, 1, 65535, 1);
-    if (!host || !port)
-        return;
     solaris_address_t *address = &context->listen;
-    if (strchr(host, '%') || solaris_address_parse(host, (uint16_t)port, address) != SOLARIS_OK ||
-        address->family == SOLARIS_ADDRESS_DOMAIN) {
-        cfg_fail(c, get(map, "listen"), path, SOLARIS_EINVAL, "listener address must be numeric and unscoped");
+    memset(address, 0, sizeof(*address));
+    if (module->address) {
+        const char *host = text_field(c, map, "listen", path, 1, 255, 0);
+        uint64_t port = uint_field(c, map, "port", path, 0, 1, 65535, 1);
+        if (!host || !port)
+            return;
+        if (strchr(host, '%') || solaris_address_parse(host, (uint16_t)port, address) != SOLARIS_OK ||
+            address->family == SOLARIS_ADDRESS_DOMAIN) {
+            cfg_fail(c, get(map, "listen"), path, SOLARIS_EINVAL, "listener address must be numeric and unscoped");
+            return;
+        }
+    } else if (get(map, "listen") || get(map, "port")) {
+        cfg_node_t *positional = get(map, "listen");
+        cfg_fail(c, positional ? positional : get(map, "port"), path, SOLARIS_EINVAL,
+                 "listener module does not accept address or port");
         return;
     }
     uint64_t id = identity(name);

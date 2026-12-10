@@ -1,6 +1,7 @@
 #ifndef SOLARIS_TUN_STACK_H
 #define SOLARIS_TUN_STACK_H
 
+#include "contracts/inbound/admission.h"
 #include "contracts/io/channel.h"
 #include "runtime/executor/executor.h"
 
@@ -13,14 +14,20 @@ typedef solaris_status_t (*solaris_tun_emit_fn)(void *context, const uint8_t *pa
  * a new stream; on_open is deferred and on_close is its release barrier.
  * Accepted streams start with reading disabled. Rejection has no callbacks. */
 typedef solaris_status_t (*solaris_tun_accept_fn)(void *context,
-    const solaris_address_t *source, const solaris_address_t *destination,
-    solaris_stream_callbacks_t *callbacks, void **stream_context);
+    const solaris_address_t *source, const solaris_address_t *destination, solaris_stream_t *stream,
+    solaris_stream_callbacks_t *callbacks, void **stream_context, const solaris_inbound_admission_t *admission);
+/* Optional; gets one owned lease at the initial SYN, before the handshake.
+ * The stack releases it at accept or on early teardown. Must not reenter
+ * the stack. Rejection transfers no lease. */
+typedef solaris_status_t (*solaris_tun_capture_fn)(void *context, solaris_inbound_admission_t *out);
 
 typedef struct solaris_tun_stack_options {
     solaris_executor_t *owner;
+    solaris_scope_t *parent; /* Optional fence, including failed activation. */
     void *context;
     solaris_tun_emit_fn emit;
     solaris_tun_accept_fn accept;
+    solaris_tun_capture_fn capture;
     void (*on_close)(void *context, solaris_status_t status);
     /* Addresses assigned to the TUN interface by the host. System needs a
      * distinct adjacent peer address routed back to TUN in each family.

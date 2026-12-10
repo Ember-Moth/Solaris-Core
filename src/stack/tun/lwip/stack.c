@@ -31,6 +31,7 @@ struct lwip_flow {
     lwip_stack_t *stack;
     solaris_address_t source, destination;
     solaris_stream_callbacks_t callbacks;
+    solaris_inbound_admission_t admission;
     void *context;
     flow_read_t *read_head, *read_tail;
     flow_write_t *write_head, *write_tail;
@@ -159,6 +160,7 @@ static void flow_done(void *context)
     *link = flow->next; stack->flow_count--;
     assert(flow->write_head == NULL && flow->read_head == NULL);
     if (flow->accepted && !flow->close_delivered) flow->callbacks.on_close(flow->context, &flow->stream, flow->close_status);
+    if (flow->admission.release) flow->admission.release(flow->admission.context);
     solaris_memory_free(flow); solaris_scope_release(&stack->scope);
 }
 static void flow_cancel(void *context)
@@ -188,7 +190,9 @@ static void flow_pump(void *context)
     if (stack->closing && (!flow->closing || flow->graceful)) flow_close(flow, SOLARIS_ECANCELLED);
     if (!flow->closing && flow->established && !flow->accepted) {
         solaris_status_t rc = stack->options.accept(stack->options.context, &flow->source, &flow->destination,
-            &flow->callbacks, &flow->context);
+            &flow->stream, &flow->callbacks, &flow->context, &flow->admission);
+        if (flow->admission.release) flow->admission.release(flow->admission.context);
+        flow->admission = (solaris_inbound_admission_t){0};
         if (rc != SOLARIS_OK || flow->callbacks.on_open == NULL || flow->callbacks.on_data == NULL || flow->callbacks.on_close == NULL)
             flow_close(flow, rc == SOLARIS_OK ? SOLARIS_EINVAL : rc);
         else { flow->accepted = 1; flow_schedule(flow); }
@@ -385,6 +389,7 @@ static void done_stack(void *context)
     assert(stack->flows == NULL && stack->timer == NULL && tcp_active_pcbs == NULL && tcp_tw_pcbs == NULL);
     active = NULL; atomic_flag_clear_explicit(&admitted, memory_order_release);
     if (stack->accepted) stack->options.on_close(stack->options.context, stack->close_status);
+    if (stack->options.parent) solaris_scope_release(stack->options.parent);
     solaris_memory_free(stack);
 }
 static void stack_close_status(lwip_stack_t *stack, solaris_status_t status)
@@ -447,6 +452,10 @@ static solaris_status_t input_stack(void *state, const uint8_t *packet, size_t l
             if (other == NULL) { flow->port = stack->next_port; break; }
         }
         flow->next = stack->flows; stack->flows = flow; stack->flow_count++; solaris_scope_retain(&stack->scope); created = 1;
+        if (stack->options.capture) {
+            rc = stack->options.capture(stack->options.context, &flow->admission);
+            if (rc != SOLARIS_OK) { flow_close(flow, rc); return rc; }
+        }
     }
     if (flow->closing && !flow->graceful) return SOLARIS_ECLOSED;
     /* A closed stream still owns its TCP tombstone until lwIP finishes. */
@@ -474,6 +483,8 @@ solaris_status_t solaris_tun_lwip_create(const solaris_tun_stack_options_t *opti
         (options->address6.family != 0u && options->address6.family != SOLARIS_ADDRESS_IPV6) ||
         (options->address4.family == 0u && options->address6.family == 0u)) return SOLARIS_EINVAL;
     if (!solaris_executor_is_owner(options->owner)) return SOLARIS_ETHREAD;
+    if (options->parent && (options->parent->owner != options->owner || options->parent->cancelled ||
+        options->parent->finishing)) return SOLARIS_EINVAL;
     lwip_stack_t *stack = solaris_memory_allocate(solaris_executor_budget(options->owner), sizeof(*stack));
     if (stack == NULL) return SOLARIS_ENOMEM;
     memset(stack, 0, sizeof(*stack)); stack->options = *options;
@@ -488,6 +499,7 @@ solaris_status_t solaris_tun_lwip_create(const solaris_tun_stack_options_t *opti
     active = stack; stack->public = (solaris_tun_stack_t){&stack_ops, stack}; stack->cleanup.run = cleanup_stack; stack->cleanup.context = stack;
     solaris_status_t rc = solaris_scope_init(&stack->scope, options->owner, cancel_stack, done_stack, stack);
     if (rc != SOLARIS_OK) { active = NULL; atomic_flag_clear_explicit(&admitted, memory_order_release); solaris_memory_free(stack); return rc; }
+    if (options->parent) solaris_scope_retain(options->parent);
     lwip_init();
     ip4_addr_t address4, mask, gateway; IP4_ADDR(&address4, 198u, 18u, 0u, 1u); IP4_ADDR(&mask, 255u, 255u, 255u, 252u); ip4_addr_set_zero(&gateway);
     if (netif_add(&stack->netif, &address4, &mask, &gateway, stack, init_netif, ip_input) == NULL) { stack_close_status(stack, SOLARIS_ENOMEM); return SOLARIS_ENOMEM; }

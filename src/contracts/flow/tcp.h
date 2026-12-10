@@ -1,8 +1,9 @@
 #ifndef SOLARIS_TCP_RELAY_H
 #define SOLARIS_TCP_RELAY_H
-#include "contracts/flow/plan.h"
+#include "contracts/policy/route.h"
 #include "runtime/executor/executor.h"
 typedef struct solaris_tcp_relay solaris_tcp_relay_t;
+typedef struct solaris_tracker solaris_tracker_t;
 typedef struct solaris_tcp_relay_options {
     solaris_executor_t *owner;
     solaris_address_t destination;
@@ -13,6 +14,11 @@ typedef struct solaris_tcp_relay_options {
      * The inbound may defer reads/writes until its protocol reply drains.
      * Reentrant relay close is permitted. */
     void (*on_connect)(void *context, solaris_status_t status);
+    /* Alternative to a preselected plan. Borrowed only during prepare; the
+     * route job retains its context. The accepted stream stays paused while
+     * routing; close cancels the job and discards any delayed result. */
+    const solaris_route_options_t *route;
+    solaris_tracker_t *tracker; /* Optional for routed admission. */
 } solaris_tcp_relay_options_t;
 /* Owner-only. On success consumes/clears plan and installs the callbacks for
  * an accepted, initially paused inbound stream. That stream must then deliver

@@ -74,8 +74,11 @@ static solaris_status_t emit(void *context, const uint8_t *bytes, size_t length)
     event(context, 'P', bytes, (uint32_t)length); return SOLARIS_OK;
 }
 static solaris_status_t accept_connection(void *context, const solaris_address_t *source, const solaris_address_t *destination,
-    solaris_stream_callbacks_t *callbacks, void **stream_context)
+    solaris_stream_t *stream, solaris_stream_callbacks_t *callbacks, void **stream_context,
+    const solaris_inbound_admission_t *admission)
 {
+    (void)stream;
+    (void)admission;
     fixture_t *test = context; if (test->emit_mode == 5) return SOLARIS_EACCESS;
     CHECK(test->next_id < 64u);
     connection_t *connection = &test->connections[test->next_id];

@@ -212,6 +212,12 @@ int main(void)
     CHECK(solaris_network_snapshot_get_host_address(NULL, 0u, 0u, &endpoint) == SOLARIS_EINVAL);
     CHECK(solaris_network_snapshot_get_info(NULL, NULL) == SOLARIS_EINVAL);
     CHECK(solaris_platform_get_capabilities(NULL) == SOLARIS_EINVAL);
+    CHECK(solaris_platform_find_utun(NULL) == SOLARIS_EINVAL);
+#ifndef __APPLE__
+    solaris_utun_info_t utun;
+    CHECK(solaris_platform_find_utun(&utun) == SOLARIS_ENOTSUP);
+    CHECK(utun.fd == -1 && !utun.interface_index && !utun.name[0]);
+#endif
     CHECK(solaris_socket_policy_complete(NULL, SOLARIS_OK) == SOLARIS_EINVAL);
     solaris_network_snapshot_retain(NULL); solaris_network_snapshot_release(NULL); solaris_network_options_init(NULL);
     puts("platform SDK: owned network snapshots, separate revisions, numeric endpoints/system hosts, limits and policy lifetime passed");

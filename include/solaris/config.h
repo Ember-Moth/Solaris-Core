@@ -67,6 +67,11 @@ typedef struct solaris_config_listener_info {
     uint32_t udp_enabled, authentication_required;
     /* UINT32_MAX for a compiled listener not assigned to a runtime owner. */
     uint32_t worker_id;
+    /* Nonzero for prepared/active packet sources. Stable across reuse. */
+    uint64_t source_generation;
+    /* Prepared: commit requires source restart. Active: that commit
+     * interrupted any flows on the previous source. */
+    uint32_t source_interrupted;
 } solaris_config_listener_info_t;
 typedef struct solaris_config_bind_override {
     uint64_t listener_id;
@@ -75,12 +80,35 @@ typedef struct solaris_config_bind_override {
     const char *address;
     uint16_t port;
 } solaris_config_bind_override_t;
+enum { SOLARIS_PACKET_SOURCE_FD = 1, SOLARIS_PACKET_SOURCE_IO = 2 };
+enum { SOLARIS_PACKET_FRAMING_IP = 0, SOLARIS_PACKET_FRAMING_DARWIN = 1 };
+typedef struct solaris_config_packet_source {
+    uint64_t listener_id;
+    /* Change if replacing the device with a new one whose fd number or
+     * callback identity is the same. Zero is valid for first attachment. */
+    uint64_t device_revision;
+    uint32_t kind, framing, interface_index;
+    /* FD mode: borrowed nonblocking packet fd. The core duplicates it before
+     * prepare returns acceptance, and the host owns the original. */
+    int fd;
+    /* I/O mode: emit is called promptly on the listener's I/O owner; packet
+     * bytes are borrowed to return. EAGAIN drops the emission (no UDP replay).
+     * Optional paired, thread-safe retain/release protect context through
+     * candidate and active lifetime. Without them the host owns that fence. */
+    void *context;
+    void (*retain)(void *context);
+    void (*release)(void *context);
+    solaris_status_t (*emit)(void *context, const uint8_t *packet, size_t length);
+} solaris_config_packet_source_t;
+
 typedef struct solaris_config_prepare_options {
     /* Copied before acceptance, bounded to 256 KiB. No implicit system trust. */
     const void *trust_pem;
     size_t trust_length;
     const solaris_config_bind_override_t *bindings;
     size_t binding_count;
+    const solaris_config_packet_source_t *packet_sources;
+    size_t packet_source_count;
     /* Host attestations (SOLARIS_FAKEIP_HOST_*), consulted only when this
      * configuration enables Fake-IP and the engine pool must (re)start. */
     uint32_t fakeip_flags;
@@ -118,7 +146,9 @@ SOLARIS_API void solaris_config_prepare_options_init(solaris_config_prepare_opti
  * sets operation_id=0, retains nothing, and has no callback. callback required.
  * Only one prepare runs per engine; an accepted overlapping operation may
  * complete with EBUSY. Base revision is pinned when preparation starts.
- * Preparing may bind candidate ports. Proxy and DNS admission begins at commit. */
+ * Preparing may bind candidate ports or duplicate a packet fd. Admission
+ * begins at commit. A structural packet-source replacement is staged without
+ * closing the active attachment; its restart is done during commit. */
 SOLARIS_API solaris_status_t solaris_engine_prepare_config(solaris_engine_t *engine,
     solaris_config_t *image, const solaris_config_prepare_options_t *options,
     solaris_config_prepare_callback_t callback, void *context,
@@ -127,7 +157,11 @@ SOLARIS_API solaris_status_t solaris_engine_prepare_config(solaris_engine_t *eng
  * Cancellation before start leaves it reusable; after start it is single-use.
  * A stale base revision fails with EAGAIN and drains the claimed candidate.
  * Publication and cancellation linearize together; an applied revision is
- * never reported as an unapplied cancellation. callback may be NULL. */
+ * never reported as an unapplied cancellation. A staged source rebuild waits
+ * for old flows to drain, then activates the new source before publication.
+ * On failure the core attempts to restore the old device, not its flows, and
+ * reports the interruption. A competing prepare/commit may complete EBUSY
+ * without consuming its candidate while a rebuild runs. callback may be NULL. */
 SOLARIS_API solaris_status_t solaris_engine_commit_config(solaris_engine_t *engine,
     solaris_prepared_config_t *prepared, solaris_config_commit_callback_t callback,
     void *context, uint64_t *operation_id, solaris_error_t *error);
@@ -150,6 +184,12 @@ SOLARIS_API solaris_status_t solaris_engine_get_bound_listener(solaris_engine_t 
     solaris_error_t *error);
 SOLARIS_API solaris_status_t solaris_config_get_listener(const solaris_config_t *config,
     size_t index, solaris_config_listener_info_t *out);
+/* Synchronous owner-safe input to an active I/O-mode packet source. Use its
+ * source_generation from get_bound_listener; a stale generation is EAGAIN.
+ * The buffer is borrowed until return. Returns EBUSY for reentrancy, a full
+ * owner queue or a foreign I/O owner, and EDEADLOCK on the control thread. */
+SOLARIS_API solaris_status_t solaris_engine_input_packet(solaris_engine_t *engine, uint64_t listener_id,
+    uint64_t source_generation, const uint8_t *packet, size_t length);
 
 /* These entry points accept Solaris Conf v1 only, with config-version = 1
  * in [General]. Syntax/static checks perform no network or resource I/O.

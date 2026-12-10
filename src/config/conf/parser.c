@@ -152,7 +152,7 @@ static cfg_node_t *list(cfg_context_t *c, span_t s, const char *path) {
     }
     return out;
 }
-static void parameter(cfg_context_t *c, cfg_node_t *map, span_t s, const char *path) {
+static void parameter(cfg_context_t *c, cfg_node_t *map, span_t s, const char *path, int listener) {
     size_t eq = delimiter(s, '=');
     if (eq == s.size) {
         fail(c, s, path, SOLARIS_EINVAL, "expected parameter = value");
@@ -162,6 +162,10 @@ static void parameter(cfg_context_t *c, cfg_node_t *map, span_t s, const char *p
     cfg_node_t *value = scalar(c, slice(s, eq + 1, s.size - eq - 1), path);
     if (key && !key->length) {
         fail(c, s, path, SOLARIS_EINVAL, "empty parameter name");
+        return;
+    }
+    if (listener && key && (!strcmp(key->scalar, "listen") || !strcmp(key->scalar, "port"))) {
+        fail(c, s, path, SOLARIS_EINVAL, "listener address and port must be positional");
         return;
     }
     pair(c, map, key, value, path);
@@ -194,12 +198,8 @@ static cfg_node_t *record(cfg_context_t *c, cfg_node_t *name, span_t s, const ch
             cfg_node_t *value = scalar(c, token, section);
             pair(c, out, literal(c, positionals[pos++], token), value, section);
         } else {
-            if (listener && pos < 2) {
-                fail(c, token, section, SOLARIS_EINVAL, "listener parameters must follow the address and port");
-                break;
-            }
             leading = 0;
-            parameter(c, out, token, section);
+            parameter(c, out, token, section, listener);
         }
     }
     if (group)
@@ -335,7 +335,7 @@ cfg_node_t *cfg_conf_parse(cfg_context_t *c, const void *bytes, size_t length) {
                     cfg_node_t *auth = node(c, CFG_MAP, value);
                     while (!c->errors) {
                         size_t end = delimiter(value, ',');
-                        parameter(c, auth, slice(value, 0, end), section_name);
+                        parameter(c, auth, slice(value, 0, end), section_name, 0);
                         if (end == value.size)
                             break;
                         value = slice(value, end + 1, value.size - end - 1);

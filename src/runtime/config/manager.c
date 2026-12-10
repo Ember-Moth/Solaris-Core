@@ -16,7 +16,7 @@ void solaris_config_manager_retain(solaris_config_manager_t *manager)
 void solaris_config_manager_release(solaris_config_manager_t *manager)
 {
     if (atomic_fetch_sub_explicit(&manager->references, 1, memory_order_acq_rel) == 1) {
-        assert(!manager->engine && !manager->bundles && !manager->preparing);
+        assert(!manager->engine && !manager->bundles && !manager->preparing && !manager->switching);
         uv_mutex_destroy(&manager->policy_mutex);
         uv_mutex_destroy(&manager->mutex);
         free(manager);
@@ -242,6 +242,10 @@ static void send_action(solaris_config_bundle_t *bundle, solaris_owner_action_t 
 }
 static void bundle_abort(solaris_config_bundle_t *bundle)
 {
+    /* The accepted switch still owns its owner completion and base lease.
+     * It will abort after the ACK, letting stop suppress any rollback. */
+    if (bundle->state == BUNDLE_SWITCHING && bundle->manager->switching == bundle->request)
+        return;
     bundle->state = BUNDLE_ABORTING;
     if (bundle->prepared)
         atomic_store_explicit(&bundle->prepared->state, SOLARIS_PREPARED_CLOSED, memory_order_release);
@@ -256,6 +260,8 @@ static void bundle_destroy_unlinked(solaris_config_bundle_t *bundle)
     solaris_dns_binding_release(bundle->dns_binding);
     solaris_dns_resolver_view_release(bundle->dns_view);
     solaris_memory_free(bundle->infos);
+    for (size_t i = 0; bundle->bindings && i < bundle->binding_count; ++i)
+        solaris_config_source_release(bundle->bindings[i].source);
     solaris_memory_free(bundle->bindings);
     solaris_memory_free(bundle->owners);
     solaris_network_snapshot_release(bundle->network);
@@ -436,6 +442,7 @@ static solaris_status_t bundle_allocate(solaris_config_request_t *request, solar
     bundle->owners = solaris_memory_allocate(budget, owner_count * sizeof(*bundle->owners));
     bundle->bindings =
         solaris_memory_allocate(budget, (listener_count ? listener_count : 1) * sizeof(*bundle->bindings));
+    if (bundle->bindings) memset(bundle->bindings, 0, listener_count * sizeof(*bundle->bindings));
     bundle->infos = solaris_memory_allocate(budget, (listener_count ? listener_count : 1) * sizeof(*bundle->infos));
     solaris_status_t rc = solaris_control_view_create(budget, request->image, &bundle->control);
     if (!owner_count || !bundle->owners || !bundle->bindings || !bundle->infos || !bundle->control ||
@@ -444,7 +451,6 @@ static solaris_status_t bundle_allocate(solaris_config_request_t *request, solar
         return rc != SOLARIS_OK ? rc : SOLARIS_ENOMEM;
     }
     memset(bundle->owners, 0, owner_count * sizeof(*bundle->owners));
-    memset(bundle->bindings, 0, listener_count * sizeof(*bundle->bindings));
     memset(bundle->infos, 0, listener_count * sizeof(*bundle->infos));
     /* The base was pinned before asynchronous module preparation. Never
      * silently rebase a candidate over a commit that happened meanwhile.
@@ -545,7 +551,7 @@ static solaris_status_t prepare_start(void *context, solaris_engine_t *engine, s
     if (manager->lifecycle == MANAGER_DESTROYING ||
         (manager->lifecycle == MANAGER_STOPPING && runtime.generation == manager->generation))
         return SOLARIS_ECLOSED;
-    if (manager->preparing)
+    if (manager->preparing || manager->switching)
         return SOLARIS_EBUSY;
     solaris_status_t acquired = solaris_publication_acquire(manager->publication, &request->base);
     if (acquired != SOLARIS_OK)
@@ -566,31 +572,36 @@ static solaris_status_t prepare_start(void *context, solaris_engine_t *engine, s
     request->work_active = 1;
     return SOLARIS_OK;
 }
-typedef struct commit_action {
-    solaris_config_request_t *request;
-    solaris_snapshot_ref_t previous;
-} commit_action_t;
-static solaris_status_t commit_publish(void *context, uint64_t *revision)
+/* Only the control owner changes published mode or advances the base. Check
+ * before interrupting any source, then again inside the publication fence. */
+static solaris_status_t commit_validate(solaris_config_request_t *request)
 {
-    commit_action_t *action = context;
-    solaris_config_request_t *request = action->request;
     solaris_config_manager_t *manager = request->manager;
     solaris_config_bundle_t *bundle = request->bundle;
     if (manager->lifecycle != MANAGER_RUNNING)
         return SOLARIS_ECANCELLED;
     if (manager->selection_serial == UINT64_MAX)
         return SOLARIS_EOVERFLOW;
-    solaris_config_bundle_t *old = action->previous.context;
-    if (action->previous.revision != bundle->base_revision)
+    if (request->base.revision != bundle->base_revision)
         return SOLARIS_EAGAIN;
-    uv_mutex_lock(&manager->policy_mutex);
+    solaris_config_bundle_t *old = request->base.context;
     size_t rule_count =
         solaris_route_table_rule_count(solaris_config_route_table(solaris_config_module_set_image(bundle->set)));
-    if (old && old->control->mode == SOLARIS_MODE_RULE && !rule_count) {
-        uv_mutex_unlock(&manager->policy_mutex);
+    if (old && old->control->mode == SOLARIS_MODE_RULE && !rule_count)
         return solaris_error_set(&request->error, SOLARIS_EINVAL, 0,
                                  "preserving rule mode requires an explicit FINAL rule in the candidate");
-    }
+    return SOLARIS_OK;
+}
+static solaris_status_t commit_publish(void *context, uint64_t *revision)
+{
+    solaris_config_request_t *request = context;
+    solaris_config_manager_t *manager = request->manager;
+    solaris_config_bundle_t *bundle = request->bundle;
+    solaris_config_bundle_t *old = request->base.context;
+    solaris_status_t status = commit_validate(request);
+    if (status != SOLARIS_OK)
+        return status;
+    uv_mutex_lock(&manager->policy_mutex);
     solaris_control_view_migrate(bundle->control, solaris_config_module_set_image(bundle->set),
                                  old ? old->control : NULL, old ? solaris_config_module_set_image(old->set) : NULL,
                                  manager->selection_serial + 1);
@@ -615,6 +626,95 @@ static solaris_status_t commit_publish(void *context, uint64_t *revision)
     uv_mutex_unlock(&manager->policy_mutex);
     return rc;
 }
+static void commit_complete(solaris_config_request_t *request, solaris_status_t status)
+{
+    solaris_config_manager_t *manager = request->manager;
+    if (manager->switching == request) manager->switching = NULL;
+    /* This lease prevents publication.release from posting to the engine
+     * while runtime_operation_finish holds the cancellation mutex. */
+    solaris_snapshot_ref_release(&request->base);
+    if (status == SOLARIS_OK) {
+        request->operation = NULL;
+        request->bundle = NULL;
+        prepared_drop(request->prepared); /* release candidate's internal metadata ref */
+        solaris_config_manager_schedule(manager);
+    } else {
+        request->status = status;
+        if (request->error.code != status)
+            solaris_error_set(&request->error, status, 0,
+                              status == SOLARIS_EAGAIN ? "prepared configuration base revision is stale" : NULL);
+        bundle_abort(request->bundle);
+        solaris_config_manager_progress(manager);
+    }
+}
+
+static solaris_status_t post_source_switch(solaris_config_request_t *request, size_t index)
+{
+    const solaris_config_bundle_t *bundle = request->bundle;
+    request->switch_index = index;
+    request->switch_touched = 0;
+    request->switch_error = (solaris_error_t){0};
+    return solaris_executor_defer(bundle->owners[bundle->bindings[index].owner_index].owner, &request->switch_owner);
+}
+
+static void commit_switch_continue(solaris_config_request_t *request)
+{
+    solaris_config_manager_t *manager = request->manager;
+    solaris_config_bundle_t *bundle = request->bundle;
+    if (!request->switch_revert) {
+        solaris_status_t status = request->status;
+        if (request->cancelled || solaris_runtime_operation_cancelled(request->operation))
+            status = SOLARIS_ECANCELLED;
+        if (status == SOLARIS_OK) status = commit_validate(request);
+        while (status == SOLARIS_OK && request->switch_cursor < bundle->binding_count) {
+            size_t index = request->switch_cursor++;
+            if (!bundle->bindings[index].source_rebuild) continue;
+            status = post_source_switch(request, index);
+            if (status == SOLARIS_OK) return;
+            request->switch_cursor--; /* This source was not touched. */
+        }
+        if (status == SOLARIS_OK)
+            status = solaris_runtime_operation_finish(request->operation, commit_publish, request);
+        if (status == SOLARIS_OK) { commit_complete(request, status); return; }
+        request->status = status;
+        request->switch_revert = 1;
+    }
+    if (manager->lifecycle == MANAGER_RUNNING) {
+        /* Unwind only attempted sources, including one that failed after
+         * closing its old instance. No new candidate may start concurrently. */
+        while (request->switch_cursor) {
+            size_t index = --request->switch_cursor;
+            if (!bundle->bindings[index].source_rebuild) continue;
+            if (post_source_switch(request, index) == SOLARIS_OK) return;
+            request->switch_restore_failed = 1;
+        }
+    } else request->status = SOLARIS_ECANCELLED;
+    if (request->switch_interrupted) {
+        const char *message = manager->lifecycle != MANAGER_RUNNING ? "packet source rebuild interrupted by stop" :
+            request->switch_restore_failed ? "packet source rebuild interrupted flows and could not restore the old device" :
+            "packet source rebuild interrupted flows; previous device restored";
+        solaris_error_set(&request->error, request->status, request->error.system_code, message);
+    }
+    commit_complete(request, request->status);
+}
+
+static void commit_switch_done(void *context)
+{
+    solaris_config_request_t *request = context;
+    if (!request->switch_revert) {
+        if (request->switch_touched) request->switch_interrupted = 1;
+        else request->switch_cursor--; /* Cancelled before closing the old device. */
+    }
+    if (request->switch_status != SOLARIS_OK) {
+        if (request->switch_revert) request->switch_restore_failed = 1;
+        else if (!request->cancelled) {
+            request->status = request->switch_status;
+            request->error = request->switch_error;
+        }
+    }
+    commit_switch_continue(request);
+}
+
 static solaris_status_t commit_start(void *context, solaris_engine_t *engine, solaris_runtime_operation_t *operation)
 {
     solaris_config_request_t *request = context;
@@ -626,30 +726,24 @@ static solaris_status_t commit_start(void *context, solaris_engine_t *engine, so
         atomic_load_explicit(&prepared->state, memory_order_acquire) != SOLARIS_PREPARED_READY || !prepared->bundle ||
         manager->lifecycle != MANAGER_RUNNING || prepared->info.runtime_generation != manager->generation)
         return SOLARIS_ECLOSED;
-    atomic_store_explicit(&prepared->state, SOLARIS_PREPARED_COMMITTING, memory_order_release);
     solaris_config_bundle_t *bundle = prepared->bundle;
+    if (manager->switching || (bundle->source_rebuild_count && manager->preparing))
+        return SOLARIS_EBUSY;
+    atomic_store_explicit(&prepared->state, SOLARIS_PREPARED_COMMITTING, memory_order_release);
     request->bundle = bundle;
     request->operation = operation;
     bundle->request = request;
-    commit_action_t action = {.request = request};
-    solaris_status_t rc = solaris_publication_acquire(manager->publication, &action.previous);
-    if (rc == SOLARIS_OK)
-        rc = solaris_runtime_operation_finish(operation, commit_publish, &action);
-    /* Old bundle's extra lease prevents publication.release from posting to
-     * the engine while the cancellation fence holds its mutex. */
-    solaris_snapshot_ref_release(&action.previous);
-    if (rc == SOLARIS_OK) {
-        request->operation = NULL;
-        request->bundle = NULL;
-        prepared_drop(prepared); /* release candidate's internal metadata ref */
-        solaris_config_manager_schedule(manager);
+    solaris_status_t status = solaris_publication_acquire(manager->publication, &request->base);
+    if (status == SOLARIS_OK && bundle->source_rebuild_count) {
+        manager->switching = request;
+        bundle->state = BUNDLE_SWITCHING;
+        request->switch_owner = (solaris_deferred_t){.run = solaris_config_source_switch_owner, .context = request};
+        request->switch_done = (solaris_control_completion_t){.run = commit_switch_done, .context = request};
+        commit_switch_continue(request);
     } else {
-        request->status = rc;
-        if (request->error.code != rc)
-            solaris_error_set(&request->error, rc, 0,
-                              rc == SOLARIS_EAGAIN ? "prepared configuration base revision is stale" : NULL);
-        bundle_abort(bundle);
-        solaris_config_manager_progress(manager);
+        if (status == SOLARIS_OK)
+            status = solaris_runtime_operation_finish(operation, commit_publish, request);
+        commit_complete(request, status);
     }
     return SOLARIS_OK;
 }
@@ -708,6 +802,7 @@ static void request_dispose(void *context)
     solaris_memory_free(request->trust);
     solaris_memory_free(request->overrides);
     solaris_memory_free(request->override_addresses);
+    solaris_config_dispose_sources(request);
     solaris_memory_free(request);
 }
 static solaris_status_t manager_stop(void *context, int destroy)
@@ -862,13 +957,15 @@ solaris_status_t solaris_engine_prepare_config(solaris_engine_t *engine, solaris
     if (!engine || !image || !callback || !operation_id ||
         (options && ((options->trust_length && !options->trust_pem) || options->trust_length > 262144 ||
                      (options->binding_count && !options->bindings) ||
+                     (options->packet_source_count && !options->packet_sources) ||
                      (options->fakeip_flags &
                       ~(uint32_t)(SOLARIS_FAKEIP_HOST_DIRTY_RECORDED | SOLARIS_FAKEIP_HOST_FRESH_POOL)))))
         return solaris_error_set(error, SOLARIS_EINVAL, 0, "invalid configuration prepare inputs");
     size_t count;
     const solaris_config_listener_t *listeners = solaris_config_listeners(image, &count);
     size_t overrides = options ? options->binding_count : 0;
-    if (overrides > count)
+    size_t sources = options ? options->packet_source_count : 0;
+    if (overrides > count || sources > count)
         return solaris_error_set(error, SOLARIS_EINVAL, 0, "too many listener overrides");
     solaris_config_manager_t *manager;
     solaris_status_t rc = solaris_config_manager_ensure(engine, &manager);
@@ -886,6 +983,10 @@ solaris_status_t solaris_engine_prepare_config(solaris_engine_t *engine, solaris
     solaris_config_retain(image);
     request->override_count = overrides;
     rc = solaris_config_parse_overrides(request, listeners, count, options);
+    if (rc != SOLARIS_OK)
+        goto rejected;
+    request->source_count = sources;
+    rc = solaris_config_copy_sources(request, listeners, count, options);
     if (rc != SOLARIS_OK)
         goto rejected;
     request->fakeip_flags = options ? options->fakeip_flags : 0;

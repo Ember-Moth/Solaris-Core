@@ -8,6 +8,7 @@ enum { SOLARIS_TUN_FRAMING_IP = 0, SOLARIS_TUN_FRAMING_DARWIN = 1 };
 enum { SOLARIS_TUN_DEVICE_FD = 1, SOLARIS_TUN_DEVICE_NATIVE = 2, SOLARIS_TUN_DEVICE_WINTUN = 3 };
 typedef struct solaris_tun_device_options {
     solaris_executor_t *owner;
+    solaris_scope_t *parent; /* Optional fence, including failed activation. */
     uint32_t kind, framing;
     /* FD is duplicated; caller retains its fd. Since dup shares file status
      * flags, adopted fd must already be nonblocking. Native device is owned. */

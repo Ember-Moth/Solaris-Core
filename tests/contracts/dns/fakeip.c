@@ -94,15 +94,23 @@ static void expiration(fixture_t *f)
     time_ms(f, 1000u); solaris_fakeip_options_t o = options(f); o.ipv4.count = 1;
     solaris_fakeip_store_t *s = make(f, &o, 1); solaris_fakeip_lease_t *a = get(s, "a.example", 4), *out;
     CHECK(solaris_fakeip_mark_visible(s, a, 100u) == SOLARIS_OK);
+    solaris_address_t original = *solaris_fakeip_lease_address(a);
     solaris_fakeip_lease_release(a); size_t reclaimed;
     CHECK(solaris_fakeip_collect(s, &reclaimed) == SOLARIS_OK && reclaimed == 0);
-    time_ms(f, 1100u); CHECK(solaris_fakeip_acquire(s, "b.example", 4, &out) == SOLARIS_EAGAIN);
+    time_ms(f, 1099u); CHECK(solaris_fakeip_reverse(s, &original, &out) == SOLARIS_OK);
+    solaris_fakeip_lease_release(out);
+    CHECK(solaris_fakeip_collect(s, &reclaimed) == SOLARIS_OK && reclaimed == 0);
+    time_ms(f, 1100u); CHECK(solaris_fakeip_reverse(s, &original, &out) == SOLARIS_EACCESS && !out);
+    CHECK(solaris_fakeip_acquire(s, "b.example", 4, &out) == SOLARIS_EAGAIN);
     time_ms(f, 1109u); CHECK(solaris_fakeip_collect(s, &reclaimed) == SOLARIS_OK && !reclaimed);
     time_ms(f, 1110u); CHECK(solaris_fakeip_collect(s, &reclaimed) == SOLARIS_OK && reclaimed == 1);
     a = get(s, "b.example", 4); CHECK(solaris_fakeip_lease_address(a)->ip[3] == 1);
     CHECK(solaris_fakeip_mark_visible(s, a, 1u) == SOLARIS_OK);
     time_ms(f, 5000u); CHECK(solaris_fakeip_collect(s, &reclaimed) == SOLARIS_OK && !reclaimed);
+    CHECK(solaris_fakeip_reverse(s, &original, &out) == SOLARIS_OK); /* A held pin preserves the live mapping. */
+    solaris_fakeip_lease_release(out);
     solaris_fakeip_lease_release(a);
+    CHECK(solaris_fakeip_reverse(s, &original, &out) == SOLARIS_EACCESS && !out);
     CHECK(solaris_fakeip_collect(s, &reclaimed) == SOLARIS_OK && !reclaimed);
     time_ms(f, 5009u); CHECK(solaris_fakeip_collect(s, &reclaimed) == SOLARIS_OK && !reclaimed);
     time_ms(f, 5010u); CHECK(solaris_fakeip_collect(s, &reclaimed) == SOLARIS_OK && reclaimed == 1);

@@ -54,6 +54,7 @@ typedef struct solaris_udp_dispatcher_options {
     size_t association_limit, mapping_limit, pending_packet_limit, pending_byte_limit;
     uint64_t idle_timeout_ms, open_timeout_ms, dns_timeout_ms;
     void *context;
+    /* Optional for dispatchers that accept only solaris_udp_submit_routed. */
     solaris_status_t (*select)(void *context, solaris_executor_t *owner, const solaris_udp_key_t *key,
                                const solaris_address_t *first_target, solaris_udp_plan_t *out);
     void (*on_close)(void *context, const solaris_udp_key_t *key, const solaris_udp_snapshot_t *snapshot,

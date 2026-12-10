@@ -1,6 +1,24 @@
-# TUN 内部接入
+# TUN 接入
 
-入口是 `src/contracts/inbound/tun.h`。当前接口供内核模块集成，尚未进入 `include/solaris/` 和公开 SDK 导出；没有 YAML TUN 配置入口。完整系统 VPN 还需要宿主负责权限、接口配置、出站保护和平台生命周期。
+在 `.conf` 的 `[Listener]` 配置 `tun`，通过 [C SDK](SDK.md) 按 listener ID 在 prepare 传入 FD 或 packet I/O。完整系统 VPN 必须由宿主配置网络设置、权限、出站保护和平台生命周期；核心不代办。跨 owner bridge 与 sniff 不属于本阶段。
+
+```ini
+[Listener]
+tun0 = tun, stack=lwip, inet4=198.19.0.1/16, inet6=fd00::1/64, mtu=1500, dns-hijack="198.19.0.2:53,[fd00::2]:53"
+```
+
+| 参数 | 范围及缺省值 |
+| --- | --- |
+| `stack` | `lwip`（缺省）或 `system`；未编入的栈返回 ENOTSUP |
+| `inet4`, `inet6` | 至少配置一个接口单播地址及 `/prefix`；不接受 scope 或混合地址族 |
+| `peer4`, `peer6` | `system` 可选，同族的另一个单播地址，缺省为接口地址加一；宿主负责到 peer 的回注路由 |
+| `mtu` | 缺省 1500，最大 65535；lwIP 或启用 IPv6 时至少 1280，纯 IPv4 system 至少 576 |
+| `tcp-flow-limit`, `udp-association-limit`, `udp-mapping-limit` | 缺省 512 / 512 / 64；最小 1，上限为 TCP 60000（lwIP）/64512（system）、UDP 4096、映射 128 |
+| `pending-byte-limit`, `pending-packet-limit` | 缺省 262144 字节 / 64 包；范围 65536–16777216 字节 / 1–4096 包 |
+| `idle-timeout-ms`, `open-timeout-ms` | 缺省 60000 / 10000 毫秒；范围 1–86400000 / 1–3600000 |
+| `dns-hijack` | 可选，1–16 个无重复数字 `IP:port` 目标（IPv6 加方括号；多个用引号括起逗号分隔）；必须启用 `[DNS]`，不能匹配 client upstream |
+
+匹配 `dns-hijack` 目标的 UDP 与 TCP 由同一 DNS client handler 处理，以目标地址/端口作为回复来源；开启 Fake-IP 时使用 engine 的池。其它流量在选路前恢复合成地址到域名；未知或过期映射拒绝，不拨出数字地址。宿主必须通过网络 snapshot 的 socket policy（平台 `prepare_socket` 路径）保护代理与 DNS 上游 socket，避免再次进入隧道。
 
 ## 选择协议栈
 
@@ -13,17 +31,22 @@ system 的映射仅由合法初始 SYN 建立，绑定源/目标四元组，接�
 
 Apple NetworkExtension 不会把扩展进程自己的流量送进它的隧道，system 的转发 listener 绑定在 TUN 地址上，回包 `A:P → B:natPort` 可能按路由从物理网卡发出，握手无法完成。Apple 宿主须在 options 中填写 utun 的 `interface_index`：system 在 listen 前以 `IP_BOUND_IF` / `IPV6_BOUND_IF` 绑定 listener，accept 出的连接继承该绑定。其他平台的非零值返回 ENOTSUP。UDP、ICMP 和 lwIP 在用户态处理，不受此影响。
 
-两种 backend 共用 TCP relay 与 UDP association。选路 callback 为每个 TCP flow/UDP association 返回一个持有引用的 `solaris_dial_plan_t`，目标变化不重新选择既有 UDP association 的 plan。relay 使用有界队列、读暂停和 ordered write，等待通道及已接纳回调排空后释放 plan。出站自身没有 HALF_CLOSE 能力时，TUN 不能创造该能力。
+两种 backend 共用 TCP relay、UDP association 和异步 route job。TCP 在初始 SYN 捕获 admission，握手后运行 route job；UDP 在首包接纳时固定 admission，目标变化不重新选择既有 association 的 plan。relay 使用有界队列、读暂停和 ordered write，等待通道及已接纳回调排空后释放 plan 和 Fake-IP 租约。出站自身没有 HALF_CLOSE 能力时，TUN 不能创造该能力。
 
-## 宿主 packet I/O
+## Reload
 
-在目标 owner 上初始化 options，调用 `solaris_tun_options_init`，填写：
+设备和监听结构不变时复用同一 attachment（包括栈、存量流和 `source_generation`）；新流读取当前配置/策略，旧流保持 admission。栈、地址/前缀、peer、MTU、limits、DNS 劫持目标、framing 或设备变化需要重建。
+prepare 只暂存结构性变更（`source_interrupted=1`），可放弃或因 base revision 过旧失败，不影响存量。commit 校验 base 后关闭旧栈并等 owner 关闭屏障，成功启动新的 attachment 才发布。重建会中断存量流；`get_bound_listener` 报告 `source_interrupted` 和新的 `source_generation`。失败或取消会尝试恢复仍发布的旧设备，而不是旧流；补偿失败或 stop 优先时不能保证旧设备可用。宿主网络设置始终由宿主负责协调和补偿。
 
-- `owner`、`context`、`select` 和 `on_close`。
+## 内部 packet I/O 契约
+
+模块在目标 owner 初始化 `solaris_tun_options_init`；宿主不直接持有内部 `solaris_tun_t`。内部 options 包括：
+
+- `owner`、`context`、`capture`、`route` 和 `on_close`。
 - 至少一个 `address4` / `address6`；不启用的地址族保持 family=0。system 还需要 `peer4` / `peer6`。
 - `device.kind=0` 与 `emit`，使用裸 IP 包收发；lwIP 的 MTU 至少 1280；system 的 IPv4 可低至 576，启用 IPv6 时至少 1280。
 
-宿主把输入拷贝或保留到 owner 执行时，再调用 `solaris_tun_input`。输入和 emit 的 packet 指针只借用到函数返回；异步写入必须自行复制。emit 返回 EAGAIN 表示有界输出拥塞，TCP 由栈重传；UDP 不自动重放。input/emit 内同步重入 input 返回 EBUSY，新的包应排队到 owner；emit/select 内允许关闭。
+宿主把输入拷贝或保留到 owner 执行时，再调用 `solaris_tun_input`。输入和 emit 的 packet 指针只借用到函数返回；异步写入必须自行复制。emit 返回 EAGAIN 表示有界输出拥塞，TCP 由栈重传；UDP 不自动重放。input/emit 内同步重入 input 返回 EBUSY，新的包应排队到 owner；emit 内允许关闭。
 
 关闭前停止生产者并排空或撤销宿主排队的输入。排队任务执行时检查宿主保存的 live handle 和 generation，不能捕获裸指针并跨过 on_close 使用。`solaris_tun_close` 开始排空；`on_close` 是内部 device、stack、TCP、UDP 和已接纳 I/O 的最后屏障，返回后句柄失效。宿主自行排队的任务不属于这个屏障。engine stop 使用相同取消路径。
 
@@ -37,7 +60,7 @@ Apple NetworkExtension 不会把扩展进程自己的流量送进它的隧道，
 | --- | --- |
 | 已有 POSIX packet fd | `SOLARIS_TUN_DEVICE_FD`；必须已 nonblocking，core dup 并仅关闭副本，宿主保留原 fd；普通文件拒绝 |
 | macOS native utun | `SOLARIS_TUN_DEVICE_NATIVE`；使用 PF_SYSTEM/SYSPROTO_CONTROL，读取实际 utun 名；收发处理 4 字节网络序 AF 前缀 |
-| iOS / NetworkExtension | native 创建返回 ENOTSUP；使用公开 NEPacketTunnelFlow 的 read/write 包回调接裸 IP 接口。也可接受宿主合法持有的 packet fd，不使用私有 KVC 查找 fd |
+| iOS / NetworkExtension | native 创建返回 ENOTSUP；使用公开 NEPacketTunnelFlow 的 read/write 包回调接裸 IP 接口。也可使用 `solaris_platform_find_utun` 找到进程已有的 utun fd（不使用私有 KVC）。必须在 `setTunnelNetworkSettings` 完成后查找，之后不得读取 `packetFlow`；返回原 fd、接口名称和索引，宿主负责设置 nonblocking，FD backend 复制 fd |
 | Linux native TUN | `SOLARIS_TUN_DEVICE_NATIVE`；打开 `/dev/net/tun`，设置 `IFF_TUN|IFF_NO_PI`，权限由宿主提供 |
 | Windows Wintun | `SOLARIS_TUN_DEVICE_WINTUN`；宿主提供匹配架构的可信 DLL 绝对路径；有界 ring 队列和等待线程，关闭先退出/join 等待线程再结束 session/释放 adapter |
 
@@ -49,12 +72,18 @@ lwIP 可在入站 options 中直接指定 native 设备，成功后通过 `solar
 
 ## 报文范围
 
-IPv4/IPv6 TCP、UDP 校验总长度、校验和及支持的扩展头。IPv4 source-route、IPv6 routing/fragment/AH/ESP、输入 IP 分片明确拒绝，不声称重组。UDP 支持空包与多目标固定 association；超过 MTU 的 UDP 回复分片输出，部分输出失败视为丢包，不重放已输出片段。ICMP echo 只回复配置的接口地址，不伪造远端可达性；ICMP 错误转译、PMTU discovery、sniff、DNS/Fake-IP 尚未实现。
+IPv4/IPv6 TCP、UDP 校验总长度、校验和及支持的扩展头。IPv4 source-route、IPv6 routing/fragment/AH/ESP、输入 IP 分片明确拒绝，不声称重组。UDP 支持空包与多目标固定 association；超过 MTU 的 UDP 回复分片输出，部分输出失败视为丢包，不重放已输出片段。ICMP echo 只回复配置的接口地址，不伪造远端可达性；ICMP 错误转译、PMTU discovery 和 sniff 尚未实现。
 
 ## 构建与验证
 
 `SOLARIS_ENABLE_TUN`、`SOLARIS_ENABLE_TUN_LWIP`、`SOLARIS_ENABLE_TUN_SYSTEM` 默认开启。关闭 TUN 会同时裁剪两种栈；关闭 lwIP 后不链接其依赖。lwIP revision、archive SHA256 与 sing-tun v0.9.6 参考 revision 固定在 `dependencies/lock.json`。lwIP 使用私有符号前缀，BSD 许可证随 SDK 安装；sing-tun 是平台行为与 system NAT 的参考，不链接其 Go runtime。
 
-本机测试入口：`ip_packet_contract`、`tcp_relay_contract`、`tun_inbound_contract`、`tun_lwip_contract`、`tun_system_contract`、`tun_fd_contract`、`tun_wintun_contract`。它们分别覆盖独立包校验/改写、背压和迟到回调、真实 TCP/UDP 回环转发、raw TCP 重传/FIN、system NAT/假冒 accept、FD framing 和模拟 Wintun ring。测试不创建设备、不更改主机网络。
+本机组件测试入口：`ip_packet_contract`、`tcp_relay_contract`、`tun_inbound_contract`、`tun_lwip_contract`、`tun_system_contract`、`tun_fd_contract`、`tun_wintun_contract`。公开 SDK：`tun_sdk_lwip_contract`、`tun_sdk_system_contract`、`tun_sdk_fd_contract` 与 TUN-off 的 `tun_sdk_trim_contract`。`tun_apple_contract` 验证没有 utun 时的结果，只有 root macOS 会用内部 native 路径另创设备测试发现。
 
-已执行本机 Debug、相关 ASan/UBSan 和 TSan、Apple/Windows 的可用编译检查；这些不能替代真实 utun、NetworkExtension、Linux TUN、Wintun 驱动及 VPN 路由验证。公开绑定、真机前后台/网络切换和持续性能验收仍属于后续工作。
+Linux 真实设备测试默认打印 `SKIP`。在已配置构建（两种栈均启用）的 Linux VM 上，以 root 执行：
+
+```sh
+SOLARIS_TEST_REAL_TUN=1 ctest --test-dir build -R '^tun_linux_real_contract$' -V
+```
+
+需要 `/dev/net/tun`、`unshare`（util-linux）、`ip`（iproute2）和创建网络命名空间的权限。测试在自己的新 network namespace 内配置地址/路由，通过 SDK 采用真正的 TUN FD，并分别执行两种栈的 DNS 劫持、Fake-IP、TCP/UDP echo；不会改调用者所在命名空间的设置。实际证据见 [开发计划](DEVELOPMENT_PLAN.md)。Apple Extension 真机、Wintun 驱动、语言绑定与设备生命周期仍需单独验收。
