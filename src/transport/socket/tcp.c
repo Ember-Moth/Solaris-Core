@@ -316,6 +316,18 @@ static void on_resolve(void *context, solaris_status_t status,
     solaris_scope_release(&tcp->scope);
 }
 
+/* A request cancelled because the stream is already closing reports the
+ * recorded close cause (for example ENOMEM after a failed read buffer), not a
+ * bare ECANCELLED, so upper layers keep the root cause whichever callback
+ * reaches them first. */
+static solaris_status_t completion_status(const solaris_tcp_t *tcp, int status)
+{
+    const solaris_status_t mapped = solaris_socket_status(status);
+    if (mapped == SOLARIS_ECANCELLED && tcp->close_requested && tcp->close_status != SOLARIS_OK)
+        return tcp->close_status;
+    return mapped;
+}
+
 static void on_write(uv_write_t *native, int status)
 {
     solaris_tcp_write_t *request = native->data;
@@ -327,7 +339,7 @@ static void on_write(uv_write_t *native, int status)
         solaris_traffic_record_write(tcp->options.traffic, SOLARIS_TRAFFIC_STREAM, request->length);
     }
     else tcp->stats.last_system_error = status;
-    request->callback(request->context, solaris_socket_status(status));
+    request->callback(request->context, completion_status(tcp, status));
     if (status != 0 && !tcp->scope.cancelled) close_with_status(tcp, solaris_socket_status(status));
     if (tcp->writable_requested && !tcp->scope.cancelled && !tcp->shutdown_requested) {
         tcp->writable_requested = 0;
@@ -377,7 +389,7 @@ static void on_shutdown(uv_shutdown_t *native, int status)
     solaris_tcp_t *tcp = request->tcp;
     if (status == 0) { tcp->shutdown_done = 1; tcp->stats.write_shutdown = 1u; }
     else tcp->stats.last_system_error = status;
-    request->callback(request->context, solaris_socket_status(status));
+    request->callback(request->context, completion_status(tcp, status));
     if (!tcp->scope.cancelled && (status != 0 || tcp->stats.read_eof)) close_with_status(tcp, solaris_socket_status(status));
     solaris_memory_free(request);
     solaris_scope_release(&tcp->scope);
