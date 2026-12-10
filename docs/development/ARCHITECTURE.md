@@ -71,7 +71,7 @@ flowchart TD
 | `dialer` | 物理网络或经其他 outbound 拨号，统一 DNS、protect、网络绑定和 deadline |
 | `transport` | 提供模块允许的 TCP/TLS/WS/gRPC/XHTTP 等载体 |
 | `session` | 管理多个子流共享的连接、keepalive、故障传播和退休 |
-| `module descriptor` | 名称/别名、配置编译与释放、实例工厂、依赖与能力声明 |
+| `module descriptor` | 公开协议名与记录形态、离线配置编译与释放、宿主输入需求、实例工厂、依赖与能力声明 |
 
 接口采用 opaque state、C 结构体和 const vtable 组合。规则、DNS upstream、provider 使用各自的窄接口，不加入一个覆盖所有业务的巨型 vtable。
 
@@ -88,26 +88,44 @@ typedef struct solaris_outbound_ops {
 } solaris_outbound_ops_t;
 
 typedef struct solaris_outbound_module {
-    const char *type_name;
-    int (*compile_config)(const solaris_config_view_t *input,
-                          solaris_config_compile_context_t *context,
-                          solaris_module_config_t **out);
-    void (*free_config)(solaris_module_config_t *config);
-    int (*create)(const solaris_module_config_t *config,
-                  const solaris_module_services_t *services,
-                  solaris_outbound_t **out);
+    const char *name;              /* .conf 协议词：direct、reject、ss…… */
+    const char *builtin;           /* 可选保留节点，如 DIRECT */
+    int address, udp_default;      /* 记录是否带 server/port，udp-relay 缺省 */
+    int (*compile)(const solaris_config_view_t *view,
+                   const solaris_config_sink_t *sink,
+                   solaris_budget_t *budget, void **out);
+    uint32_t (*requirements)(const void *config);  /* 如需要宿主信任 */
+    void (*free_config)(void *config);
+    int (*create)(const void *config, const solaris_module_services_t *services,
+                  void **state, solaris_outbound_t **out, solaris_error_t *error);
 } solaris_outbound_module_t;
 ```
 
 open request 携带只读 metadata、目标、固定的 dial plan、deadline、取消令牌、owner 和一次完成出口。UDP 额外携带 association 上下文，后续目的报文不重新打开整个协议实例。
 
-services 注入 executor、timer、allocator/budget、resolver、dialer、transport factory 与观测设施，不把整个 engine 指针暴露给模块。
+services 注入 executor、timer、allocator/budget、resolver、dialer、transport factory、共享 TLS 信任与观测设施，不把整个 engine 指针暴露给模块。
+dialer 的队列、超时与绑定是宿主/运行时策略，只经 services 注入，不是节点配置字段。
 
 ## 5. 注册、配置与能力
 
-模块清单是源码、依赖、构建开关与 descriptor 的唯一枚举来源。显式静态注册、显式引用 descriptor，避免静态库裁剪丢失只靠 constructor 自注册的模块。初始化时检查重名、别名冲突和依赖缺失，然后冻结 registry。
+模块清单是源码、依赖、构建开关与 descriptor 的唯一枚举来源。显式静态注册、显式引用 descriptor，避免静态库裁剪丢失只靠 constructor 自注册的模块。
+descriptor 的 `name` 就是 Solaris Conf `[Proxy]` 中的协议词，没有别名层；初始化时检查重名、非法名和依赖缺失，然后冻结 registry。
+新增一个协议只改它自己的目录和 `modules/builtin.json`。
 
-配置编译器执行 `lookup → compile_config → resolve dependencies → create`。公共字段由共享 helper 处理，协议模块拥有其私有不可变配置；跨模块引用解析为有代际生命周期的句柄，不在热路径查全局字符串表。
+出站节点按下面的顺序编译，每个节点只编译一次，并在离线编译阶段完成：
+
+1. 解析器只认语法：记录中不含 `=` 的前导项都是位置参数（`[Proxy]` 中依次命名为 server、port），不出现协议名。
+2. 通用编译只做所有协议共有的部分：在生成的描述符数组里按 `type` 查找模块（未知协议与本构建裁掉的协议报同一条 ENOTSUP），
+   按 descriptor 的 `address` 检查位置参数，处理 `name`、`type`、`udp-relay`（缺省取 `udp_default`）与 `network`；
+   `builtin` 声明的保留节点（DIRECT、REJECT）用空 view 走同一路径。
+3. 其余字段连同 server/port 以“带源位置的字符串 view”交给模块 `compile`。模块是字段名、默认值、范围和跨字段规则的唯一来源，
+   通过诊断接收器报出任意多条错误，每条指向具体字段；通用层据此给出路径与行列号。消息是静态文本，不回显值或未知字段名。
+4. image 用自己的 budget 持有每个节点编译好的模块配置及其需求位（如需要宿主信任），释放 image 时由模块 `free_config` 清零密钥。
+5. prepare 不再编译节点：若有节点需要信任，就用宿主 PEM 创建一个不可变、可共享的 TLS 信任对象，经 `services->trust` 注入；
+   各 owner 直接用 image 中的模块配置 `create`。模块配置可能被多次 prepare 共享，必须保持不可变。
+   除缺少信任证书外，节点配置错误都在离线编译时带行列号报出。
+
+跨模块引用解析为有代际生命周期的句柄，不在热路径查全局字符串表。
 
 有效能力取实现、实例配置、所选成员和底层服务的交集，至少包含 TCP、UDP、域名目标、多目的数据报、本地映射复用范围、半关闭、批量发送和长度限制。查询无网络副作用，健康状态独立报告。
 

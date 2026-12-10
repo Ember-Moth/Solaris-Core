@@ -62,7 +62,8 @@ Node = ss, proxy.example.com, 443, encrypt-method=aes-128-gcm, password="example
 ```
 
 远程协议的前三个位置依次为协议、地址、端口；direct/reject 只有协议位置。地址是数值 IP 或域名，端口 1–65535。
-其余均为不重复的 `参数=值`。公共参数 `udp-relay` 控制配置的实际 UDP 能力：direct/reject 缺省 true，其他协议缺省 false。
+协议词之后、第一个 `参数=值` 之前不含引号外 `=` 的项是位置参数；协议是否接受地址与端口由该协议决定，多给或少给都在编译时报错。
+未知协议与本次构建裁掉的协议报同一条 ENOTSUP（unknown or disabled in this build）。其余均为不重复的 `参数=值`。公共参数 `udp-relay` 控制配置的实际 UDP 能力：direct/reject 缺省 true，其他协议缺省 false。
 远程协议可填 `network=tcp`，缺省或空字符串均使用 TCP；其他 carrier 返回不支持。direct/reject 只接受 udp-relay。
 内置 `DIRECT`、`REJECT` 以及自动生成的 `GLOBAL` 是保留名称；节点与组共用名称空间。
 
@@ -71,9 +72,11 @@ Node = ss, proxy.example.com, 443, encrypt-method=aes-128-gcm, password="example
 | socks5 | 可选 `username`、`password` 必须成对出现，各为 1–255 字节；无字段表示无认证 |
 | ss | 必填 `encrypt-method`、`password`；支持现有 AEAD/2022 密钥校验。`udp-over-tcp` 缺省 false；启用时必须显式 `udp-over-tcp-version=2`，无 v1 |
 | vless | 必填 `uuid`，32 位十六进制或标准带连字符格式。`tls` 缺省 false，`encryption` 缺省/`none` 为无协议加密。`flow` 缺省/空为基础 VLESS，可用 `xtls-rprx-vision` 或 `xtls-rprx-vision-udp443`，必须有 TLS 或 VLESS encryption。`tls-server-name` 只在 TLS 开启时接受；`packet-encoding` 缺省或 `xudp` |
-| anytls | 必填 `password`，可选 `tls-server-name`，始终使用 TLS。`idle-session-timeout-ms` 与 `idle-session-check-interval-ms` 各缺省 30000，范围 1–3600000 毫秒；小值按原值生效，0 拒绝。`min-idle-session` 缺省 0，范围 0–64 |
+| anytls | 必填 `password`，可选 `tls-server-name`，始终使用 TLS（不接受 `tls` 字段）。`idle-session-timeout-ms` 与 `idle-session-check-interval-ms` 各缺省 30000，范围 1–3600000 毫秒；小值按原值生效，0 拒绝。`min-idle-session` 缺省 0，范围 0–64；每节点会话上限固定为 64 |
 
 密码与 SS 密钥文本上限 1024 字节，VLESS encryption 文本上限 16383 字节。
+本节之外的字段（包括拨号器的绑定地址、队列与超时，以及 SS plugin）都不是节点字段，按未知字段拒绝。
+字段诊断的路径为 `Proxy[序号].字段名`，行列号指向出错的 token；同一记录的多个错误一并报告；未知字段的路径为 `Proxy[序号].unknown-field`。
 TLS 根证书由宿主 prepare 的 PEM 参数注入；配置不读取证书、私钥或系统信任，不接受关闭证书验证的开关。
 协议组合和独立对端范围见 [能力矩阵](COMPATIBILITY.md)。
 
@@ -191,9 +194,18 @@ source_name 上限 511 字节，base_directory 上限 4095 字节；选项元数
 
 ## 2. 配置流水线与宿主切换
 
-`Solaris Conf → lexer/parser 与源位置 AST → 字段/名称/引用/能力校验 → owned 类型化配置 → prepare → commit → retire`
+`Solaris Conf → lexer/parser 与源位置 AST → 名称/引用/记录校验 + 模块 compile → owned image（含编译好的节点配置）→ prepare → commit → retire`
 
-`src/config/conf/` 直接构建源位置 AST，`src/config/image/` 生成模块私有字段、规则、组和监听等 owned 模型。
+`src/config/conf/` 直接构建源位置 AST，只认语法，不包含协议名。`src/config/image/` 生成规则、组、监听等 owned 模型；
+出站节点只做所有协议共有的部分：按协议词在生成的描述符数组里查找模块、检查位置参数个数、处理 `name`/`type`/`udp-relay`/`network`，
+其余字段以带源位置的字符串交给该模块的 compile。模块 compile 是字段、默认值、范围和跨字段规则的唯一来源，
+通过诊断接收器报告任意多条错误，image 编译器把它们换算为带路径与行列号的 NORMALIZE 诊断。每个节点只在这里编译一次。
+
+image 用自己的预算持有每个节点编译好的模块配置，以及配置需要的宿主输入标记（例如 TLS 信任）；释放 image 时由模块清零密钥。
+prepare 不重新编译节点，也不把证书注入节点配置：若有节点需要信任，就检查宿主是否提供了 PEM，并为这次 prepare 创建一个
+不可变、各节点共享的 TLS 信任对象，再由各 owner 用 image 中的配置创建实例。缺少信任证书是唯一留到 prepare 的节点相关错误，
+其余节点配置错误都在离线编译时带行列号报出。同一 image 可被多次 prepare，模块配置保持不可变。
+
 没有先生成 YAML 的过程。运行时不读取文本 AST，也不依赖第三方 schema；未来类型化构建 API 必须复用同一语义校验。
 当前 C SDK 通过 `solaris_config_compile_bytes/file` 使用这一编译器，函数名保留但输入格式已切换，旧 YAML 不再接受。
 
