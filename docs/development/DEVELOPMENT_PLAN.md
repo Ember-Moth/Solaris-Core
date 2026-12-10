@@ -295,7 +295,7 @@ AnyTLS/session 接入后（2026-11-05）：共享与静态完整构建各 21 项
 - 两个固定外部对端均不返回空 XUDP；sing-box 还在同一通道从 IPv4 转 IPv6 时结束该 session。独立 sing-vmess v0.2.7 客户端在同一 peer 先验证正常回包再复现限制；支持空包的独立 Python VLESS/XUDP/TLS 对端通过真实 UDP echo 验证 Solaris 的完整空包与多目标路径。
 - 共用 `tests/contracts/flow/udp/proxy.c` 经配置→registry→工厂验证 SS 五种 cipher 的 native UDP/UoT、AnyTLS UoT、VLESS XUDP。覆盖两个固定 owner、worker 集合更换后不迁移、一个 plan/三个 family lanes、A/B/A、域名、空包、批量接纳前缀、快照、配置提前释放、显式 association 取消及 executor stop 排空。XUDP 还覆盖异常/截断/End 对 association 的故障传播与已接纳回调排空。
 - 本机共享/静态构建各完整 24 项检查及安装消费通过；XUDP/流式 datagram/VLESS TCP 的 ASan/UBSan、TSan 通过，三组代理互通与 association 的 sanitizer 检查也通过。测试以 owner fence 等待回调返回后读取快照；该版本已重跑静态及两种 sanitizer 的三组代理互通。全出站/TLS 关闭的静态裁剪构建 13 项通过。
-- 一次 Xray 首包请求在正常对照成功后超时，尚未归因；随后同组 12 轮连续通过。此时未归因；后续复核见下方最终验收记录，不把单纯重跑通过当成原因证明。未运行远端 CI、设备或性能验收。
+- 一次 Xray 首包请求在正常对照成功后超时，当时未归因；随后同组 12 轮连续通过。2026-12-10 证实该 fixture 存在 Darwin 双栈端口冲突暴露（占用 4000 个 IPv4 UDP 端口时 3/3 失败），机制见 M2 最终验收记录；该次事件本身已无现场证据，且本 fixture 因同一 session 混用地址族仍未修复。未运行远端 CI、设备或性能验收。
 
 ### VLESS encryption 验证（2026-11-05）
 
@@ -706,13 +706,26 @@ CI 的共享/静态 SDK job 将保存完整差分 JSON、参考校验信息和 C
 修复后 no-proxy 定向 500 次、ASan/UBSan 和 TSan 各 100 次通过；完整共享/静态各补测 1/1。
 证据位于 `build-m2-bootstrap/session-owner-investigation/`，不将初次裁剪全套写成 46/46。
 
-高级矩阵曾发生一次 `native/X25519/0rtt` 的 13 字节 UDP 首包超时，缺少当次同 peer 独立控制，**尚未归因**。
-恢复原短包与连续 reload 序列后八轮通过，最终共享和静态安装也通过；没有重试失败包、延长超时或按 case 重启对端来掩盖该记录。
+高级矩阵曾发生一次 `native/X25519/0rtt` 的 13 字节 UDP 首包超时，当时缺少同 peer 独立控制，未能归因。
 新增 `encryption-control probe-short` 可在失败现场用同一 peer/encryption/target/payload 运行独立 full/cached 控制，
 分别报告参数/不支持和网络失败；它的 native X25519 1/0-RTT、两实例各三轮正向控制已通过。
 固定 Xray 不返回空 XUDP 是另一个已由同对端控制复现的参考限制；独立 plain/TLS 对端提供空包正向证据，不能将两类问题混为一谈。
 
-M2-01–M2-07 已完成，阶段按上述已声明范围和本机功能验收结果关闭。未归因短包保留为非阻塞已知问题，继续独立跟踪；完成状态不表示该问题已修复或归因。
+**2026-12-10 归因：测试对端的 Darwin 双栈端口冲突，不是 Solaris 数据面或超时窗口问题。**
+`ctest -j4` 下同形态失败（13 字节 `advanced-ipv4`、0/1-RTT 与 Vision `-udp443` 放行）在本机 6 路并行时复现；每次失败现场：
+Solaris 逐层 trace 显示 XUDP 请求已写出、承载 TCP 之后再未收到字节；echo 在约 6 ms 内收到请求并回包；
+`lsof` 显示回包端口同时被 Xray 的 `IPv6 *:P` 与无关进程的 `IPv4 *:P` 持有（本机实例为常驻代理应用，另一类是并行测试自己的 IPv4 UDP socket）。
+机制：Xray freedom 未指定源地址时用 Go 的 `ListenPacket("udp", "0.0.0.0:0")` 得到双栈 `[::]:0`；
+Darwin 为双栈 socket 选临时端口时不检查 IPv4 绑定，发往 `127.0.0.1:P` 的回包优先投给 IPv4 socket，Xray 永远收不到。
+独立最小复现：先占 3000 个 IPv4 端口再建 3000 个双栈 socket，约 18% 端口重合（≈3000/16384，即不检查），回包落到无关 socket；
+按族绑定（`AF_INET 0.0.0.0:0`、`AF_INET6`+`V6ONLY`）0/3000 重合。Solaris 自身 UDP 按族绑定，且 VLESS 每个地址族各开一个 XUDP session，不受此影响。
+修复只改测试 fixture：`tests/support/loopback.py` 的 `xray_freedom` 把 IPv4 目标固定从 `127.0.0.1` 发出（Go 改建 `AF_INET`），IPv6 目标走未固定副本；
+`runtime_advanced` 与 `xudp_recovery` 使用它，超时未改。另一进程占用 4000 个 IPv4 UDP 端口时，`runtime_advanced_contract` 单独运行修复前 5/5 失败、修复后 10/10 通过，
+`xudp_recovery_contract` 修复前 3/3 失败、修复后 3/3 通过。失败时 `runtime_advanced` 现在打印回包端口的全部持有者。
+`xudp_interop`、`vless_encryption_interop`、`vless_vision_interop` 有意在同一 Xray session 内混用 IPv4/IPv6，必须保留双栈 socket；
+同样条件下三者修复前 3/3 失败，仍存在同一暴露，需另行调整 fixture，未在本次修改。
+
+M2-01–M2-07 已完成，阶段按上述已声明范围和本机功能验收结果关闭。原未归因短包已于 2026-12-10 归因并修复测试 fixture（见上段）。
 本批未运行远端 CI、Windows/Linux 原生 runtime、系统 VPN/驱动/真机或吞吐/RSS 测试。
 
 ## 6. M3：DNS 与双栈 VPN

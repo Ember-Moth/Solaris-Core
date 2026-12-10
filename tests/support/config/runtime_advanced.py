@@ -23,7 +23,7 @@ from runtime_proxy import (proxy_config, Runtime, Peer, echo, config, by_name, h
 from runtime_control import HeadPeer, probe
 from runtime_protocol import TlsHeadPeer
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from loopback import udp_pair, tcp_udp_pair
+from loopback import udp_pair, tcp_udp_pair, xray_freedom
 
 UUID = '7b4bb031-41b5-4d1d-b062-1ea0cab957c1'
 PAYLOAD = bytes((i * 17 + 29) & 255 for i in range(65541))
@@ -167,16 +167,30 @@ def ss_cases(reservations):
     return inbounds, cases
 
 
-def policy443(runtime, port, allowed):
+def reply_holders(echo, since):
+    """Name every socket on a port the echo replied to; a second holder can receive that reply."""
+    with echo.received.mutex:
+        ports = sorted({peer[1] for stamp, peer, _ in echo.received.queue if stamp >= since})
+    lsof = shutil.which('lsof')
+    for port in ports:
+        held = subprocess.run([lsof, '-nP', f'-iUDP:{port}'], capture_output=True, text=True).stdout if lsof else 'lsof unavailable'
+        print('Echo reply port', port, 'holders:', held, file=sys.stderr, flush=True)
+
+
+def policy443(runtime, port, allowed, echo):
     # The peer redirects original destination port 443 to an ephemeral echo.
     # This tests the client policy without requiring privileged local binds.
     control, bound = udp_control(port)
     with control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         client.bind(('127.0.0.1', 0)); client.settimeout(2 if allowed else .15)
         payload = b'sdk-original-port-443'
+        sent = time.monotonic()
         client.sendto(b'\0\0\0' + address('127.0.0.1', 443) + payload, bound)
         if allowed:
-            result = client.recv(65536)
+            try:
+                result = client.recv(65536)
+            except socket.timeout:
+                reply_holders(echo, sent); raise
             assert result[:3] == b'\0\0\0' and result.endswith(payload), result
         else:
             try:
@@ -187,6 +201,7 @@ def policy443(runtime, port, allowed):
 
 
 def checked_udp(runtime, client, bound, target, payload, label, node, args, cert):
+    sent = time.monotonic()
     try:
         udp_exchange(client, bound, target, payload)
     except Exception:
@@ -196,6 +211,7 @@ def checked_udp(runtime, client, bound, target, payload, label, node, args, cert
         with target.received.mutex:
             observed = list(target.received.queue)[-16:]
         print('Echo received/sent tails:', [(stamp, peer, len(packet), packet[:90]) for stamp, peer, packet in observed], file=sys.stderr, flush=True)
+        reply_holders(target, sent)
         if not target.errors.empty():
             print('Echo fixture error:', repr(target.errors.queue[0]), file=sys.stderr, flush=True)
         encryption = node.get('encryption', '')
@@ -306,10 +322,14 @@ def test(args):
         udp_ports = [udp4.port, udp6.port, udp443.port, 443]
         final_rules = [{'action': 'allow', 'network': 'tcp', 'ip': ['127.0.0.1/32', '::1/128'], 'port': ','.join(map(str, tcp_ports))},
                        {'action': 'allow', 'network': 'udp', 'ip': ['127.0.0.1/32', '::1/128'], 'port': ','.join(map(str, udp_ports))}]
+        direct, ipv6_rule = xray_freedom({'tag': 'direct', 'protocol': 'freedom', 'streamSettings': {'sockopt': {'domainStrategy': 'UseIPv4'}},
+                                          'settings': {'finalRules': final_rules}})
+        # The redirect target is IPv4 only, so this outbound needs just the IPv4 pin.
+        redirect443 = {'tag': 'udp443', 'protocol': 'freedom', 'sendThrough': '127.0.0.1',
+                       'settings': {'redirect': f'127.0.0.1:{udp443.port}', 'finalRules': final_rules}}
         xray_config = {'log': {'loglevel': 'warning'}, 'inbounds': xray_inbounds,
-                       'routing': {'rules': [{'type': 'field', 'network': 'udp', 'port': '443', 'outboundTag': 'udp443'}]},
-                       'outbounds': [{'tag': 'direct', 'protocol': 'freedom', 'streamSettings': {'sockopt': {'domainStrategy': 'UseIPv4'}}, 'settings': {'finalRules': final_rules}},
-                                     {'tag': 'udp443', 'protocol': 'freedom', 'settings': {'redirect': f'127.0.0.1:{udp443.port}', 'finalRules': final_rules}}]}
+                       'routing': {'rules': [{'type': 'field', 'network': 'udp', 'port': '443', 'outboundTag': 'udp443'}, ipv6_rule]},
+                       'outbounds': direct + [redirect443]}
         ss_config = {'log': {'level': 'warn'}, 'inbounds': ss_inbounds,
                      'outbounds': [{'type': 'direct', 'tag': 'direct', 'domain_strategy': 'ipv4_only'}], 'route': {'final': 'direct'}}
         (root / 'xray.json').write_text(json.dumps(xray_config)); (root / 'ss.json').write_text(json.dumps(ss_config))
@@ -356,7 +376,7 @@ def test(args):
                     client = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)); client.bind(('127.0.0.1', 0))
                     checked_udp(runtime, client, bound, udp4, b'advanced-ipv4', label, node, args, cert)
                     if node['type'] == 'ss': udp_exchange(client, bound, udp4, b'')
-                    if allow443 is not None: policy443(runtime, listeners['socks']['port'], allow443)
+                    if allow443 is not None: policy443(runtime, listeners['socks']['port'], allow443, udp443)
                     state = runtime.command('G'); node_id = next(n['id'] for n in state['nodes'] if n['name'] == 'proxy')
                     flows = [entry for entry in runtime.command('L')['connections']
                              if entry['purpose'] == 0 and entry['state'] == 1 and entry['kind'] == 1

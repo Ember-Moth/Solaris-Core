@@ -65,8 +65,9 @@ M2 的 176 个完整加载器差分样本和 20 个 YAML 解码样本保存在 [
 `runtime_advanced_contract` 补充 30 组 VLESS encryption/Vision/TLS/UDP443 和 16 组 SS AES EIH（1/2/8 层、native/UoT、多用户）
 的 YAML → 公开 SDK → 真实入口 → 固定独立对端验证，含两 owner、HTTP(S) 测速、旧 UDP 跨 reload 新开 IPv6 lane。
 固定 Xray 不返回空 XUDP 的行为有同对端独立客户端控制；两个 Python plain/TLS 对端另验证空 XUDP 正向路径。
-一次 native/X25519/0-RTT 的 13 字节 UDP 超时尚未归因；相同短包/连续 reload 序列后续八轮及最终共享/静态验收通过，
-不视为原因已解释。失败时新增的独立短包控制保留相同 peer、参数、target 和 payload，区分控制工具不支持与真实网络失败。
+曾出现的 native/X25519/0-RTT 13 字节 UDP 超时已归因于测试对端：Xray 未指定源地址时绑定双栈 `[::]:0`，Darwin 分配的端口可能已被其他进程的
+IPv4 socket 占用，`127.0.0.1` 回包被投给后者。fixture 现将 Xray 的 IPv4 出口固定为 `127.0.0.1`；Solaris 按地址族绑定 UDP，不受影响（详见开发计划 M2 记录）。
+失败时的独立短包控制保留相同 peer、参数、target 和 payload，区分控制工具不支持与真实网络失败；失败输出另列出回包端口的全部持有者。
 `runtime_acceptance_contract` 另补 WS/WSS 跨更新、UDP A/B/A 与反向首包、错误源/FRAG 和旧控制的新 admission；
 `route_acceptance_contract` 使用真实 SDK/系统 resolver 加测试门闩与注入单调时钟，覆盖 DNS 排队、默认 300 秒 idle 和双 owner 准备失败。
 

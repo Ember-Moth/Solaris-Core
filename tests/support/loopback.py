@@ -4,6 +4,24 @@ import random
 import socket
 
 
+def xray_freedom(outbound):
+    """Return (outbounds, routing rule) for an Xray freedom outbound on Darwin.
+
+    Unpinned, freedom binds each UDP association dual-stack ([::]:0). Darwin
+    picks that ephemeral port without consulting IPv4 binds, so any other
+    process may already hold the same IPv4 port; the echo's reply to
+    127.0.0.1:P is then delivered to that socket and Xray never relays it.
+    Pinning IPv4 traffic to 127.0.0.1 makes Go bind AF_INET, whose port choice
+    does check IPv4 binds. IPv6 replies cannot be captured this way, so IPv6
+    destinations keep an unpinned copy, selected by the returned rule.
+    Xray routes a whole XUDP session by its first destination, so use this only
+    when each session stays in one family: a pinned socket cannot reach ::1.
+    """
+    ipv4 = dict(outbound, sendThrough='127.0.0.1')
+    ipv6 = dict(outbound, tag=outbound['tag'] + '-ipv6')
+    return [ipv4, ipv6], {'type': 'field', 'ip': ['::/0'], 'outboundTag': ipv6['tag']}
+
+
 def unavailable_port(error):
     # Winsock also returns WSAEACCES for exclusive/excluded ports when a
     # candidate allocated for one transport is bound by another.
