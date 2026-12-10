@@ -4,7 +4,10 @@
 #include "transport/socket/socket.h"
 #include "transport/tls/tls.h"
 
-enum { SOLARIS_DNS_TRANSPORT_UDP = 1, SOLARIS_DNS_TRANSPORT_TCP = 2, SOLARIS_DNS_TRANSPORT_TLS = 3 };
+/* HTTPS is a resolver-view transport served by the DoH client, never by a
+ * one-shot exchange. TLS here is the one-shot DoT form used by tests. */
+enum { SOLARIS_DNS_TRANSPORT_UDP = 1, SOLARIS_DNS_TRANSPORT_TCP = 2, SOLARIS_DNS_TRANSPORT_TLS = 3,
+       SOLARIS_DNS_TRANSPORT_HTTPS = 4 };
 typedef struct solaris_dns_exchange solaris_dns_exchange_t;
 typedef struct solaris_dns_exchange_options {
     solaris_address_t upstream; /* numeric, nonzero port; never OS resolution */
@@ -19,6 +22,10 @@ typedef struct solaris_dns_exchange_options {
     solaris_tls_context_t *tls_trust;
     const char *tls_identity;
     int tls_require_alpn;
+    /* Optional egress carrier for TCP/TLS (null open = protected physical
+     * dialer). Context is borrowed until done; UDP rejects a carrier. The
+     * carrier opens the numeric upstream itself; no OS lookup is attempted. */
+    solaris_stream_factory_t carrier;
     /* Same-owner cleanup fence, including rejected start after scope creation. */
     solaris_scope_t *parent_scope;
 } solaris_dns_exchange_options_t;

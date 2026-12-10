@@ -41,8 +41,28 @@ class Resolver(DnsPeer):
         assert self.tcp_queries == (len(self.names) if self.expect_tcp else 0), self.names
 
 
+def relay(conn, port):
+    """Pipe an accepted CONNECT to a local TCP peer (DNS egress through the node)."""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as upstream:
+        conn.settimeout(.05)
+        upstream.settimeout(.05)
+        idle = 0
+        while idle < 100:
+            moved = False
+            for source, target in ((conn, upstream), (upstream, conn)):
+                try:
+                    data = source.recv(65536)
+                except socket.timeout:
+                    continue
+                if not data:
+                    return
+                target.sendall(data)
+                moved = True
+            idle = 0 if moved else idle + 1
+
+
 @contextmanager
-def proxy_endpoint():
+def proxy_endpoint(relay_ports=()):
     received, errors = [], []
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -62,8 +82,12 @@ def proxy_endpoint():
                         assert exact(conn, 3) == b"\x05\x01\x00"
                         conn.sendall(b"\x05\x00")
                         assert exact(conn, 3) == b"\x05\x01\x00"
-                        received.append(read_address(conn))
+                        target = read_address(conn)
+                        received.append(target)
                         conn.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+                        if target[0] == "127.0.0.1" and target[1] in relay_ports:
+                            relay(conn, target[1])
+                            continue
                         while data := conn.recv(65536):
                             conn.sendall(data)
             except Exception as exc:
@@ -88,21 +112,29 @@ def test(binary, proxy):
         replacement = stack.enter_context(Resolver({"shared.test"}))
         bootstrap = stack.enter_context(Resolver(set()))
         node = stack.enter_context(Resolver({"node.test"}))
+        named = stack.enter_context(Resolver({"policy.test", "www.policy.test"}))
+        egress = stack.enter_context(Resolver({"www.egress.test"}, tcp=True))
         origin = EchoPeer()
         stack.callback(origin.socket.close)
         echo_port = origin.port
         proxy_record = proxy_rule = ""
+        policy = f"[DNS Policy]\nDOMAIN-SUFFIX,policy.test,127.0.0.1:{named.port}\n"
         if proxy:
-            server_port, forwarded = stack.enter_context(proxy_endpoint())
+            server_port, forwarded = stack.enter_context(proxy_endpoint((egress.port,)))
             proxy_record = f"[Proxy]\nForward = socks5, node.test, {server_port}\n"
-            proxy_rule = "DOMAIN,remote.test,Forward\n"
+            proxy_rule = "DOMAIN,remote.test,Forward\nDOMAIN-SUFFIX,egress.test,DIRECT\n"
+            # DNS over TCP through the SOCKS5 node; the node's own name is
+            # resolved by the proxy-server role, never by this policy.
+            policy += f"DOMAIN-SUFFIX,egress.test,tcp://127.0.0.1:{egress.port}?egress=Forward\n"
         profile = (f"[General]\nconfig-version=1\nsocks-listen=127.0.0.1:7891\n"
                    f"{proxy_record}[DNS]\nenabled=true\nuse-system-hosts=false\nipv6=false\n"
                    f"upstream=127.0.0.1:{default.port}\nroute-upstream=127.0.0.1:{route.port}\n"
                    f"direct-upstream=tcp://127.0.0.1:{direct.port}\nproxy-upstream=127.0.0.1:{node.port}\n"
                    f"bootstrap-upstream=127.0.0.1:{bootstrap.port}\n"
                    "[Host]\nlocal.test=127.0.0.1\nalias.test=local.test\n"
+                   f"{policy}"
                    "[Rule]\nDOMAIN,direct.test,DIRECT\nDOMAIN,shared.test,DIRECT\nDOMAIN,alias.test,DIRECT\nDOMAIN,node.test,DIRECT\nDOMAIN,missing.test,DIRECT\nDOMAIN,rollback.test,DIRECT\n"
+                   "DOMAIN-SUFFIX,policy.test,DIRECT\n"
                    f"{proxy_rule}IP-CIDR,127.0.0.1/32,DIRECT\nFINAL,REJECT\n")
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="solaris-dns-roles-")))
         path = directory / "roles.conf"
@@ -120,11 +152,20 @@ def test(binary, proxy):
                 conn.close()
                 raise
 
-        for name in ("alias.test", "direct.test", "route.test", *(("node.test", "remote.test") if proxy else ())):
+        for name in ("alias.test", "direct.test", "route.test", "policy.test", "www.policy.test",  # noqa
+                     *(("node.test", "remote.test", "www.egress.test") if proxy else ())):
             with connect(name, port) as conn:
                 assert_echo(conn, name.encode())
         with socks_greet(port) as denied:
             socks_request(denied, "missing.test", echo_port, success=False)
+        if proxy:
+            # A proxy-server upstream egressing through the name-addressed
+            # node would need itself: rejected before prepare, old config kept.
+            path.write_text(profile.replace(f"proxy-upstream=127.0.0.1:{node.port}",
+                                            f"proxy-upstream=tcp://127.0.0.1:{egress.port}?egress=Forward"))
+            host.command("load " + json.dumps(str(path)), expected=-1)
+            assert host.command("status")["revision"] == host.ready["revision"]
+            path.write_text(profile)
         with connect("shared.test", port) as old:
             assert_echo(old, b"old resolver")
             # The host supplied no system snapshot. A rejected DNS candidate
@@ -152,10 +193,13 @@ def test(binary, proxy):
                                 ["direct.test", "missing.test", "shared.test", "rollback.test"]), direct.names
         assert replacement.names == ["shared.test"], replacement.names
         assert node.names == (["node.test"] if proxy else []), node.names
+        assert named.names == ["policy.test", "www.policy.test"], named.names
+        assert egress.names == (["www.egress.test"] if proxy else []), egress.names
         if proxy:
-            assert forwarded == [("remote.test", echo_port)], forwarded
-    print("Native DNS roles: host alias, CIDR route, Direct, resolver reload and retained stream passed"
-          + ("; proxy-server lookup and original remote destination passed" if proxy else ""))
+            assert forwarded == [("remote.test", echo_port), ("127.0.0.1", egress.port)], forwarded
+    print("Native DNS roles: host alias, CIDR route, Direct, DNS Policy suffix, resolver reload and retained stream passed"
+          + ("; proxy-server lookup, original remote destination, DNS-over-TCP egress through the node and "
+             "cycle rejection passed" if proxy else ""))
 
 
 if __name__ == "__main__":

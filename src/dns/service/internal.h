@@ -5,9 +5,14 @@
 
 struct solaris_dns_resolver_view {
     atomic_size_t references;
+    /* Every pointer below refers into this single owned allocation, except
+     * hosts and the egress context, which are retained. */
     solaris_dns_resolver_view_options_t options;
-    solaris_dns_upstream_t upstreams[SOLARIS_DNS_ROLE_COUNT][SOLARIS_DNS_MAX_UPSTREAMS];
 };
+/* Role list or the first matching policy for the upstream question name.
+ * PROXY_SERVER and BOOTSTRAP never consult policies. Pure, any thread. */
+const solaris_dns_role_options_t *solaris_dns_view_servers(const solaris_dns_resolver_view_t *view,
+    uint32_t role, const solaris_dns_name_t *name);
 struct solaris_dns_binding {
     atomic_size_t references;
     solaris_dns_service_t *service;

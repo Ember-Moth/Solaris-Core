@@ -28,7 +28,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | 配置与控制 SDK | 离线编译、prepare/commit、模式/节点选择、owned 节点组/连接快照、连接关闭、流量、可取消测速与有界日志已公开；取消、乱序完成与回调屏障已实现 | M2-05a–d 已接通 |
 | prepare/commit/retire 配置事务 | 运行时 bundle、全局 revision CAS、物理监听复用/端口交换、失败回滚及旧连接/UDP lane 保活已接通；显式 stop 清空并排空全部代际 | M2-06 主配置/监听路径；完整配置差分与 M2-07 证据见开发计划 |
 | 最小系统域名解析 | TCP 与 UDP association 使用 getaddrinfo；底层 Direct UDP send 仍只接收数值地址 | M1-04/M1-05 |
-| DNS policy/DoH/DoT/Fake-IP | DNS/hosts/cache、UDP/TCP 服务和独立基础组件已有工作区实现；加密 URI、policy、Fake-IP 答复/TUN 接线未完成 | M3-01–M3-03 / G-UDP |
+| DNS policy/DoH/DoT/Fake-IP | DNS/hosts/cache、UDP/TCP 服务、原生域名策略、RCODE 失败转移、经节点/组的 TCP 上游出口与静态/运行时依赖环检查已接入并经 `.conf` → SDK 验证；加密 URI、Fake-IP 答复/TUN 接线未完成 | M3-01–M3-03 / G-UDP |
 | 双栈 TUN 内部入站 | lwIP/system TCP、UDP association、宿主 packet/FD、Apple/Linux native 与 Wintun backend 已实现；合成 IP、回环 socket、模拟 ring 验证，真实系统路由/驱动未验收；[限制与用法](TUN.md) | M3-04 部分提前实现 / G-LIFE/G-UDP |
 | Android/Apple 系统 VPN 与薄绑定 | 尚未实现/真机未验证 | M3-05–M3-06 / G-DEVICE |
 | Provider、健康策略、Geo/RULE-SET、持久化 | 尚未实现 | M4 / G-CONFIG/G-RELOAD |
@@ -44,7 +44,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 
 ## 原生配置边界
 
-支持 General、Proxy、Proxy Group、Rule、Listener、Authentication、DNS、Host；字段、单位、默认值和限额在[原生规范](CONFIGURATION_AND_SDK.md)统一维护。
+支持 General、Proxy、Proxy Group、Rule、Listener、Authentication、DNS、DNS Policy、Host；字段、单位、默认值和限额在[原生规范](CONFIGURATION_AND_SDK.md)统一维护。
 原生样本覆盖词法/凭据保真、完整消费、未知字段、源位置、内存预算、逐点分配失败、所有权与并发编译。
 `config_native_contract` 独立声明 owned 模型和真实 route job 的预期，覆盖 10 类规则、延迟 DNS、UDP 能力过滤与显式 FINAL。
 FINAL 所选节点缺少所需能力时拒绝，不回退 Direct；没有 Rule 的 direct/global 配置不能通过控制或模式继承进入 rule。

@@ -17,7 +17,8 @@ static const char sample[] =
     DIRECT "[Host]\napi.test = 127.0.0.2, ::1\nalias.test = api.test\n"
            "[DNS]\nenabled=true\nlisten=127.0.0.1:5300\nipv6=true\nipv6-wait-ms=75\nuse-hosts=false\nuse-system-hosts=false\n"
            "upstream = 127.0.0.1:5353, tcp://[::1]:5354\nproxy-upstream=udp://127.0.0.3:5355\n"
-           "direct-upstream=tcp://127.0.0.4:5356\nbootstrap-upstream=127.0.0.5\n";
+           "direct-upstream=tcp://127.0.0.4:5356\nbootstrap-upstream=127.0.0.5\nfailover-rcodes=servfail\n"
+           "[DNS Policy]\nDOMAIN-SUFFIX,Corp.Test.,tcp://127.0.0.6:5357,[::1]\n";
 static solaris_config_t *valid(const char *text) {
     solaris_config_t *image = NULL;
     solaris_diagnostics_t *diagnostics = NULL;
@@ -135,8 +136,109 @@ static void listener_contract(void) {
 #endif
 #undef DNS_LISTEN
 }
+static void policy_contract(void) {
+#define ENABLED DIRECT "[DNS]\nenabled=true\nupstream=127.0.0.1:5353\n"
+    solaris_config_t *image = valid(ENABLED "failover-rcodes = servfail, refused, notimp\n[DNS Policy]\n"
+                                            "DOMAIN-SUFFIX,Corp.Example.,tcp://127.0.0.2:5354,udp://[::1]:5355\n"
+                                            "DOMAIN,api.example,127.0.0.3\nDOMAIN,corp.example,tcp://[::1]\n");
+    const solaris_config_dns_t *dns = solaris_config_dns(image);
+    CHECK(dns->failover_rcodes == (SOLARIS_DNS_FAILOVER_SERVFAIL | SOLARIS_DNS_FAILOVER_REFUSED | SOLARIS_DNS_FAILOVER_NOTIMP));
+    CHECK(dns->policy_count == 3 && dns->policies[0].kind == SOLARIS_DNS_POLICY_SUFFIX);
+    CHECK(!strcmp(dns->policies[0].name, "corp.example") && dns->policies[0].servers.upstream_count == 2);
+    CHECK(dns->policies[0].servers.upstreams[0].transport == SOLARIS_DNS_TRANSPORT_TCP &&
+          dns->policies[0].servers.upstreams[0].address.port == 5354 && !dns->policies[0].servers.upstreams[0].egress_id);
+    CHECK(dns->policies[0].servers.upstreams[1].address.family == SOLARIS_ADDRESS_IPV6 &&
+          dns->policies[0].servers.upstreams[1].transport == SOLARIS_DNS_TRANSPORT_UDP);
+    CHECK(dns->policies[1].kind == SOLARIS_DNS_POLICY_DOMAIN && !strcmp(dns->policies[1].name, "api.example") &&
+          dns->policies[1].servers.upstreams[0].address.port == 53);
+    CHECK(dns->policies[2].servers.upstreams[0].address.port == 53 && dns->policies[2].kind == SOLARIS_DNS_POLICY_DOMAIN);
+    for (size_t i = 0; i < dns->policy_count; ++i)
+        for (size_t j = 0; j < SOLARIS_DNS_ROLE_COUNT; ++j)
+            CHECK(dns->policies[i].servers.upstream_set_id != dns->upstream_set_id[j] && dns->policies[i].servers.policy_id);
+    CHECK(dns->policies[0].servers.policy_id != dns->policies[1].servers.policy_id);
+    solaris_config_release(image);
+    char many[2048] = ENABLED "[DNS Policy]\nDOMAIN,many.example";
+    for (int i = 0; i < 17; ++i)
+        (void)snprintf(many + strlen(many), sizeof(many) - strlen(many), ",127.0.0.%d", i + 1);
+    invalid(many, SOLARIS_EOVERFLOW);
+    static const char *unsupported[] = {
+        ENABLED "[DNS Policy]\nDOMAIN-KEYWORD,corp,127.0.0.1\n",
+        ENABLED "[DNS Policy]\nGEOSITE,cn,127.0.0.1\n",
+        DIRECT "[DNS]\nupstream=tcp://127.0.0.1?bootstrap=127.0.0.2\n",
+        DIRECT "[DNS]\nupstream=tls://127.0.0.1\n",
+        DIRECT "[DNS]\nupstream=quic://127.0.0.1\n",
+        DIRECT "[DNS]\nupstream=tcp://resolver.test\n",
+    };
+    for (size_t i = 0; i < sizeof(unsupported) / sizeof(*unsupported); ++i)
+        invalid(unsupported[i], SOLARIS_ENOTSUP);
+    static const char *bad[] = {
+        ENABLED "[DNS Policy]\nDOMAIN,*.corp.example,127.0.0.1\n",
+        ENABLED "[DNS Policy]\nDOMAIN,corp..example,127.0.0.1\n",
+        ENABLED "[DNS Policy]\nDOMAIN,b\xc3\xbc" "cher.example,127.0.0.1\n",
+        ENABLED "[DNS Policy]\nDOMAIN,corp.example\n",
+        ENABLED "[DNS Policy]\nDOMAIN,a.example,127.0.0.1\nDOMAIN,A.EXAMPLE.,127.0.0.2\n",
+        ENABLED "[DNS Policy]\nDOMAIN,a.example,127.0.0.1:0\n",
+        DIRECT "[DNS]\nupstream=127.0.0.1\n[DNS Policy]\nDOMAIN,a.example,127.0.0.1\n",
+        DIRECT "[DNS Policy]\nDOMAIN,a.example,127.0.0.1\n",
+        ENABLED "failover-rcodes=nxdomain\n",
+        ENABLED "failover-rcodes=servfail,servfail\n",
+        DIRECT "[DNS]\nupstream=tcp://127.0.0.1:53?egress=REJECT\n",
+        DIRECT "[DNS]\nupstream=tcp://127.0.0.1:53?egress=Missing\n",
+        DIRECT "[DNS]\nupstream=tcp://127.0.0.1:53?egress=DIRECT&egress=DIRECT\n",
+        DIRECT "[DNS]\nupstream=tcp://127.0.0.1:53?egress\n",
+        DIRECT "[DNS]\nupstream=tcp://127.0.0.1:53?egress=\n",
+        DIRECT "[DNS]\nupstream=tcp://127.0.0.1#frag\n",
+        DIRECT "[DNS]\nupstream=tcp://127.0.0.1/dns-query\n",
+        DIRECT "[DNS]\nupstream=tcp://127.0.0.1%25en0\n",
+        DIRECT "[DNS]\nupstream=tcp://[::1\n",
+        DIRECT "[DNS]\nupstream=tcp://[::1]x\n",
+        DIRECT "[DNS]\nupstream=tcp://[fe80::1%en0]:53\n",
+        DIRECT "[DNS]\nupstream=127.0.0.1:\n",
+        DIRECT "[DNS]\nupstream=127.0.0.1:65536\n",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
+        invalid(bad[i], SOLARIS_EINVAL);
+    image = valid(ENABLED "[DNS Policy]\nDOMAIN,a.example,udp://127.0.0.1?egress=DIRECT\n");
+    CHECK(!solaris_config_dns(image)->policies[0].servers.upstreams[0].egress_id);
+    solaris_config_release(image);
+#if SOLARIS_HAS_SOCKS5
+#define NODES "[Proxy]\nNamed=socks5,proxy.test,1080\nNumeric=socks5,127.0.0.9,1080\n" \
+              "[Proxy Group]\nMixed=select,Numeric,Named\nSafe=select,Numeric\n"
+    invalid(DIRECT NODES "[DNS]\nupstream=udp://127.0.0.1?egress=Numeric\n", SOLARIS_ENOTSUP);
+    image = valid(DIRECT NODES "[DNS]\nenabled=true\nupstream=tcp://127.0.0.1?egress=Named\n"
+                               "proxy-upstream=tcp://127.0.0.2?egress=Safe,tcp://127.0.0.3?egress=Numeric,127.0.0.4\n"
+                               "bootstrap-upstream=127.0.0.5\n"
+                               "[DNS Policy]\nDOMAIN-SUFFIX,corp.example,tcp://127.0.0.6?egress=Mixed\n");
+    dns = solaris_config_dns(image);
+    const solaris_dns_upstream_t *client = dns->upstreams[SOLARIS_DNS_CLIENT_QUERY - 1],
+                                 *proxy = dns->upstreams[SOLARIS_DNS_PROXY_SERVER - 1],
+                                 *policy = dns->policies[0].servers.upstreams;
+    CHECK(client[0].egress_id && solaris_config_dns_egress_lookup(image, client[0].egress_id));
+    CHECK(proxy[0].egress_id && !solaris_config_dns_egress_lookup(image, proxy[0].egress_id));
+    CHECK(proxy[1].egress_id && proxy[1].egress_id != proxy[0].egress_id &&
+          !solaris_config_dns_egress_lookup(image, proxy[1].egress_id));
+    CHECK(!proxy[2].egress_id && !solaris_config_dns_egress_lookup(image, 0));
+    CHECK(policy[0].egress_id && solaris_config_dns_egress_lookup(image, policy[0].egress_id));
+    solaris_config_release(image);
+    /* The proxy-server role (explicit, or inherited from upstream) and the
+     * bootstrap role must never egress through a name-addressed server. */
+    static const char *cycles[] = {
+        DIRECT NODES "[DNS]\nenabled=true\nupstream=127.0.0.1\nproxy-upstream=tcp://127.0.0.2?egress=Named\n",
+        DIRECT NODES "[DNS]\nenabled=true\nupstream=127.0.0.1\nproxy-upstream=tcp://127.0.0.2?egress=Mixed\n",
+        DIRECT NODES "[DNS]\nenabled=true\nupstream=127.0.0.1\nproxy-upstream=127.0.0.3\n"
+                     "bootstrap-upstream=tcp://127.0.0.2?egress=GLOBAL\n",
+        DIRECT NODES "[DNS]\nenabled=true\nupstream=tcp://127.0.0.1?egress=Named\n",
+        DIRECT NODES "[DNS]\nenabled=true\nupstream=tcp://127.0.0.1?egress=Named\nproxy-upstream=127.0.0.3\n",
+    };
+    for (size_t i = 0; i < sizeof(cycles) / sizeof(*cycles); ++i)
+        invalid(cycles[i], SOLARIS_EINVAL);
+#undef NODES
+#endif
+#undef ENABLED
+}
 int main(void) {
     listener_contract();
+    policy_contract();
     solaris_config_t *image = valid(DIRECT);
     CHECK(!solaris_config_dns(image));
     solaris_config_release(image);

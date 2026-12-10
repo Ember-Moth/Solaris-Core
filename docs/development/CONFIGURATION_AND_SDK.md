@@ -30,7 +30,8 @@ Solaris Conf v1 是当前字节/文件入口的原生格式。下面第 1–2 �
 | `[Rule]` | 有序规则行 | 基础 matcher 与唯一且末尾的 FINAL |
 | `[Listener]` | 命名 HTTP/SOCKS5/mixed 监听 | 多监听、UDP 开关、独立认证选择 |
 | `[Authentication]` | 命名用户密码集合 | 可被 General/Listener 引用 |
-| `[DNS]` | 现有内部 DNS 服务配置 | 数值 UDP/TCP 上游、解析角色、hosts/cache；详见 1.7 |
+| `[DNS]` | 内部 DNS 服务配置 | 数值上游 URI、解析角色、出口、失败转移、hosts/cache；详见 1.7 |
+| `[DNS Policy]` | 有序域名策略 | 按域名/后缀选择有序上游列表；详见 1.7 |
 | `[Host]` | 数值地址集合或域名别名 | 双栈、多地址、别名与循环检测 |
 
 `[TUN]`、远程 include、脚本、MITM、托管 profile、Provider 与未列出的段不被接受。
@@ -121,7 +122,7 @@ Authentication 每个 profile 是逗号分隔的 `用户名=密码` 列表，至
 同一集合内的重复用户名拒绝。用户名中的等号、逗号可以整体引用；冒号是普通字符，不用于切分凭据。
 即使 profile 暂未被监听引用，其内容也进行完整校验。
 
-### 1.7 DNS 与 Host
+### 1.7 DNS、DNS Policy 与 Host
 
 ```ini
 [DNS]
@@ -130,16 +131,20 @@ use-system-hosts = false
 listen = 127.0.0.1:1053
 upstream = udp://127.0.0.1:5353, tcp://[::1]:5353
 proxy-upstream = 127.0.0.2
+failover-rcodes = servfail, refused
 ipv6 = true
 ipv6-wait-ms = 100
+
+[DNS Policy]
+DOMAIN-SUFFIX,corp.example,tcp://10.0.0.53?egress=Office,udp://10.0.0.54
+DOMAIN,api.example,udp://127.0.0.1:5354
 
 [Host]
 api.example = 127.0.0.2, ::1
 alias.example = api.example
 ```
 
-DNS 的所有上游必须是数字 IP，裸地址默认 UDP/53；也接受 `udp://`、`tcp://` 与显式端口。
-多个上游按顺序作传输故障切换。启用时必须显式设置 upstream，不内置公网 DNS，也不在该模式下回退系统查询。
+启用时必须显式设置 upstream，不内置公网 DNS，也不在该模式下回退系统查询。
 `enabled=false` 且宿主未要求 strict DNS 时，运行时可以使用系统 resolver；strict DNS 要求宿主提供网络快照、保护回调与有效上游。
 启用 DNS 且保留 `use-system-hosts=true` 时，prepare 要求显式宿主网络快照；没有该快照可设置 `use-system-hosts=false`。
 
@@ -148,13 +153,42 @@ DNS 的所有上游必须是数字 IP，裸地址默认 UDP/53；也接受 `udp:
 | `enabled` / `ipv6` | false / false |
 | `use-hosts` / `use-system-hosts` | true / true；系统 hosts 来自宿主快照 |
 | `ipv6-wait-ms` | 100 毫秒，0–10000 |
-| `upstream` | 客户端查询的上游列表，也是各角色的缺省值。每份列表最多 16 个数值端点 |
+| `upstream` | 客户端查询的上游列表，也是各角色的缺省值。每份列表 1–16 个上游 URI |
 | `route-upstream` | 目的 IP 路由规则触发域名解析时使用的有序列表。省略时使用 upstream。Direct 可复用本次路由选中的数值地址 |
 | `direct-upstream` / `proxy-upstream` / `bootstrap-upstream` | 独立角色列表；缺省使用显式 upstream 集合，不添加其他服务器 |
+| `failover-rcodes` | 缺省为空：只有传输失败才尝试下一个上游。可列出 `servfail`、`refused`、`notimp`（不重复），收到这些 RCODE 时也尝试下一个上游 |
 | `mode` | 缺省或 normal；Fake-IP 答复尚未接线 |
 | `cache-algorithm` | 缺省或 lru |
 | `cache-size` | 缺省/0 使用现有 4096 项上限，也可显式 4096；其他值暂不支持 |
 | `listen` | 缺省、空字符串或 `off` 关闭监听。启用时填写数字 IPv4:port 或 [IPv6]:port，端口 1–65535，同时设置 `enabled=true` |
+
+**上游 URI。** 写法为 `[scheme://]地址[:端口][?参数]`，列表在引号外的逗号处分隔。
+地址必须是数字 IPv4 或带方括号的 IPv6，不带 scope；主机名返回 ENOTSUP（上游主机名的 bootstrap 解析尚未实现），不经过 DNS 或系统查询。
+
+| scheme | 缺省端口 | 可用参数 |
+| --- | --- | --- |
+| 省略、`udp://` | 53 | 无。`egress` 只能是 DIRECT |
+| `tcp://` | 53 | `egress` |
+| `tls://`、`https://` | 853 / 443 | 语法保留，当前返回 ENOTSUP |
+
+参数写成 `键=值`，以 `&` 分隔，键不能重复，未知键返回 ENOTSUP。不接受 userinfo、片段 `#`、百分号编码和路径（`https://` 除外）。
+`egress` 缺省为 DIRECT，即使用宿主网络策略保护的物理 socket；也可以填写 `[Proxy]` 节点或 `[Proxy Group]`/GLOBAL 组名，此时 DNS 连接经该出站建立。
+名称必须已定义，不能是 REJECT，不能含 `&`。经组出口时，每次新建上游连接使用该组当前选中的成员。
+多个上游按顺序尝试。传输失败（含连接、出口、协议校验错误）和 `failover-rcodes` 列出的 RCODE 进入下一个上游；NOERROR、NXDOMAIN 与 NODATA 是最终答复。
+全部失败时，若收到过 DNS 答复则返回最后一个，否则返回最后的传输错误。单个上游超时会耗尽同一请求的总期限（缺省 5 秒），不会再尝试后续上游。
+
+**DNS Policy。** 每行为 `DOMAIN,名称,上游[,上游...]` 或 `DOMAIN-SUFFIX,后缀,上游[,上游...]`，上游 1–16 个，语法同上。
+名称按 Host 的规则规范化（ASCII、折叠大小写、去除一个尾点、label 与总长限制），不支持通配与非 ASCII。
+DOMAIN 只匹配该名称；DOMAIN-SUFFIX 匹配该名称及其按 label 对齐的子域。规则按文件顺序匹配，第一条命中生效，最多 1024 条；
+规范化后类型与名称相同的重复规则报 EINVAL。声明本段要求 `[DNS]` 中 `enabled=true`。
+策略只作用于客户端查询、路由目的和 Direct 目的三个角色，匹配名称是 Host 别名改写后真正发往上游的查询名；未命中时使用该角色的列表。
+代理服务器与 bootstrap 角色始终只使用各自的列表，不受策略影响。缓存按命中的策略与上游列表分别保存，不在不同列表间复用答案。
+
+**出口与依赖环。** 节点自身的服务器域名用代理服务器角色（`proxy-upstream`，缺省继承 upstream）解析。
+若某个上游的出口展开后包含以域名作为服务器地址的节点，它依赖代理服务器角色；编译时拒绝把这样的上游放进代理服务器或 bootstrap 角色的实际列表（含继承来的缺省列表），报 EINVAL 并指出上游位置。
+于是依赖关系只能由客户端/路由/Direct 角色单向指向代理服务器角色，后者只能使用 DIRECT 或数字服务器节点作为出口，不存在静态环。
+运行时再按查询角色检查：代理服务器与 bootstrap 角色的查询若在出口选到域名服务器节点（例如组切换后的成员），该上游以 EDEADLOCK 失败并转到下一个，不发起递归解析；
+请求的绝对期限贯穿出口连接、节点建连及其内部解析，重试不延长期限。网络代际变化仍按终止错误结束请求，不当作普通失败继续选路。
 
 示例在 IPv4 回环端口 1053 上提供 UDP 和 TCP，并使用端口 5353 上的独立上游。宿主只需一条名为 `dns`、协议为 `SOLARIS_LISTENER_DNS` 的监听记录。使用该 ID 在 prepare 时覆盖为端口 0，两个传输会绑定同一临时端口。prepared 与 active 的监听快照均报告真实端点。DNS 监听使用客户端查询角色的 `upstream`，并遵循 `use-hosts`。
 
@@ -170,7 +204,7 @@ Host 名称为 ASCII，折叠大小写、去除一个尾点；每个 label 最�
 不支持部分 label 通配、非 ASCII 或自动 IDNA。规范化后的重复模式（含 +. 展开重叠）与别名环拒绝。
 配置命中后不会因为地址族或别名结果缺失再落到系统 hosts；配置未命中才查询宿主系统层。内置 localhost 为 127.0.0.1，可由配置覆盖。
 别名在所属层内解析；外部终止别名保留为后续查询目标，编译时不联网。每项最多 16 个地址、别名最多 32 跳，配置与默认 hosts 合计最多 4096 项。
-加密 DNS URI、nameserver-policy、Fake-IP 答复及 TUN 自动接线不在当前原生配置范围，组件测试不能替代这些能力的验收。
+加密 DNS 上游、Fake-IP 答复及 TUN 自动接线不在当前原生配置范围，组件测试不能替代这些能力的验收。
 
 ### 1.8 输入预算
 

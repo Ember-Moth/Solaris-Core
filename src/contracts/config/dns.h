@@ -15,6 +15,11 @@ typedef struct solaris_config_dns {
     const solaris_dns_upstream_t *upstreams[SOLARIS_DNS_ROLE_COUNT];
     size_t upstream_count[SOLARIS_DNS_ROLE_COUNT];
     uint64_t upstream_set_id[SOLARIS_DNS_ROLE_COUNT];
+    /* [DNS Policy] in file order; upstream egress_id values are node/group
+     * target IDs of this image (0 = protected physical dialer). */
+    const solaris_dns_policy_rule_t *policies;
+    size_t policy_count;
+    uint32_t failover_rcodes;
 } solaris_config_dns_t;
 
 /* NULL means neither dns nor hosts was supplied: retain the M2 system path.
@@ -23,4 +28,7 @@ const solaris_config_dns_t *solaris_config_dns(const solaris_config_t *config);
 /* A listener dispatches CLIENT_QUERY; other roles may deliberately query it.
  * Also checked after applying the host's bind override. No interface discovery. */
 int solaris_config_dns_self_upstream(const solaris_config_dns_t *dns, const solaris_address_t *listener);
+/* Pure: whether any leaf behind a node/group egress target resolves its own
+ * server name (and therefore depends on the PROXY_SERVER role). */
+int solaris_config_dns_egress_lookup(const solaris_config_t *image, uint64_t egress_id);
 #endif

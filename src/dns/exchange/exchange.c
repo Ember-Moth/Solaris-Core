@@ -272,10 +272,12 @@ static void start_tcp(solaris_dns_exchange_t *exchange)
             solaris_tls_open_options_t tls_options = {.alpn = offer, .alpn_length = sizeof(offer),
                 .require_alpn = exchange->options.tls_require_alpn, .deadline_ns = exchange->options.deadline_ns};
             rc = solaris_tls_open_ex(exchange->scope.owner, exchange->trust, exchange->identity, SOLARIS_TLS_1_2,
-                &tls_options, NULL, &options, &exchange->options.upstream, &tcp_callbacks, exchange, &exchange->tcp);
+                &tls_options, exchange->options.carrier.open ? &exchange->options.carrier : NULL, &options,
+                &exchange->options.upstream, &tcp_callbacks, exchange, &exchange->tcp);
         } else
 #endif
-            rc = solaris_dialer_open_stream(exchange->scope.owner, &options, &exchange->options.upstream, &tcp_callbacks, exchange, &exchange->tcp);
+            rc = solaris_carrier_open(exchange->options.carrier.open ? &exchange->options.carrier : NULL,
+                exchange->scope.owner, &options, &exchange->options.upstream, &tcp_callbacks, exchange, &exchange->tcp);
         if (rc == SOLARIS_OK && exchange->settled) (void)solaris_stream_close(exchange->tcp);
     }
     if (rc != SOLARIS_OK) settle(exchange, rc);
@@ -320,6 +322,8 @@ solaris_status_t solaris_dns_exchange_start(solaris_executor_t *owner, const sol
             solaris_address_parse(options->tls_identity, 853, &identity) != SOLARIS_OK) return SOLARIS_EINVAL;
 #endif
     } else if (options->tls_trust || options->tls_identity || options->tls_require_alpn) return SOLARIS_EINVAL;
+    if (options->transport == SOLARIS_DNS_TRANSPORT_UDP && (options->carrier.open || options->carrier.context))
+        return SOLARIS_EINVAL;
     uint64_t now = solaris_executor_now_ns(owner);
     if (!options->deadline_ns || options->deadline_ns <= now) return SOLARIS_ETIMEDOUT;
     uint64_t delay = (options->deadline_ns - now - 1) / UINT64_C(1000000) + 1;

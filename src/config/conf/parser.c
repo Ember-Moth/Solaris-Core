@@ -291,7 +291,7 @@ cfg_node_t *cfg_conf_parse(cfg_context_t *c, const void *bytes, size_t length) {
                 }
                 span_t title = slice(line, 1, line.size - 2);
                 const char *names[] = {"General",  "Proxy",          "Proxy Group", "Rule",
-                                       "Listener", "Authentication", "DNS",         "Host"};
+                                       "Listener", "Authentication", "DNS",         "Host", "DNS Policy"};
                 size_t found = 0;
                 for (; found < sizeof(names) / sizeof(*names); ++found)
                     if (strlen(names[found]) == title.size && !memcmp(title.text, names[found], title.size))
@@ -301,12 +301,12 @@ cfg_node_t *cfg_conf_parse(cfg_context_t *c, const void *bytes, size_t length) {
                     break;
                 }
                 section_name = names[found];
-                unsigned kind = found >= 1 && found <= 4 ? CFG_SEQUENCE : CFG_MAP;
+                unsigned kind = (found >= 1 && found <= 4) || found == 8 ? CFG_SEQUENCE : CFG_MAP;
                 section = node(c, kind, line);
                 pair(c, root, literal(c, section_name, title), section, section_name);
             } else if (!section)
                 fail(c, line, "$", SOLARIS_EINVAL, "entry requires a section header");
-            else if (!strcmp(section_name, "Rule"))
+            else if (!strcmp(section_name, "Rule") || !strcmp(section_name, "DNS Policy"))
                 append(section, list(c, line, section_name));
             else {
                 size_t eq = delimiter(line, '=');
@@ -336,7 +336,8 @@ cfg_node_t *cfg_conf_parse(cfg_context_t *c, const void *bytes, size_t length) {
                            (!strcmp(section_name, "DNS") && key &&
                             (!strcmp(key->scalar, "upstream") || !strcmp(key->scalar, "route-upstream") ||
                              !strcmp(key->scalar, "direct-upstream") ||
-                             !strcmp(key->scalar, "proxy-upstream") || !strcmp(key->scalar, "bootstrap-upstream")))) {
+                             !strcmp(key->scalar, "proxy-upstream") || !strcmp(key->scalar, "bootstrap-upstream") ||
+                             !strcmp(key->scalar, "failover-rcodes")))) {
                     cfg_node_t *values = list(c, value, section_name);
                     if (!strcmp(section_name, "Host") && values && values->count == 1)
                         values = values->children;

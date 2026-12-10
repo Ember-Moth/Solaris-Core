@@ -11,16 +11,59 @@ typedef struct solaris_dns_service solaris_dns_service_t;
 typedef struct solaris_dns_resolver_view solaris_dns_resolver_view_t;
 typedef struct solaris_dns_binding solaris_dns_binding_t;
 typedef struct solaris_dns_request solaris_dns_request_t;
+#define SOLARIS_DNS_MAX_POLICIES 1024u
 typedef struct solaris_dns_upstream {
     uint64_t id;
     solaris_address_t address; /* Numeric, nonzero port. */
     uint32_t transport; /* SOLARIS_DNS_TRANSPORT_UDP or TCP. */
+    /* Zero selects the protected physical dialer. Otherwise an opaque target
+     * that the view's egress provider turns into a stream carrier on the
+     * service owner. UDP upstreams require zero. */
+    uint64_t egress_id;
 } solaris_dns_upstream_t;
 typedef struct solaris_dns_role_options {
     uint64_t policy_id, upstream_set_id;
     const solaris_dns_upstream_t *upstreams;
     size_t upstream_count;
 } solaris_dns_role_options_t;
+/* Ordered name policy. Names are normalized ASCII (lowercase, no trailing
+ * dot, valid labels). DOMAIN matches exactly; SUFFIX matches the name and its
+ * label-aligned subdomains. Policies apply to ROUTE/DIRECT/CLIENT roles only;
+ * PROXY_SERVER and BOOTSTRAP always use their role lists. policy_id and
+ * upstream_set_id of each rule must be unique within the view. */
+enum { SOLARIS_DNS_POLICY_DOMAIN = 1, SOLARIS_DNS_POLICY_SUFFIX = 2 };
+typedef struct solaris_dns_policy_rule {
+    uint32_t kind;
+    const char *name;
+    solaris_dns_role_options_t servers;
+} solaris_dns_policy_rule_t;
+/* failover_rcodes bits, indexed by RCODE. Only these three are accepted. */
+#define SOLARIS_DNS_FAILOVER_SERVFAIL (1u << 2)
+#define SOLARIS_DNS_FAILOVER_NOTIMP (1u << 4)
+#define SOLARIS_DNS_FAILOVER_REFUSED (1u << 5)
+/* A per-exchange egress lease, owned by the service owner until release.
+ * The factory context stays valid until release; the service releases only
+ * after every channel opened through it has closed. server_lookup reports
+ * that the leaf outbound must resolve its own server name through the
+ * PROXY_SERVER role; such a lease is refused for PROXY_SERVER/BOOTSTRAP
+ * queries (EDEADLOCK), which is the runtime half of the cycle rule. */
+typedef struct solaris_dns_egress_lease {
+    solaris_stream_factory_t factory;
+    uint64_t selection_revision;
+    uint32_t server_lookup;
+    void *context;
+    void (*release)(void *context);
+} solaris_dns_egress_lease_t;
+typedef struct solaris_dns_egress {
+    void *context;
+    /* Paired thread-safe hooks; the view retains context for its lifetime. */
+    void (*retain)(void *context);
+    void (*release)(void *context);
+    /* Service-owner only and without network I/O. Rejection leaves *out empty.
+     * ECLOSED means the configuration generation owning the target retired. */
+    solaris_status_t (*acquire)(void *context, solaris_executor_t *owner, uint64_t egress_id,
+        solaris_dns_egress_lease_t *out);
+} solaris_dns_egress_t;
 typedef struct solaris_dns_resolver_view_options {
     uint64_t resolver_revision, network_revision;
     const solaris_hosts_t *hosts;
@@ -31,15 +74,23 @@ typedef struct solaris_dns_resolver_view_options {
      * resolution after a hosts miss with no explicit upstream. Never for wire
      * queries, and never enabled by strict TUN configuration. */
     /* Index is lookup.h role - 1. An empty role has no network upstream.
-     * First version uses ordered transport-error failover. A DNS response,
-     * including negative/error RCODE, is not transport failover. No DoH/DoT,
-     * implicit public DNS, proxy policy, parallel racing or fallback filtering.
-     * Set/list/order changes require a new resolver revision. */
+     * Ordered failover on transport errors (including egress/protocol
+     * validation) and on the RCODEs selected in failover_rcodes. NOERROR,
+     * NXDOMAIN and NODATA are final. If every upstream fails, the last DNS
+     * response received is returned, else the last transport error. No
+     * implicit public DNS, parallel racing or answer filtering.
+     * Set/list/order/policy changes require a new resolver revision. */
     solaris_dns_role_options_t role[SOLARIS_DNS_ROLE_COUNT];
+    const solaris_dns_policy_rule_t *policies;
+    size_t policy_count;
+    uint32_t failover_rcodes;
+    /* Required when any upstream has a nonzero egress_id; copied/retained. */
+    solaris_dns_egress_t egress;
 } solaris_dns_resolver_view_options_t;
 void solaris_dns_resolver_view_options_init(solaris_dns_resolver_view_options_t *options);
-/* Pure, bounded construction; copies upstream arrays and retains hosts. No
- * I/O or executor affinity. View references may cross owner boundaries. */
+/* Pure, bounded construction; deep-copies upstream arrays, policy rules and
+ * names, retains hosts and the egress context. No I/O or executor affinity.
+ * View references may cross owner boundaries. */
 solaris_status_t solaris_dns_resolver_view_create(solaris_budget_t *budget,
     const solaris_dns_resolver_view_options_t *options, solaris_dns_resolver_view_t **out);
 void solaris_dns_resolver_view_retain(const solaris_dns_resolver_view_t *view);
@@ -113,7 +164,7 @@ typedef struct solaris_dns_query_options {
  * Wire use-hosts is view-controlled; address lookup always consults hosts.
  * Binary/opaque upstream replies may be forwarded unchanged in layout. Hosts
  * alias rewriting that requires relocating opaque RDATA is explicitly ENOTSUP.
- * No implicit Fake-IP/DoH support is exposed by this initial service. */
+ * Policy selection uses the (alias-rewritten) upstream question name. */
 solaris_status_t solaris_dns_service_query(solaris_dns_binding_t *binding,
     const solaris_dns_query_options_t *options, const solaris_dns_wire_t *query,
     solaris_dns_service_fn done, void *context, solaris_dns_request_t **out);

@@ -990,7 +990,14 @@ M3-01 的 DNS 角色通过 `config_dns_roles_contract` 从文件编译、prepare
 
 本地 UDP/TCP DNS 监听已接入原生 `[DNS] listen` 与公开监听快照。验收入口 `dns_listener_contract` 和 `installed_consumer` 覆盖 UDP/TCP 同端口、候选接纳隔离、绑定失败回滚、EDNS/TC、TCP 流水、跨连接取消，以及热更新和停启排空。`config_slots_contract` 覆盖成对绑定期间的逐点分配失败与端口回收。
 
-后续 M3-01 优先项为域名与后缀策略、严格网络模式下各角色的集成验收。
+域名策略、RCODE 失败转移与 DNS 上游出口（M3-01d、M3-02d 的依赖环部分，M3-D04）已接入原生 `[DNS Policy]`、`failover-rcodes` 与上游 URI 的 `egress` 参数，规范见 [§1.7](CONFIGURATION_AND_SDK.md#17-dnsdns-policy-与-host)。
+策略只作用于客户端查询、路由目的与 Direct 目的，按别名改写后的查询名首条命中，缓存按策略/上游集合分开；代理服务器与 bootstrap 角色只用各自列表。
+出口经该代配置 bundle 在 worker 0 上取得节点或组当前成员的 plan 租约，经保持调用方 parent scope 的 carrier 建立 TCP 上游连接；UDP 上游不能走代理出口。
+编译期拒绝代理服务器/bootstrap 角色（含继承列表）经域名服务器节点出口的上游；运行时按查询角色再次检查组当前成员，命中则以 EDEADLOCK 跳过该上游，原始绝对期限贯穿出口建连与节点自身解析。
+验收入口：`dns_policy_contract`（三个独立 UDP/TCP 对端：名称/后缀、角色隔离、缓存键、SERVFAIL 转移与耗尽、出口租约释放、角色环检查、已退休出口）、
+`config_dns_contract`（URI/参数/策略/RCODE/环的诊断与逐点分配失败）、`config_dns_roles_contract` 与 `installed_consumer`（`.conf` → 公开 SDK → SOCKS5 入站真实流量：策略后缀解析、DNS-over-TCP 经 SOCKS5 节点出口、重载时环配置被拒且旧配置保留）。
+
+后续 M3-01 优先项为严格网络模式下各角色的集成验收。
 
 ## 7. M4：按需策略与资源管理
 

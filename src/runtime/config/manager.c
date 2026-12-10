@@ -23,6 +23,7 @@ typedef struct bundle bundle_t;
 typedef struct owner_state owner_state_t;
 typedef struct binding binding_t;
 typedef struct request request_t;
+typedef struct dns_egress dns_egress_t;
 enum { BUNDLE_PREPARING, BUNDLE_READY, BUNDLE_ACTIVE, BUNDLE_RETIRING, BUNDLE_ABORTING };
 enum { DNS_RUNTIME_OFF, DNS_RUNTIME_STARTING, DNS_RUNTIME_READY, DNS_RUNTIME_FAILED, DNS_RUNTIME_CLOSING };
 struct solaris_prepared_config {
@@ -71,6 +72,7 @@ struct bundle {
     solaris_dns_resolver_view_t *dns_view;
     solaris_dns_binding_t *dns_binding;
     solaris_dns_lookup_view_t dns_lookup_view;
+    dns_egress_t *dns_egress; /* borrowed through dns_view */
     size_t owner_count, binding_count, group_count;
     uint64_t base_revision, revision, runtime_generation;
     int state, detached, retirement_sent, dns_pending;
@@ -95,6 +97,7 @@ struct request {
     solaris_network_snapshot_t *network;
     solaris_dns_resolver_view_t *dns_view;
     solaris_dns_lookup_view_t dns_lookup_view;
+    dns_egress_t *dns_egress; /* borrowed through dns_view */
     solaris_snapshot_ref_t base;
     bundle_t *bundle;
     solaris_prepared_config_t *prepared, *output;
@@ -366,6 +369,171 @@ solaris_status_t solaris_config_admission_acquire_plan(solaris_config_admission_
         return SOLARIS_ECLOSED;
     return solaris_config_worker_acquire(bundle->owners[index].worker, target, admission->control->revision, plan,
                                          capabilities);
+}
+/* DNS upstream egress. The resolver view of one generation names node/group
+ * targets of that generation's image, so a lease always comes from the bundle
+ * that compiled the view (weak pointer, cleared under policy_mutex before the
+ * bundle is freed) with that bundle's current selection. */
+struct dns_egress {
+    atomic_size_t references;
+    solaris_config_manager_t *manager;
+    bundle_t *bundle; /* policy_mutex */
+};
+typedef struct dns_egress_lease {
+    solaris_dial_plan_t plan;
+} dns_egress_lease_t;
+static void dns_egress_retain(void *context)
+{
+    atomic_fetch_add_explicit(&((dns_egress_t *)context)->references, 1, memory_order_relaxed);
+}
+static void dns_egress_release(void *context)
+{
+    dns_egress_t *egress = context;
+    if (atomic_fetch_sub_explicit(&egress->references, 1, memory_order_acq_rel) == 1) {
+        solaris_config_manager_t *manager = egress->manager;
+        assert(!egress->bundle);
+        solaris_memory_free(egress);
+        manager_release(manager);
+    }
+}
+/* Outbound channels have independent scopes, but a carrier must honor the
+ * caller's same-owner parent fence until its stream has closed. */
+typedef struct dns_egress_fence {
+    solaris_stream_callbacks_t callbacks;
+    void *context;
+    solaris_scope_t *parent;
+} dns_egress_fence_t;
+static void fence_open(void *context, solaris_stream_t *stream, solaris_status_t status)
+{
+    dns_egress_fence_t *fence = context;
+    fence->callbacks.on_open(fence->context, stream, status);
+}
+static void fence_data(void *context, solaris_stream_t *stream, const solaris_buffer_t *buffer)
+{
+    dns_egress_fence_t *fence = context;
+    fence->callbacks.on_data(fence->context, stream, buffer);
+}
+static void fence_eof(void *context, solaris_stream_t *stream)
+{
+    dns_egress_fence_t *fence = context;
+    if (fence->callbacks.on_eof)
+        fence->callbacks.on_eof(fence->context, stream);
+}
+static void fence_writable(void *context, solaris_stream_t *stream)
+{
+    dns_egress_fence_t *fence = context;
+    if (fence->callbacks.on_writable)
+        fence->callbacks.on_writable(fence->context, stream);
+}
+static void fence_close(void *context, solaris_stream_t *stream, solaris_status_t status)
+{
+    dns_egress_fence_t *fence = context;
+    solaris_scope_t *parent = fence->parent;
+    fence->callbacks.on_close(fence->context, stream, status);
+    solaris_memory_free(fence);
+    if (parent)
+        solaris_scope_release(parent);
+}
+static const solaris_stream_callbacks_t dns_egress_fence_callbacks = {fence_open, fence_data, fence_eof, fence_writable,
+                                                                      fence_close};
+static solaris_status_t dns_egress_open(void *context, solaris_executor_t *owner,
+    const solaris_dialer_options_t *options, const solaris_address_t *peer,
+    const solaris_stream_callbacks_t *callbacks, void *callback_context, solaris_stream_t **out)
+{
+    dns_egress_lease_t *lease = context;
+    if (lease->plan.outbound->owner != owner)
+        return SOLARIS_ETHREAD;
+    solaris_scope_t *parent = options ? options->parent_scope : NULL;
+    if (parent && (parent->owner != owner || parent->cancelled || parent->finishing))
+        return parent->owner != owner ? SOLARIS_ETHREAD : SOLARIS_ECLOSED;
+    dns_egress_fence_t *fence = solaris_memory_allocate(solaris_executor_budget(owner), sizeof(*fence));
+    if (!fence)
+        return SOLARIS_ENOMEM;
+    *fence = (dns_egress_fence_t){.callbacks = *callbacks, .context = callback_context, .parent = parent};
+    if (parent)
+        solaris_scope_retain(parent);
+    solaris_status_t rc =
+        solaris_outbound_open_stream(lease->plan.outbound, peer, &dns_egress_fence_callbacks, fence, out);
+    if (rc != SOLARIS_OK) {
+        solaris_memory_free(fence);
+        if (parent)
+            solaris_scope_release(parent);
+    }
+    return rc;
+}
+static void dns_egress_lease_release(void *context)
+{
+    dns_egress_lease_t *lease = context;
+    solaris_status_t rc = solaris_dial_plan_release(&lease->plan);
+    assert(rc == SOLARIS_OK);
+    (void)rc;
+    solaris_memory_free(lease);
+}
+static solaris_status_t dns_egress_acquire(void *context, solaris_executor_t *owner, uint64_t egress_id,
+                                           solaris_dns_egress_lease_t *out)
+{
+    dns_egress_t *egress = context;
+    memset(out, 0, sizeof(*out));
+    solaris_config_manager_t *manager = egress->manager;
+    solaris_control_view_t *control = NULL;
+    uv_mutex_lock(&manager->policy_mutex);
+    bundle_t *bundle = egress->bundle;
+    if (bundle) {
+        bundle_retain(bundle);
+        control = bundle->control;
+        solaris_control_view_retain(control);
+    }
+    uv_mutex_unlock(&manager->policy_mutex);
+    if (!bundle)
+        return SOLARIS_ECLOSED;
+    solaris_config_t *image = solaris_config_module_set_image(bundle->set);
+    size_t count;
+    const solaris_config_group_t *groups = solaris_config_groups(image, &count);
+    uint64_t target = egress_id, selection = 0;
+    for (size_t i = 0; i < count; ++i)
+        if (groups[i].id == egress_id) {
+            target = control->groups[i].selected;
+            selection = control->revision;
+            break;
+        }
+    solaris_status_t rc = SOLARIS_ECLOSED;
+    uint32_t index = solaris_executor_id(owner), capabilities = 0;
+    dns_egress_lease_t *lease = NULL;
+    if (index < bundle->owner_count && bundle->owners[index].owner == owner && bundle->owners[index].worker) {
+        lease = solaris_memory_allocate(manager->budget, sizeof(*lease));
+        rc = lease ? solaris_config_worker_acquire(bundle->owners[index].worker, target, control->revision,
+                                                   &lease->plan, &capabilities)
+                   : SOLARIS_ENOMEM;
+        if (rc == SOLARIS_OK && !(capabilities & SOLARIS_OUTBOUND_STREAM)) {
+            (void)solaris_dial_plan_release(&lease->plan);
+            rc = SOLARIS_ENOTSUP;
+        }
+    }
+    if (rc == SOLARIS_OK) {
+        out->factory = (solaris_stream_factory_t){.context = lease, .open = dns_egress_open};
+        out->selection_revision = selection;
+        out->server_lookup = (uint32_t)solaris_config_dns_egress_lookup(image, target);
+        out->context = lease;
+        out->release = dns_egress_lease_release;
+    } else
+        solaris_memory_free(lease);
+    solaris_control_view_release(control);
+    bundle_release(bundle);
+    return rc;
+}
+/* The final bundle reference may only be dropped by the manager; detach the
+ * egress weak pointer atomically with that observation. */
+static int dns_egress_detach(bundle_t *bundle)
+{
+    if (!bundle->dns_egress)
+        return 1;
+    solaris_config_manager_t *manager = bundle->manager;
+    uv_mutex_lock(&manager->policy_mutex);
+    int idle = atomic_load_explicit(&bundle->references, memory_order_acquire) == 1;
+    if (idle)
+        bundle->dns_egress->bundle = NULL;
+    uv_mutex_unlock(&manager->policy_mutex);
+    return idle;
 }
 #if SOLARIS_HAS_PROXY_INBOUND
 static void binding_retain(void *context)
@@ -1106,7 +1274,7 @@ static void manager_progress(solaris_config_manager_t *manager)
         }
         if ((bundle->state == BUNDLE_ABORTING || bundle->state == BUNDLE_RETIRING) && drained &&
             atomic_load_explicit(&bundle->references, memory_order_acquire) == 1 &&
-            (!manager->stopping || solaris_config_slots_drained(manager->slots))) {
+            (!manager->stopping || solaris_config_slots_drained(manager->slots)) && dns_egress_detach(bundle)) {
             request_t *request = bundle->request;
             if (request) {
                 request->bundle = NULL;
@@ -1152,6 +1320,32 @@ static solaris_status_t prepare_dns_view(request_t *request)
     if (server_count > SOLARIS_DNS_MAX_UPSTREAMS) rc = SOLARIS_EOVERFLOW;
     for (size_t i = 0; rc == SOLARIS_OK && i < server_count; ++i)
         system_upstreams[i] = (solaris_dns_upstream_t){.id = i + 1u, .address = servers[i], .transport = SOLARIS_DNS_TRANSPORT_UDP};
+    if (config && config->enabled) {
+        options.policies = config->policies;
+        options.policy_count = config->policy_count;
+        options.failover_rcodes = config->failover_rcodes;
+        int egress = 0;
+        for (size_t role = 0; role < SOLARIS_DNS_ROLE_COUNT; ++role)
+            for (size_t i = 0; i < config->upstream_count[role]; ++i)
+                egress |= config->upstreams[role][i].egress_id != 0;
+        for (size_t p = 0; p < config->policy_count; ++p)
+            for (size_t i = 0; i < config->policies[p].servers.upstream_count; ++i)
+                egress |= config->policies[p].servers.upstreams[i].egress_id != 0;
+        if (egress) {
+            dns_egress_t *provider = solaris_memory_allocate(request->manager->budget, sizeof(*provider));
+            if (!provider)
+                rc = SOLARIS_ENOMEM;
+            else {
+                memset(provider, 0, sizeof(*provider));
+                atomic_init(&provider->references, 0);
+                provider->manager = request->manager;
+                manager_retain(request->manager);
+                options.egress = (solaris_dns_egress_t){.context = provider, .retain = dns_egress_retain,
+                    .release = dns_egress_release, .acquire = dns_egress_acquire};
+                request->dns_egress = provider;
+            }
+        }
+    }
     for (size_t role = 0; rc == SOLARIS_OK && role < SOLARIS_DNS_ROLE_COUNT; ++role) {
         if (config && config->enabled && config->upstream_count[role]) {
             options.role[role].upstreams = config->upstreams[role];
@@ -1166,6 +1360,12 @@ static solaris_status_t prepare_dns_view(request_t *request)
     }
     if (rc == SOLARIS_OK)
         rc = solaris_dns_resolver_view_create(request->manager->budget, &options, &request->dns_view);
+    if (request->dns_egress && !request->dns_view) {
+        /* The view never retained the provider; drop the creation hold. */
+        dns_egress_retain(request->dns_egress);
+        dns_egress_release(request->dns_egress);
+        request->dns_egress = NULL;
+    }
     solaris_hosts_release(hosts);
     if (rc != SOLARIS_OK)
         return solaris_error_set(&request->error, rc, 0, "DNS role has no supported protected numeric upstream path");
@@ -1223,6 +1423,12 @@ static void prepare_start_owners(request_t *request)
     bundle->manager = manager;
     bundle->network = request->network; request->network = NULL;
     bundle->dns_view = request->dns_view; request->dns_view = NULL;
+    bundle->dns_egress = request->dns_egress; request->dns_egress = NULL;
+    if (bundle->dns_egress) {
+        uv_mutex_lock(&manager->policy_mutex);
+        bundle->dns_egress->bundle = bundle;
+        uv_mutex_unlock(&manager->policy_mutex);
+    }
     bundle->dns_lookup_view = request->dns_lookup_view;
     atomic_init(&bundle->references, 1);
     bundle->owner_count = owner_count;
