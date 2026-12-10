@@ -154,7 +154,10 @@
     {
       "name": "dns_dot",
       "option": "SOLARIS_ENABLE_ENCRYPTED_DNS",
-      "sources": [],
+      "sources": [
+        "src/dns/dot/client.c",
+        "src/dns/dot/connection.c"
+      ],
       "dependencies": [],
       "requires": [
         "dns_wire",
