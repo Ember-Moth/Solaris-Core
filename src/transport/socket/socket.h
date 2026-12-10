@@ -24,6 +24,11 @@ typedef struct solaris_dialer_options {
     size_t pending_byte_limit;
     size_t pending_request_limit;
     size_t read_chunk_size;
+    /* Nonzero: interface index a TCP listener's socket is bound to before
+     * listen (Apple IP_BOUND_IF / IPV6_BOUND_IF; accepted sockets inherit it).
+     * Other platforms reject it with ENOTSUP. Outbound protection stays with
+     * prepare_socket. */
+    uint32_t bound_interface;
     uint64_t open_timeout_ms;
     solaris_traffic_counter_t *traffic;
     solaris_dns_lookup_t lookup;

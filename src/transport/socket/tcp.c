@@ -1,8 +1,16 @@
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1 /* IP_BOUND_IF / IPV6_BOUND_IF */
+#endif
 #include "transport/socket/internal.h"
 #include "dns/system/resolver.h"
 #include <assert.h>
 #include <limits.h>
 #include <string.h>
+#if defined(__APPLE__)
+#include <errno.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
 
 typedef struct solaris_tcp {
     solaris_stream_t stream;
@@ -599,6 +607,26 @@ static void listener_connection(uv_stream_t *native, int status)
         rc = reject_connection(listener);
     if (rc != SOLARIS_OK) listener_fail(listener, rc);
 }
+/* Apple NetworkExtension does not route the extension's own traffic into its
+ * tunnel, so a listener on the TUN address could answer through the physical
+ * interface; binding it to the tunnel's interface keeps replies on utun. */
+static solaris_status_t bind_interface(uv_tcp_t *native, uint32_t family, uint32_t index)
+{
+#if defined(__APPLE__)
+    uv_os_fd_t fd;
+    int rc = uv_fileno((const uv_handle_t *)native, &fd);
+    if (rc != 0) return solaris_socket_status(rc);
+    unsigned int value = index;
+    int level = family == SOLARIS_ADDRESS_IPV6 ? IPPROTO_IPV6 : IPPROTO_IP;
+    int name = family == SOLARIS_ADDRESS_IPV6 ? IPV6_BOUND_IF : IP_BOUND_IF;
+    return setsockopt(fd, level, name, &value, sizeof(value)) == 0 ? SOLARIS_OK
+        : solaris_socket_status(uv_translate_sys_error(errno));
+#else
+    (void)native; (void)family; (void)index;
+    return SOLARIS_ENOTSUP;
+#endif
+}
+
 solaris_status_t solaris_tcp_listener_open(solaris_executor_t *owner,
     const solaris_address_t *bind, const solaris_dialer_options_t *stream_options,
     solaris_tcp_accept_fn accept, void (*on_close)(void *, solaris_status_t),
@@ -632,9 +660,15 @@ solaris_status_t solaris_tcp_listener_open_scoped(solaris_executor_t *owner,
     listener->parent = parent;
     if (parent) solaris_scope_retain(parent);
     solaris_traffic_counter_retain(listener->options.traffic);
-    int uv_status = uv_tcp_init(solaris_executor_loop(owner), &listener->native);
+    /* Create the socket now, not at bind, so an interface binding precedes listen. */
+    int uv_status = uv_tcp_init_ex(solaris_executor_loop(owner), &listener->native,
+        bind->family == SOLARIS_ADDRESS_IPV6 ? AF_INET6 : AF_INET);
     if (uv_status != 0) { rc = solaris_socket_status(uv_status); listener_fail(listener, rc); return rc; }
     listener->native.data = listener; listener->initialized = 1; solaris_scope_retain(&listener->scope);
+    if (options.bound_interface != 0u) {
+        rc = bind_interface(&listener->native, bind->family, options.bound_interface);
+        if (rc != SOLARIS_OK) { listener_fail(listener, rc); return rc; }
+    }
     uv_status = uv_tcp_bind(&listener->native, (const struct sockaddr *)&local,
         bind->family == SOLARIS_ADDRESS_IPV6 ? UV_TCP_IPV6ONLY : 0u);
     if (uv_status == 0) uv_status = uv_listen((uv_stream_t *)&listener->native, 128, listener_connection);

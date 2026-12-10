@@ -11,6 +11,8 @@
 
 system 的映射仅由合法初始 SYN 建立，绑定源/目标四元组，接受连接时校验 peer 和映射代际；回包恢复原始地址并重算校验和。正常双向关闭后仍保留映射 120 秒，供内核尾部数据/FIN 重传及迟到 ACK 使用；期间拒绝同 tuple 的新 SYN，普通 idle 不提前回收，也不通过收到报文延长保留期。RST 的序号有效性由系统 TCP 校验，NAT 层不会仅凭 RST 标志关闭流。映射释放后端口再隔离 120 秒，防止旧 TCP 包落入新连接。lwIP 的正常双向关闭保留 TCP 排空及 TIME_WAIT 所需映射；两种栈关闭后保留的槽位均计入 flow_limit，显式关闭入站或 engine stop 会立即回收，不等待 TIME_WAIT。
 
+Apple NetworkExtension 不会把扩展进程自己的流量送进它的隧道，system 的转发 listener 绑定在 TUN 地址上，回包 `A:P → B:natPort` 可能按路由从物理网卡发出，握手无法完成。Apple 宿主须在 options 中填写 utun 的 `interface_index`：system 在 listen 前以 `IP_BOUND_IF` / `IPV6_BOUND_IF` 绑定 listener，accept 出的连接继承该绑定。其他平台的非零值返回 ENOTSUP。UDP、ICMP 和 lwIP 在用户态处理，不受此影响。
+
 两种 backend 共用 TCP relay 与 UDP association。选路 callback 为每个 TCP flow/UDP association 返回一个持有引用的 `solaris_dial_plan_t`，目标变化不重新选择既有 UDP association 的 plan。relay 使用有界队列、读暂停和 ordered write，等待通道及已接纳回调排空后释放 plan。出站自身没有 HALF_CLOSE 能力时，TUN 不能创造该能力。
 
 ## 宿主 packet I/O

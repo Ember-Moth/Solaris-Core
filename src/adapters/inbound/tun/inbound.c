@@ -233,6 +233,7 @@ solaris_status_t solaris_tun_create(const solaris_tun_options_t *options, solari
     stack.address6 = options->address6; stack.peer6 = options->peer6; stack.mtu = options->mtu;
     stack.flow_limit = options->tcp_flow_limit; stack.pending_byte_limit = options->pending_byte_limit;
     stack.idle_timeout_ms = options->idle_timeout_ms; stack.include_all_networks = options->include_all_networks;
+    stack.interface_index = options->interface_index;
     solaris_scope_retain(&tun->scope);
     rc = SOLARIS_ENOTSUP;
 #if SOLARIS_HAS_TUN_LWIP

@@ -237,7 +237,8 @@ static solaris_status_t create_family(system_stack_t *stack, system_family_t *fa
     family->ports = solaris_memory_allocate(solaris_executor_budget(stack->scope.owner), 65536u * sizeof(*family->ports));
     if (family->ports == NULL) return SOLARIS_ENOMEM;
     memset(family->ports, 0, 65536u * sizeof(*family->ports));
-    solaris_dialer_options_t options = {.pending_byte_limit = stack->options.pending_byte_limit, .pending_request_limit = 64u};
+    solaris_dialer_options_t options = {.pending_byte_limit = stack->options.pending_byte_limit, .pending_request_limit = 64u,
+                                         .bound_interface = stack->options.interface_index};
     solaris_status_t rc = stack->services.listen != NULL ?
         stack->services.listen(stack->services.context, stack->scope.owner, &family->local, &options,
             accepted, listener_closed, family, &family->listener, &family->local) :

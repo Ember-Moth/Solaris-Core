@@ -20,6 +20,8 @@ typedef struct solaris_tun_options {
     size_t pending_byte_limit, pending_packet_limit;
     uint64_t idle_timeout_ms, open_timeout_ms;
     int include_all_networks;
+    /* TUN interface index for the system stack's listeners; see tun_stack.h. */
+    uint32_t interface_index;
     /* kind=0 uses host packet I/O. Dispatch input to owner; before close, stop
      * producers and drain/revoke queued host input. Such tasks must resolve a
      * live handle/generation on owner, never use a stale captured tun pointer.

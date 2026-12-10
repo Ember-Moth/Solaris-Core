@@ -16,6 +16,7 @@ static void close_socket(test_socket_t socket) { (void)closesocket(socket); }
 static int reset_error(void) { return WSAGetLastError() == WSAECONNRESET; }
 #else
 #include <arpa/inet.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -182,6 +183,7 @@ static solaris_status_t fixture_listen(void *context, solaris_executor_t *owner,
     void (*on_close)(void *, solaris_status_t), void *listener_context, solaris_tcp_listener_t **out, solaris_address_t *bound)
 {
     environment_t *env = context; listener_fixture_t *fixture = &env->listeners[bind->family == SOLARIS_ADDRESS_IPV6];
+    CHECK(options->bound_interface == env->options.interface_index);
     *fixture = (listener_fixture_t){env, accept, on_close, listener_context,
         bind->family == SOLARIS_ADDRESS_IPV4 ? env->options.peer4 : env->options.peer6};
     return solaris_tcp_listener_open(owner, bind, options, fixture_accept, fixture_closed, fixture, out, bound);
@@ -234,11 +236,23 @@ static void start(void *context, solaris_status_t status)
     CHECK(solaris_address_parse("127.0.0.2", 0u, &env->options.peer4) == SOLARIS_OK);
     CHECK(solaris_address_parse("::1", 0u, &env->options.address6) == SOLARIS_OK);
     CHECK(solaris_address_parse("fd00::2", 0u, &env->options.peer6) == SOLARIS_OK);
+#if defined(__APPLE__)
+    env->options.interface_index = if_nametoindex("lo0"); /* the listeners bind loopback addresses */
+    CHECK(env->options.interface_index != 0u);
+#endif
     if (env->mode != ALLOCATE) {
         solaris_tun_stack_options_t invalid = env->options; invalid.include_all_networks = 1;
         CHECK(solaris_tun_system_create(&invalid, &env->stack) == SOLARIS_ENOTSUP && env->stack == NULL);
         invalid = env->options; invalid.peer4 = invalid.address4;
         CHECK(solaris_tun_system_create(&invalid, &env->stack) == SOLARIS_EINVAL && env->stack == NULL);
+        invalid = env->options;
+#if defined(__APPLE__)
+        invalid.interface_index = 0xFFFFu; /* no such interface: setsockopt(IP_BOUND_IF) must reject it */
+        CHECK(solaris_tun_system_create(&invalid, &env->stack) != SOLARIS_OK && env->stack == NULL);
+#else
+        invalid.interface_index = 1u; /* interface binding is Apple-only */
+        CHECK(solaris_tun_system_create(&invalid, &env->stack) == SOLARIS_ENOTSUP && env->stack == NULL);
+#endif
     }
     solaris_tun_system_services_t services = {env, fixture_listen}; env->fail_count = 0;
     env->submit_status = solaris_tun_system_create_with_services(&env->options,

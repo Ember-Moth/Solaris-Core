@@ -30,6 +30,11 @@ typedef struct solaris_tun_stack_options {
     uint64_t idle_timeout_ms;
     /* Apple's includeAllNetworks prevents system TCP reinjection. */
     int include_all_networks;
+    /* System stack: nonzero binds its TCP forwarding listeners to this TUN
+     * interface index (Apple IP_BOUND_IF), so NetworkExtension sends their
+     * replies into utun instead of the physical interface. Apple hosts set it;
+     * other platforms reject a nonzero value. lwIP ignores it. */
+    uint32_t interface_index;
 } solaris_tun_stack_options_t;
 
 typedef struct solaris_tun_stack_ops {
