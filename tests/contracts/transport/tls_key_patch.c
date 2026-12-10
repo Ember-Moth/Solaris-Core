@@ -104,7 +104,7 @@ static SSL_SESSION *run(SSL_CTX *client_ctx, SSL_CTX *server_ctx, uint16_t versi
     if (!missing) {
         int expected_resume = resume != NULL && SSL_SESSION_has_ticket(resume);
         CHECK(SSL_get_verify_result(pair->client) == X509_V_OK && SSL_session_reused(pair->client) == expected_resume);
-        if (test.tls12) CHECK(test.exchanges == !expected_resume);
+        if (test.tls12) CHECK(test.exchanges == (expected_resume ? 0u : 1u));
         else CHECK(test.shares == (mixed ? 2u : 1u));
         tls_test_application(pair);
     }

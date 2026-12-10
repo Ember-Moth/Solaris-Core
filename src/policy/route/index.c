@@ -22,6 +22,8 @@ static uint64_t fold_bytes(uint64_t h, const void *data, size_t n)
     return h;
 }
 static uint64_t fold_u64(uint64_t h, uint64_t v) { return fold_bytes(h, &v, sizeof(v)); }
+/* size_t parameters keep GCC -Wtype-limits quiet when a 32-bit count meets a constant bound. */
+static int size_overflows(size_t count, size_t elem) { return elem && count > SIZE_MAX / elem; }
 static void *grow_array(solaris_budget_t *budget, void *old, size_t *cap, size_t elem, size_t need, size_t init)
 {
     if (need <= *cap) return old;
@@ -76,7 +78,7 @@ static uint64_t domain_hash(const char *text, size_t len)
 }
 static solaris_status_t domain_rehash(solaris_budget_t *budget, solaris_domain_index_t *d, uint32_t cap)
 {
-    if ((size_t)cap > SIZE_MAX / sizeof(*d->slots)) return SOLARIS_EOVERFLOW;
+    if (size_overflows(cap, sizeof(*d->slots))) return SOLARIS_EOVERFLOW;
     solaris_domain_slot_t *next = solaris_memory_allocate(budget, (size_t)cap * sizeof(*next));
     if (!next) return SOLARIS_ENOMEM;
     memset(next, 0, (size_t)cap * sizeof(*next));

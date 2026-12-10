@@ -35,7 +35,13 @@ def main():
     if '#define NGHTTP2_VERSION "' + expected['version'] + '"' not in version:
         raise SystemExit('nghttp2 version mismatch')
     lines = ['/* Generated from checksum-verified nghttp2 ' + expected['version'] + '. */',
-             '#ifndef SOLARIS_NGHTTP2_SYMBOLS_H', '#define SOLARIS_NGHTTP2_SYMBOLS_H']
+             '#ifndef SOLARIS_NGHTTP2_SYMBOLS_H', '#define SOLARIS_NGHTTP2_SYMBOLS_H',
+             # nghttp2.h still declares its deprecated ssize_t callbacks. Upstream supplies
+             # ssize_t from its own generated config, which this build does not use. MSVC has
+             # no ssize_t, so define it with the same guards libuv's uv/win.h uses.
+             '#if defined(_MSC_VER) && !defined(_SSIZE_T_) && !defined(_SSIZE_T_DEFINED)',
+             '#include <stdint.h>', 'typedef intptr_t ssize_t;',
+             '#define _SSIZE_T_', '#define _SSIZE_T_DEFINED', '#endif']
     for name in sorted(identifiers):
         suffix = name.removeprefix('nghttp2_')
         lines.append('#define ' + name + ' solaris_private_nghttp2_' + suffix)
