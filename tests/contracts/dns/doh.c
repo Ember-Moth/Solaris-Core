@@ -398,10 +398,10 @@ static int parse_spec(env_t *env, const char *text)
     /* scenario[:P|G[:deadline_ms[:cancel_ms[:start_ms]]]] */
     CHECK(env->count < MAX_ITEMS);
     item_t *item = &env->items[env->count]; item->env = env; item->index = env->count; item->deadline_ms = 3000;
-    char copy[128]; CHECK(strlen(text) < sizeof(copy)); strcpy(copy, text);
+    char copy[128]; CHECK(strlen(text) < sizeof(copy)); memcpy(copy, text, strlen(text) + 1);
     char *fields[5] = {copy, NULL, NULL, NULL, NULL}; size_t n = 1;
     for (char *p = copy; *p && n < 5; ++p) if (*p == ':') { *p = '\0'; fields[n++] = p + 1; }
-    CHECK(strlen(fields[0]) < sizeof(item->scenario)); strcpy(item->scenario, fields[0]);
+    CHECK(strlen(fields[0]) < sizeof(item->scenario)); memcpy(item->scenario, fields[0], strlen(fields[0]) + 1);
     item->method = n > 1 && fields[1][0] == 'G' ? SOLARIS_DOH_GET : SOLARIS_DOH_POST;
     if (n > 2 && fields[2][0]) item->deadline_ms = strtoull(fields[2], NULL, 10);
     if (n > 3 && fields[3][0]) item->cancel_ms = strtoull(fields[3], NULL, 10);
