@@ -169,8 +169,15 @@
     {
       "name": "dns_doh",
       "option": "SOLARIS_ENABLE_ENCRYPTED_DNS",
-      "sources": [],
-      "dependencies": [],
+      "sources": [
+        "src/dns/doh/parse.c",
+        "src/dns/doh/query.c",
+        "src/dns/doh/client.c",
+        "src/dns/doh/connection.c"
+      ],
+      "dependencies": [
+        "nghttp2"
+      ],
       "requires": [
         "dns_wire",
         "tls",
