@@ -339,7 +339,9 @@ typedef struct input_task {
     const uint8_t *packet;
     size_t length;
     solaris_status_t status;
-    uv_sem_t done;
+    int done;
+    uv_mutex_t mutex;
+    uv_cond_t condition;
 } input_task_t;
 
 static solaris_status_t input(input_task_t *task)
@@ -354,8 +356,12 @@ static solaris_status_t input(input_task_t *task)
 static void posted_input(void *context, solaris_status_t status)
 {
     input_task_t *task = context;
-    task->status = status == SOLARIS_OK ? input(task) : status;
-    uv_sem_post(&task->done);
+    const solaris_status_t result = status == SOLARIS_OK ? input(task) : status;
+    uv_mutex_lock(&task->mutex);
+    task->status = result;
+    task->done = 1;
+    uv_cond_signal(&task->condition);
+    uv_mutex_unlock(&task->mutex);
 }
 
 solaris_status_t solaris_engine_input_packet(solaris_engine_t *engine, uint64_t listener_id, uint64_t generation,
@@ -379,14 +385,24 @@ solaris_status_t solaris_engine_input_packet(solaris_engine_t *engine, uint64_t 
         input_task_t task = {.source = source, .packet = packet, .length = length};
         if (solaris_executor_is_owner(source->owner)) rc = input(&task);
         else if (solaris_executor_current()) rc = SOLARIS_EBUSY;
-        else if (uv_sem_init(&task.done, 0) != 0) rc = SOLARIS_EIO;
-        else {
+        else if (uv_mutex_init(&task.mutex) != 0) rc = SOLARIS_EIO;
+        else if (uv_cond_init(&task.condition) != 0) {
+            uv_mutex_destroy(&task.mutex);
+            rc = SOLARIS_EIO;
+        } else {
+            /* Mutex and condition, as elsewhere in the runtime: the owner's
+             * write of status is ordered before this read on every platform
+             * and sanitizer (libuv's Darwin semaphores are invisible to TSan). */
             rc = solaris_executor_post(source->owner, posted_input, &task);
             if (rc == SOLARIS_OK) {
-                uv_sem_wait(&task.done);
+                uv_mutex_lock(&task.mutex);
+                while (!task.done)
+                    uv_cond_wait(&task.condition, &task.mutex);
                 rc = task.status;
+                uv_mutex_unlock(&task.mutex);
             }
-            uv_sem_destroy(&task.done);
+            uv_cond_destroy(&task.condition);
+            uv_mutex_destroy(&task.mutex);
         }
     }
     solaris_snapshot_ref_release(&snapshot);
