@@ -161,7 +161,8 @@ static void encryption_fuzz(solaris_budget_t *budget, fuzz_environment_t *env, c
     const char *appearances[] = {"native", "xorpub", "random"}; char text[256];
     (void)snprintf(text, sizeof(text), "mlkem768x25519plus.%s.0rtt.100-35-35.100-0-0.100-37-37.%s", appearances[mode % 3u], encoded);
     solaris_vless_encryption_config_t config;
-    if (solaris_vless_encryption_config_parse(text, &config) != SOLARIS_OK) abort(); config.chacha = (mode / 3u) % 2u;
+    if (solaris_vless_encryption_config_parse(text, &config) != SOLARIS_OK) abort();
+    config.chacha = (mode / 3u) % 2u;
     solaris_crypto_source_t random = {.context = env, .random = sequential_random}; solaris_vless_encryption_client_t *client = NULL;
     if (solaris_vless_encryption_client_create(&config, budget, &random, NULL, clock_time, &client) == SOLARIS_OK)
         stream_fuzz(budget, &solaris_vless_encryption_codec, client, data, size, mode);

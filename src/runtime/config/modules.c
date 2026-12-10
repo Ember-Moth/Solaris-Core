@@ -48,7 +48,7 @@ size_t solaris_config_module_set_count(const solaris_config_module_set_t *set)
 }
 solaris_module_config_t *solaris_config_module_set_at(const solaris_config_module_set_t *set, size_t index)
 {
-    size_t count;
+    size_t count = 0;
     const solaris_config_node_t *nodes = set ? solaris_config_nodes(set->image, &count) : NULL;
     return nodes && index < count ? nodes[index].module : NULL;
 }

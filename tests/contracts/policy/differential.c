@@ -215,7 +215,7 @@ static void gen_single_rule(rng_t *r, witnesses_t *w, unsigned kind_id, char kin
                        rng_n(r, 3) == 0 ? "." : "");
         add_domain_w(w, d);
         if (kind_id == 1) {
-            char sub[128]; (void)snprintf(sub, sizeof(sub), "sub.%s", d); add_domain_w(w, sub);
+            char sub[sizeof(d) + 4]; (void)snprintf(sub, sizeof(sub), "sub.%s", d); add_domain_w(w, sub);
         }
     } else if (kind_id == 2) {
         static const char *const kws[] = {"api", "cdn", "demo", "corp", "gw", "track"};
@@ -304,7 +304,7 @@ static void gen_requests(rng_t *r, const witnesses_t *w, solaris_flow_metadata_t
             unsigned mut = rng_n(r, 6);
             if (mut == 0) { for (char *p = d; *p; ++p) if (*p >= 'a' && *p <= 'z') *p = (char)(*p - 32); }
             else if (mut == 1) (void)snprintf(d + strlen(d), sizeof(d) - strlen(d), ".");
-            else if (mut == 2) { char tmp[140]; (void)snprintf(tmp, sizeof(tmp), "bad%s", d); memcpy(d, tmp, sizeof(d)); }
+            else if (mut == 2) { char tmp[sizeof(d) + 3]; (void)snprintf(tmp, sizeof(tmp), "bad%s", d); memcpy(d, tmp, sizeof(d) - 1); d[sizeof(d) - 1] = 0; }
             CHECK(solaris_address_parse(d, dport, &out[i].destination) == SOLARIS_OK);
             if (rng_n(r, 8) == 0 && w->dst_ip_count) { /* pre-resolved domain */
                 out[i].resolved = w->dst_ips[rng_n(r, (uint32_t)w->dst_ip_count)];

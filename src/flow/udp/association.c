@@ -551,7 +551,7 @@ static void mapping_restored(void *user, solaris_status_t status, const char *na
     mapping->restorer = NULL;
     mapping->restoring = 0;
     if (!entry->closing) {
-        solaris_address_t target;
+        solaris_address_t target = {0};
         if (status == SOLARIS_OK && (!name || solaris_address_parse(name, mapping->original.port, &target) != SOLARIS_OK ||
                                      target.family != SOLARIS_ADDRESS_DOMAIN))
             status = SOLARIS_EINVAL;

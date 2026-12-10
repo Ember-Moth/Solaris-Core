@@ -336,7 +336,7 @@ static void keymatch_mode(env_t *env)
     base_options(env, &b); CHECK(solaris_doh_client_key_matches(client, &b) == 1);
     /* Identical key spelled differently: defaults resolve to the same path/authority. */
     base_options(env, &b); b.path = "/dns-query"; b.authority = NULL;
-    char expected[256]; (void)snprintf(expected, sizeof(expected), "%s:%u", env->identity, (unsigned)env->port);
+    char expected[sizeof(env->identity) + 8]; (void)snprintf(expected, sizeof(expected), "%s:%u", env->identity, (unsigned)env->port);
     b.authority = expected; CHECK(solaris_doh_client_key_matches(client, &b) == 1);
     /* Not part of the key: role, config revision, limits, timeouts, callbacks, parent scope. */
     base_options(env, &b); b.view.role = SOLARIS_DNS_BOOTSTRAP; b.view.config_revision = 999; CHECK(solaris_doh_client_key_matches(client, &b) == 1);

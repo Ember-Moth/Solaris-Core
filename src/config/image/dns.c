@@ -210,17 +210,17 @@ static solaris_status_t parse_upstream(cfg_context_t *c, const char *text, solar
             }
         } else if (key == 6 && !memcmp(p, "egress", 6)) {
             char name[128];
-            size_t length = (size_t)(end - eq - 1);
+            size_t name_length = (size_t)(end - eq - 1);
             if (egress_seen++) {
                 *message = "duplicate DNS upstream parameter";
                 return SOLARIS_EINVAL;
             }
-            if (length >= sizeof(name)) {
+            if (name_length >= sizeof(name)) {
                 *message = "unknown DNS upstream egress";
                 return SOLARIS_EINVAL;
             }
-            memcpy(name, eq + 1, length);
-            name[length] = 0;
+            memcpy(name, eq + 1, name_length);
+            name[name_length] = 0;
             out->egress_id = egress_target(c, name);
             if (out->egress_id == UINT64_MAX) {
                 out->egress_id = 0;
@@ -420,7 +420,7 @@ static void fakeip_cidr(cfg_context_t *c, cfg_node_t *map, const char *field, si
     address[size] = 0;
     solaris_address_t *network = &dns->fakeip_network[index];
     if (solaris_address_parse(address, 0, network) != SOLARIS_OK ||
-        network->family != (index ? SOLARIS_ADDRESS_IPV6 : SOLARIS_ADDRESS_IPV4) || network->scope_id) {
+        network->family != (uint32_t)(index ? SOLARIS_ADDRESS_IPV6 : SOLARIS_ADDRESS_IPV4) || network->scope_id) {
         cfg_fail(c, node, path, SOLARIS_EINVAL, "Fake-IP range requires a numeric network address of its family");
         return;
     }
