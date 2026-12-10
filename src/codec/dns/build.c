@@ -167,6 +167,26 @@ solaris_status_t solaris_dns_wire_rewrite(const solaris_dns_wire_t *message, sol
     }
     finish(*out, size); return SOLARIS_OK;
 }
+solaris_status_t solaris_dns_wire_rewrite_aged(const solaris_dns_wire_t *message, solaris_budget_t *budget,
+    uint16_t id, uint32_t elapsed_seconds, solaris_buffer_t **out)
+{
+    if (out) *out = NULL;
+    if (!out || !budget || !message) return SOLARIS_EINVAL;
+    size_t size = solaris_buffer_length(message->buffer);
+    solaris_status_t rc = solaris_buffer_allocate(budget, size, out);
+    if (rc != SOLARIS_OK) return rc;
+    uint8_t *wire = solaris_buffer_mutable_data(*out); memcpy(wire, solaris_buffer_data(message->buffer), size);
+    dns_put16(wire, id);
+    for (size_t i = 0; i < message->record_count; ++i) {
+        const solaris_dns_record_t *record = &message->records[i];
+        if (record->type == SOLARIS_DNS_OPT) continue;
+        uint32_t ttl = record->ttl;
+        if (elapsed_seconds && record->section == SOLARIS_DNS_AUTHORITY && record->kind == SOLARIS_DNS_RDATA_SOA &&
+            record->value.soa.minimum < ttl) ttl = record->value.soa.minimum;
+        dns_put32(wire + record->ttl_offset, ttl > elapsed_seconds ? ttl - elapsed_seconds : 0);
+    }
+    finish(*out, size); return SOLARIS_OK;
+}
 solaris_status_t solaris_dns_wire_truncate(const solaris_dns_wire_t *message, solaris_budget_t *budget,
     size_t limit, solaris_buffer_t **out)
 {

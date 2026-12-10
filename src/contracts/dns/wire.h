@@ -117,6 +117,16 @@ size_t solaris_dns_wire_udp_limit(const solaris_dns_wire_t *query, size_t servic
  * No minimum-TTL/cache-policy or DNSSEC validation decisions are made here. */
 solaris_status_t solaris_dns_wire_rewrite(const solaris_dns_wire_t *message,
     solaris_budget_t *budget, uint16_t id, uint32_t elapsed_seconds, solaris_buffer_t **out);
+/* Rewrite for a response that an HTTP cache has already aged by elapsed_seconds
+ * (RFC 8484 section 5.1, RFC 9111 Age). Same output contract as rewrite, with
+ * one addition: when elapsed_seconds is nonzero, each authority-section IN SOA
+ * first takes its RFC 2308 section 5 negative-cache lifetime min(TTL, MINIMUM),
+ * then ages by saturating subtraction. A consumer that later reads
+ * min(TTL, MINIMUM) therefore sees the lifetime reduced by exactly the Age even
+ * when MINIMUM is the smaller bound. RDATA, including MINIMUM, is never edited;
+ * zero elapsed time is identical to rewrite. */
+solaris_status_t solaris_dns_wire_rewrite_aged(const solaris_dns_wire_t *message,
+    solaris_budget_t *budget, uint16_t id, uint32_t elapsed_seconds, solaris_buffer_t **out);
 /* Response only. Fits complete RR boundaries without relocating retained name
  * pointers. If opaque retained RDATA makes safety unprovable, returns a
  * question-only TC response. A bare OPT preserves extended RCODE/DO when needed;
