@@ -85,7 +85,7 @@ typedef struct solaris_route_options {
     /* No network I/O. Acquire one owned leaf plan plus its effective (module x
      * configuration x host) capabilities. On rejection returns no lease. */
     solaris_status_t (*acquire)(void *context, solaris_executor_t *owner, uint64_t target_id,
-        solaris_dial_plan_t *plan, uint32_t *effective_capabilities);
+        const solaris_flow_metadata_t *flow, solaris_dial_plan_t *plan, uint32_t *effective_capabilities);
     /* Same as solaris_resolve_start: acceptance promises a deferred exactly-
      * once callback, including cancellation; rejection has no callback. The
      * request expires when that callback returns. cancel never omits it. */

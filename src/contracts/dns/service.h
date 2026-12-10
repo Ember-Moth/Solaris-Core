@@ -74,7 +74,7 @@ typedef struct solaris_dns_fakeip {
  * queries (EDEADLOCK), which is the runtime half of the cycle rule. */
 typedef struct solaris_dns_egress_lease {
     solaris_stream_factory_t factory;
-    uint64_t selection_revision;
+    uint64_t selection_revision, node_id;
     uint32_t server_lookup;
     void *context;
     void (*release)(void *context);
@@ -87,7 +87,7 @@ typedef struct solaris_dns_egress {
     /* Service-owner only and without network I/O. Rejection leaves *out empty.
      * ECLOSED means the configuration generation owning the target retired. */
     solaris_status_t (*acquire)(void *context, solaris_executor_t *owner, uint64_t egress_id,
-        solaris_dns_egress_lease_t *out);
+        const solaris_address_t *destination, solaris_dns_egress_lease_t *out);
 } solaris_dns_egress_t;
 typedef struct solaris_dns_resolver_view_options {
     uint64_t resolver_revision, network_revision;

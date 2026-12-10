@@ -152,7 +152,7 @@ typedef struct parent_fixture {
     solaris_executor_t *owner;
     solaris_budget_t *budget;
     solaris_scope_t parent;
-    solaris_select_control_t *health;
+    solaris_tracker_t *tracker;
     solaris_outbound_t outbound;
     solaris_test_event_t done;
     size_t baseline;
@@ -189,8 +189,8 @@ static void parent_probe_done(void *context, solaris_http_probe_t *probe, const 
 static void parent_drained(void *context)
 {
     parent_fixture_t *f = context;
-    /* Health rejection happens after a deadline was accepted. The old
-     * unparented path queued this callback before probe's final destructor. */
+    /* Observation rejection happens after a deadline was accepted; the
+     * parent cannot drain before the probe's final destructor. */
     CHECK(solaris_budget_used(f->budget) == f->baseline && f->released == 1 && !f->opened);
     solaris_test_event_signal(&f->done);
 }
@@ -200,9 +200,10 @@ static void parent_start(void *context, solaris_status_t status)
     CHECK(status == SOLARIS_OK);
     CHECK(solaris_scope_init(&f->parent, f->owner, NULL, parent_drained, f) == SOLARIS_OK);
     f->baseline = solaris_budget_used(f->budget);
-    solaris_dial_plan_t plan = {.outbound = &f->outbound, .context = f, .release = parent_release, .node_id = 1};
+    solaris_dial_plan_t plan = {.outbound = &f->outbound, .context = f, .release = parent_release, .node_id = 1,
+                                .flags = SOLARIS_PLAN_OBSERVED};
     solaris_http_probe_options_t options = {
-        .url = "http://127.0.0.1:1/", .timeout_ms = 1000, .health = f->health, .parent_scope = &f->parent};
+        .url = "http://127.0.0.1:1/", .timeout_ms = 1000, .tracker = f->tracker, .parent_scope = &f->parent};
     solaris_http_probe_t *probe = NULL;
     CHECK(solaris_http_probe_start(f->owner, &plan, &options, parent_probe_done, f, &probe) == SOLARIS_EINVAL);
     CHECK(!probe && plan.outbound == &f->outbound);
@@ -214,8 +215,7 @@ static void rejected_parent_cleanup(void)
     parent_fixture_t f = {0};
     CHECK(!solaris_test_event_init(&f.done, 0));
     CHECK(solaris_budget_create(1048576, NULL, &f.budget) == SOLARIS_OK);
-    solaris_select_member_t member = {2, "other-node"};
-    CHECK(solaris_select_control_create(f.budget, &member, 1, 2, &f.health) == SOLARIS_OK);
+    CHECK(solaris_tracker_create(f.budget, 1, 0, &f.tracker) == SOLARIS_OK);
     solaris_executor_options_t options = {.queue_capacity = 4, .resource_limit = 64, .budget = f.budget};
     CHECK(solaris_executor_create(&options, &f.owner) == SOLARIS_OK);
     CHECK(solaris_executor_activate(f.owner, 1) == SOLARIS_OK);
@@ -223,7 +223,7 @@ static void rejected_parent_cleanup(void)
     CHECK(solaris_executor_post(f.owner, parent_start, &f) == SOLARIS_OK);
     solaris_test_event_wait(&f.done);
     CHECK(solaris_executor_quiesce(f.owner) == SOLARIS_OK && solaris_executor_destroy(f.owner) == SOLARIS_OK);
-    solaris_select_control_release(f.health);
+    CHECK(solaris_tracker_destroy(f.tracker) == SOLARIS_OK);
     CHECK(!solaris_budget_used(f.budget));
     solaris_budget_release(f.budget);
     solaris_test_event_destroy(&f.done);

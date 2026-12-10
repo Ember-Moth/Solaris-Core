@@ -221,9 +221,9 @@ static void policy_contract(void) {
     image = valid(ENABLED "[DNS Policy]\nDOMAIN,a.example,udp://127.0.0.1?egress=DIRECT\n");
     CHECK(!solaris_config_dns(image)->policies[0].servers.upstreams[0].egress_id);
     solaris_config_release(image);
-#if SOLARIS_HAS_SOCKS5
+#if SOLARIS_HAS_SOCKS5 && SOLARIS_HAS_GROUP_SELECT
 #define NODES "[Proxy]\nNamed=socks5,proxy.test,1080\nNumeric=socks5,127.0.0.9,1080\n" \
-              "[Proxy Group]\nMixed=select,Numeric,Named\nSafe=select,Numeric\n"
+              "[Proxy Group]\nMixed=select,Safe,Named\nSafe=select,OnlyNumeric\nOnlyNumeric=select,Numeric\n"
     invalid(DIRECT NODES "[DNS]\nupstream=udp://127.0.0.1?egress=Numeric\n", SOLARIS_ENOTSUP);
     image = valid(DIRECT NODES "[DNS]\nenabled=true\nupstream=tcp://127.0.0.1?egress=Named\n"
                                "proxy-upstream=tcp://127.0.0.2?egress=Safe,tcp://127.0.0.3?egress=Numeric,127.0.0.4\n"

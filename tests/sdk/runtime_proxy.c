@@ -390,15 +390,30 @@ int main(void)
                        (unsigned long long)group.previous_selected_id,
                        (unsigned long long)group.reason_revision, group.selection_reason);
                 quote(group.name);
+                printf(",\"kind\":");
+                quote(group.kind);
+                printf(",\"strategy\":");
+                quote(group.strategy);
                 printf(",\"members\":[");
                 for (size_t j = 0; j < group.member_count; ++j)
                 {
-                    uint64_t member;
+                    solaris_group_member_info_t member;
                     CHECK(solaris_control_snapshot_get_group_member(held_control, i, j, &member) ==
                           SOLARIS_OK);
                     if (j)
                         putchar(',');
-                    printf("%llu", (unsigned long long)member);
+                    printf("%llu", (unsigned long long)member.id);
+                }
+                printf("],\"health\":[");
+                for (size_t j = 0; j < group.member_count; ++j)
+                {
+                    solaris_group_member_info_t member;
+                    CHECK(solaris_control_snapshot_get_group_member(held_control, i, j, &member) == SOLARIS_OK);
+                    if (j)
+                        putchar(',');
+                    printf("{\"state\":%u,\"alive\":%u,\"latency_ns\":%llu,\"check_revision\":%llu}",
+                           member.health.state, member.alive, (unsigned long long)member.health.latency_ns,
+                           (unsigned long long)member.health.check_revision);
                 }
                 printf("]}");
             }

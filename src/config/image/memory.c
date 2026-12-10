@@ -98,6 +98,9 @@ void solaris_config_release(solaris_config_t *c)
         solaris_route_table_destroy(c->route_table);
         for (size_t i = 0; i < c->snapshot.node_count; ++i)
             solaris_module_config_release(c->nodes[i].module);
+        for (size_t i = 0; i < c->snapshot.group_count; ++i)
+            if (c->groups[i].config)
+                c->groups[i].module->free_config(c->groups[i].config);
         for (size_t i = 0; i < c->snapshot.listener_count; ++i)
             c->listeners[i].module->free_config(c->listeners[i].config);
         cfg_arena_clear(&c->arena);
@@ -155,6 +158,10 @@ const solaris_config_group_t *solaris_config_groups(const solaris_config_t *c, s
     if (count)
         *count = c ? c->snapshot.group_count : 0;
     return c ? c->groups : NULL;
+}
+const size_t *solaris_config_group_order(const solaris_config_t *c)
+{
+    return c ? c->group_order : NULL;
 }
 const solaris_route_table_t *solaris_config_route_table(const solaris_config_t *c)
 {

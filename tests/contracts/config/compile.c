@@ -143,7 +143,7 @@ static void basics(void) {
     invalid(DIRECT "[Proxy Group]\na = select, b\nb = select, a\n", SOLARIS_EINVAL);
     invalid(DIRECT "[Proxy Group]\na = select, DIRECT, DIRECT\n", SOLARIS_EINVAL);
     invalid(DIRECT "[Proxy Group]\na = select\n", SOLARIS_EINVAL);
-    invalid(DIRECT "[Proxy Group]\na = url-test, DIRECT\n", SOLARIS_ENOTSUP);
+    invalid(DIRECT "[Proxy Group]\na = url-test, DIRECT\n", SOLARIS_HAS_GROUP_URL_TEST ? SOLARIS_EINVAL : SOLARIS_ENOTSUP);
     invalid(DIRECT "[Proxy]\na = socks5, x, 1, network=ws\n", SOLARIS_ENOTSUP);
     invalid(DIRECT "[Proxy]\na = socks5, x, 1, password=SECRET-CREDENTIAL\n", SOLARIS_EINVAL);
     invalid(DIRECT "[Proxy]\na = socks5, x, 1, ca-pem=SECRET-CREDENTIAL\n", SOLARIS_ENOTSUP);

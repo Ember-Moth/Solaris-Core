@@ -81,8 +81,9 @@ static solaris_status_t capture(void *context, solaris_inbound_admission_t *out)
     return SOLARIS_OK;
 }
 static solaris_status_t acquire(void *context, solaris_executor_t *owner, uint64_t target,
-                                solaris_dial_plan_t *out, uint32_t *capabilities)
+                                const solaris_flow_metadata_t *flow, solaris_dial_plan_t *out, uint32_t *capabilities)
 {
+    (void)flow;
     fixture_t *test = context;
     CHECK(owner == test->owner && (target == SOLARIS_NETWORK_TCP || target == SOLARIS_NETWORK_UDP));
     if (test->mode == 3)

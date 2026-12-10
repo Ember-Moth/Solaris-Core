@@ -270,82 +270,160 @@ static void node_compile(cfg_context_t *c, cfg_node_t *map, size_t index) {
             cfg_fail(c, server, path, SOLARIS_ENOMEM, "configuration memory budget exhausted");
     }
 }
-static void groups_compile(cfg_context_t *c, cfg_node_t *groups) {
-    if (groups && !null_value(groups) && groups->kind != CFG_SEQUENCE) {
-        cfg_fail(c, groups, "Proxy Group", SOLARIS_EINVAL, "expected a sequence");
+/* Explicit DFS frames keep compile stack use independent of DAG depth. */
+static void group_order(cfg_context_t *c, cfg_node_t **records) {
+    solaris_config_t *image = c->image;
+    size_t count = image->snapshot.group_count;
+    if (!count)
+        return;
+    typedef struct group_frame { size_t index, next; } group_frame_t;
+    group_frame_t *stack = cfg_alloc(&c->ast, count * sizeof(*stack));
+    uint8_t *state = cfg_alloc(&c->ast, count);
+    image->group_order = cfg_alloc(&image->arena, count * sizeof(*image->group_order));
+    if (!stack || !state || !image->group_order) {
+        cfg_fail(c, NULL, "Proxy Group", SOLARIS_ENOMEM, "configuration memory budget exhausted");
         return;
     }
-    size_t count = groups && groups->kind == CFG_SEQUENCE ? groups->count : 0;
-    c->image->groups = cfg_alloc(&c->image->arena, (count + 1) * sizeof(*c->image->groups));
-    if (!c->image->groups) {
+    size_t finished = 0;
+    for (size_t root = 0; root < count; ++root) {
+        if (state[root])
+            continue;
+        size_t depth = 1;
+        stack[0] = (group_frame_t){root, 0};
+        state[root] = 1;
+        while (depth) {
+            group_frame_t *top = &stack[depth - 1];
+            solaris_config_group_t *group = &image->groups[top->index];
+            if (top->next == group->member_count) {
+                image->group_order[finished++] = top->index;
+                state[top->index] = 2;
+                --depth;
+                continue;
+            }
+            size_t member = top->next;
+            size_t child = group->member_groups[member];
+            if (child == SIZE_MAX) {
+                group->server_lookup |= solaris_config_dns_egress_lookup(image, group->members[member]);
+            } else if (state[child] == 1) {
+                cfg_fail(c, records[top->index], "Proxy Group", SOLARIS_EINVAL, "cyclic group reference");
+                return;
+            } else if (!state[child]) {
+                state[child] = 1;
+                stack[depth++] = (group_frame_t){child, 0};
+                continue;
+            } else {
+                group->server_lookup |= image->groups[child].server_lookup;
+            }
+            ++top->next;
+        }
+    }
+}
+static void groups_compile(cfg_context_t *c, cfg_node_t *groups) {
+    solaris_config_t *image = c->image;
+    size_t count = groups ? groups->count : 0;
+    image->groups = cfg_alloc(&image->arena, (count + 1) * sizeof(*image->groups));
+    cfg_node_t **records = cfg_alloc(&c->ast, (count + 1) * sizeof(*records));
+    if (!image->groups || !records) {
         cfg_fail(c, groups, "Proxy Group", SOLARIS_ENOMEM, "configuration memory budget exhausted");
         return;
     }
+    /* Register every name before resolving edges, including forward references. */
     size_t index = 0;
-    for (cfg_node_t *map = groups && groups->kind == CFG_SEQUENCE ? groups->children : NULL; map;
-         map = map->next, ++index) {
+    for (cfg_node_t *map = groups ? groups->children : NULL; map; map = map->next, ++index) {
         char path[256];
         (void)snprintf(path, sizeof(path), "Proxy Group[%zu]", index);
-        const char *allowed[] = {"name", "type", "members"};
-        fields_check(c, map, path, allowed, 3);
-        const char *name = text_field(c, map, "name", path, 1, 127, 0),
-                   *type = text_field(c, map, "type", path, 1, 31, 0);
-        if (!name || !type)
+        const char *name = text_field(c, map, "name", path, 1, 127, 0);
+        const char *type = text_field(c, map, "type", path, 1, 31, 0);
+        if (!name || !type || !register_name(c, get(map, "name"), path, name, identity(name)))
             continue;
-        if (strcmp(type, "select")) {
-            cfg_fail(c, get(map, "type"), path, SOLARIS_ENOTSUP, "only flat select groups are implemented");
+        const solaris_group_module_t *module = solaris_group_module_find(type);
+        if (!module)
+            cfg_fail(c, get(map, "type"), path, SOLARIS_ENOTSUP, "unknown or disabled in this build");
+        records[image->snapshot.group_count] = map;
+        image->groups[image->snapshot.group_count++] =
+            (solaris_config_group_t){.id = identity(name), .name = name, .module = module};
+    }
+    const solaris_group_module_t *manual = solaris_group_module_manual();
+    if (manual) {
+        uint64_t id = identity("GLOBAL");
+        for (size_t i = 0; i < image->snapshot.node_count; ++i)
+            if (image->nodes[i].id == id)
+                cfg_fail(c, NULL, "GLOBAL", SOLARIS_EINVAL, "stable identity collision");
+        for (size_t i = 0; i < image->snapshot.group_count; ++i)
+            if (image->groups[i].id == id)
+                cfg_fail(c, NULL, "GLOBAL", SOLARIS_EINVAL, "stable identity collision");
+        image->groups[image->snapshot.group_count++] =
+            (solaris_config_group_t){.id = id, .name = "GLOBAL", .module = manual};
+        image->global_target = id;
+    } else if (image->snapshot.mode == SOLARIS_MODE_GLOBAL) {
+        cfg_fail(c, groups, "General.mode", SOLARIS_ENOTSUP, "global mode is disabled in this build");
+    }
+    for (size_t i = 0; i < image->snapshot.group_count; ++i) {
+        solaris_config_group_t *group = &image->groups[i];
+        cfg_node_t *map = records[i], *members = get(map, "members");
+        char path[256];
+        if (map)
+            (void)snprintf(path, sizeof(path), "Proxy Group[%zu]", i);
+        else
+            (void)snprintf(path, sizeof(path), "GLOBAL");
+        size_t length = map ? (members ? members->count : 0) : image->snapshot.node_count;
+        if (!length) {
+            cfg_fail(c, map, path, SOLARIS_EINVAL, "group requires at least one member");
             continue;
         }
-        uint64_t id = identity(name);
-        if (!register_name(c, get(map, "name"), path, name, id))
-            continue;
-        cfg_node_t *members = get(map, "members");
-        if (!members || members->kind != CFG_SEQUENCE || !members->count) {
-            cfg_fail(c, members ? members : map, path, SOLARIS_EINVAL, "select requires a nonempty node sequence");
-            continue;
-        }
-        uint64_t *ids = cfg_alloc(&c->image->arena, members->count * sizeof(*ids));
-        if (!ids) {
-            cfg_fail(c, members, path, SOLARIS_ENOMEM, "configuration memory budget exhausted");
+        uint64_t *ids = cfg_alloc(&image->arena, length * sizeof(*ids));
+        size_t *edges = cfg_alloc(&image->arena, length * sizeof(*edges));
+        if (!ids || !edges) {
+            cfg_fail(c, map, path, SOLARIS_ENOMEM, "configuration memory budget exhausted");
             return;
         }
-        size_t mi = 0;
-        for (cfg_node_t *member = members->children; member; member = member->next, ++mi) {
+        cfg_node_t *member = members ? members->children : NULL;
+        for (size_t j = 0; j < length; ++j) {
+            edges[j] = SIZE_MAX;
+            if (!map) {
+                ids[j] = image->nodes[j].id;
+                continue;
+            }
             char full[256];
-            (void)snprintf(full, sizeof(full), "Proxy Group[%zu].members[%zu]", index, mi);
-            const char *ref = string_value(c, member, full, 127, 0);
-            ids[mi] = ref ? target(c, ref, 0) : 0;
-            if (ref && !ids[mi])
-                cfg_fail(c, member, full, SOLARIS_EINVAL, "unknown node or unsupported nested group reference");
-            for (size_t j = 0; j < mi; ++j)
-                if (ids[mi] && ids[j] == ids[mi])
-                    cfg_fail(c, member, full, SOLARIS_EINVAL, "duplicate group member");
+            (void)snprintf(full, sizeof(full), "Proxy Group[%zu].members[%zu]", i, j);
+            const char *ref = member->scalar;
+            ids[j] = member->length && member->length <= 127 ? target(c, ref, 1) : 0;
+            if (!ids[j])
+                cfg_fail(c, member, full, SOLARIS_EINVAL, "unknown or invalid group member");
+            else {
+                for (size_t k = 0; k < j; ++k)
+                    if (ids[k] == ids[j])
+                        cfg_fail(c, member, full, SOLARIS_EINVAL, "duplicate group member");
+                for (size_t k = 0; k < image->snapshot.group_count; ++k)
+                    if (image->groups[k].id == ids[j]) {
+                        edges[j] = k;
+                        break;
+                    }
+            }
+            member = member->next;
         }
-        solaris_config_group_t *g = &c->image->groups[c->image->snapshot.group_count++];
-        *g = (solaris_config_group_t){
-            .id = id, .name = name, .members = ids, .member_count = members->count, .selected_id = ids[0]};
+        group->members = ids;
+        group->member_groups = edges;
+        group->member_count = length;
+        if (!group->module)
+            continue;
+        const char *const common[] = {"name", "type", "members"};
+        solaris_config_view_t view = {.kind = SOLARIS_CONFIG_MAP};
+        if (map && !module_view(c, map, path, common, sizeof(common) / sizeof(*common), &view))
+            return;
+        cfg_sink_t state;
+        solaris_config_sink_t sink = cfg_sink(c, &state, path, view.line, view.column);
+        solaris_status_t rc = group->module->compile(&view, c->budget, &group->config, &sink);
+        if (rc != SOLARIS_OK) {
+            if (!state.reported)
+                cfg_fail(c, map, path, rc, "group configuration compilation failed");
+        } else if (!(group->module->needs & SOLARIS_GROUP_FLOW)) {
+            solaris_group_input_t input = {.members = ids, .count = length, .current = SIZE_MAX};
+            group->selected_id = ids[group->module->choose(group->config, &input)];
+        }
     }
-    uint64_t *all = cfg_alloc(&c->image->arena, c->image->snapshot.node_count * sizeof(*all));
-    if (!all) {
-        cfg_fail(c, NULL, "GLOBAL", SOLARIS_ENOMEM, "configuration memory budget exhausted");
-        return;
-    }
-    for (size_t i = 0; i < c->image->snapshot.node_count; ++i)
-        all[i] = c->image->nodes[i].id;
-    uint64_t id = identity("GLOBAL");
-    for (size_t i = 0; i < c->image->snapshot.node_count; ++i)
-        if (c->image->nodes[i].id == id)
-            cfg_fail(c, NULL, "GLOBAL", SOLARIS_EINVAL, "stable identity collision");
-    for (size_t i = 0; i < c->image->snapshot.group_count; ++i)
-        if (c->image->groups[i].id == id)
-            cfg_fail(c, NULL, "GLOBAL", SOLARIS_EINVAL, "stable identity collision");
-    c->image->groups[c->image->snapshot.group_count++] =
-        (solaris_config_group_t){.id = id,
-                                 .name = "GLOBAL",
-                                 .members = all,
-                                 .member_count = c->image->snapshot.node_count,
-                                 .selected_id = all[0]};
-    c->image->global_target = id;
+    if (!c->errors)
+        group_order(c, records);
 }
 static void rules_compile(cfg_context_t *c, cfg_node_t *rules, cfg_node_t *general) {
     if (!rules || !rules->count) {

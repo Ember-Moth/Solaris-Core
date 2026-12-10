@@ -71,8 +71,10 @@ static void lease_release(void *context)
 }
 /* 7: plain egress; 8: egress whose leaf would resolve its own server name;
  * 9: a retired generation. */
-static solaris_status_t egress_acquire(void *context, solaris_executor_t *owner, uint64_t id, solaris_dns_egress_lease_t *out)
+static solaris_status_t egress_acquire(void *context, solaris_executor_t *owner, uint64_t id,
+                                       const solaris_address_t *destination, solaris_dns_egress_lease_t *out)
 {
+    (void)destination;
     environment_t *e = context; CHECK(solaris_executor_is_owner(owner) && owner == e->owner);
     memset(out, 0, sizeof(*out));
     if (id == 9u) return SOLARIS_ECLOSED;

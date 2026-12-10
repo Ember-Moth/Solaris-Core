@@ -188,13 +188,15 @@ static cfg_node_t *record(cfg_context_t *c, cfg_node_t *name, span_t s, const ch
     size_t pos = 0;
     int leading = 1;
     cfg_node_t *members = group ? node(c, CFG_SEQUENCE, s) : NULL;
+    if (group)
+        pair(c, out, literal(c, "members", s), members, section);
     while (end < s.size && !c->errors) {
         s = slice(s, end + 1, s.size - end - 1);
         end = delimiter(s, ',');
         span_t token = slice(s, 0, end);
-        if (group)
+        if (group && leading && delimiter(token, '=') == token.size)
             append(members, scalar(c, token, section));
-        else if (leading && pos < 2 && delimiter(token, '=') == token.size) {
+        else if (!group && leading && pos < 2 && delimiter(token, '=') == token.size) {
             cfg_node_t *value = scalar(c, token, section);
             pair(c, out, literal(c, positionals[pos++], token), value, section);
         } else {
@@ -202,8 +204,6 @@ static cfg_node_t *record(cfg_context_t *c, cfg_node_t *name, span_t s, const ch
             parameter(c, out, token, section, listener);
         }
     }
-    if (group)
-        pair(c, out, literal(c, "members", s), members, section);
     return out;
 }
 static int utf8(cfg_context_t *c, span_t s) {

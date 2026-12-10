@@ -169,7 +169,8 @@ static void resolve_target(solaris_route_job_t *job)
 static solaris_status_t acquire(solaris_route_job_t *job, uint64_t target, uint64_t rule_index, int *skip_udp)
 {
     solaris_dial_plan_t plan = {0}; uint32_t capabilities = 0;
-    solaris_status_t rc = job->options.acquire(job->options.context, job->scope.owner, target, &plan, &capabilities);
+    solaris_status_t rc = job->options.acquire(job->options.context, job->scope.owner, target, &job->result.metadata,
+                                                &plan, &capabilities);
     if (rc != SOLARIS_OK || job->settled) { release_plan(&plan); return rc; }
     if (!plan.outbound || !plan.release || !plan.node_id || plan.outbound->owner != job->scope.owner) {
         release_plan(&plan); return SOLARIS_EINVAL;

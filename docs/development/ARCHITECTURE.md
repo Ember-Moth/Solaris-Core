@@ -87,6 +87,16 @@ DNS upstream 传输（udp/tcp/tls/https）与 outbound 一样以清单描述符�
 - 实例 ops 仅处理已接纳 stream、datagram、`retire` 和 `close`。核心从当前 publication 捕获 admission lease（UDP 同时保活物理回复端点）；模块可保留 lease 供旧流排空。`retire` 禁止新接纳、保留已有工作，`close` 取消并排空，owner scope 是最终析构屏障。
 - `transports = 0` 的入站（如 TUN）持有独立的 owner scope，不分配 socket slot。prepare 按 listener ID 注入宿主 packet attachment；模块从当前 publication 捕获不可变的 admission，和 socket 入站共用异步 route job。物理包源与配置代际分离，规则或控制视图变化不会替换相同的包源。DNS wire handler 接受两类入站的 TCP stream/UDP 请求，并使用其 admission 持有的 DNS binding 与 view。
 
+### 策略组模块契约
+
+`src/contracts/policy/group.h` 定义 5 成员 `solaris_group_module_t`：`name`、`needs`、`compile`、`choose`、`free_config`。
+`modules/builtin.json` 的 `group_descriptors` 生成静态查找表，`select`、`url-test`、`fallback`、`load-balance` 可分别裁剪。通用编译器只登记组名、解析节点/组引用并用迭代 DFS 拒绝环；配置 image 持有模块编译结果及子组优先的 DAG 顺序。模块负责字段、缺省值和校验，`choose` 是输入成员与状态、输出成员索引的纯函数，不访问 I/O 或可变全局状态。
+
+- `MANUAL` 接受宿主手动选择；`HEALTH` 声明主动探测及其配置；`FLOW` 在接纳时选择，消费固定的 alive mask、原始目的/源地址和 owner 内递增序号。核心不按组类型名派发。
+- engine 只有一个健康服务：控制 owner 持有 timer、每个活跃代际的探测表及发布权；worker 0 通过叶节点自己的 outbound 执行 HTTP(S) probe。prepare 建立预算内的 `(叶节点, URL)` 去重表，不发起探测；commit 后启用，reload 与 stop 取消旧任务。提交以宿主网络快照的 `network_revision` 判定失效：相同代际保留相同探测键的观测，不同代际发布 UNKNOWN 并立即重新探测。探测 scope、plan 和代际引用保活至关闭屏障完成。
+- 健康快照与选择视图分开，均不可变；控制 owner 按 DAG 顺序重算，经同一个配置/控制视图 CAS 发布。健康或时延可以更新而不改变选择 revision；只有非 FLOW 成员或 FLOW alive 集合实际改变才推进它。手动选择与其影响的自动选择一起发布。
+- 新 TCP 接纳/UDP association 固定配置和选择视图，沿 DAG 至多走组数个步骤解析到叶节点，持有对应 plan；存量流不重新选择。FLOW 没有全局选中节点，UDP 的 key 使用首个有效目的。节点健康、连接握手、选择原因独立报告。
+
 ### 路由规则模块契约与语义契约
 
 路由规则采用 5 成员窄描述符 `solaris_rule_module_t`（`src/contracts/policy/rule.h`），通过 `modules/builtin.json` 的 `rule_descriptors` 静态注册并可单独裁剪：
@@ -218,7 +228,8 @@ src/config/view/                    类型化配置视图与诊断
 src/config/outbound/                dialer/proxy 共用配置
 src/policy/route/                   合并路由索引、builder 与通用异步 route job
 src/policy/rule/{domain,cidr,port,network,ruleset}/  独立可裁剪路由规则模块
-src/policy/select/                  平面 select 策略组与控制视图
+src/policy/group/                   策略组描述符、配置与纯选择器
+src/runtime/config/health.c         engine 健康调度、不可变结果与控制视图发布
 src/flow/udp/                       association、mapping、reply endpoint
 src/dns/system/                     异步系统 resolver
 src/codec/address/                  共享地址线格式

@@ -189,7 +189,7 @@ static void check_plan(void *context, solaris_status_t status)
     CHECK(status == SOLARIS_OK);
     solaris_dial_plan_t plan;
     uint32_t caps;
-    CHECK(solaris_config_admission_acquire_plan(check->view, check->owner, check->target, &plan, &caps) == SOLARIS_OK);
+    CHECK(solaris_config_admission_acquire_plan(check->view, check->owner, check->target, NULL, &plan, &caps) == SOLARIS_OK);
     CHECK(plan.node_id == check->expected && plan.selection_revision == check->revision &&
           (caps & SOLARIS_OUTBOUND_STREAM));
     CHECK(solaris_dial_plan_release(&plan) == SOLARIS_OK);
@@ -229,9 +229,9 @@ static void read_snapshots(void *context)
             CHECK(g.reason_revision <= info.selection_revision);
             int found = 0;
             for (size_t j = 0; j < g.member_count; ++j) {
-                uint64_t id;
-                CHECK(solaris_control_snapshot_get_group_member(s, i, j, &id) == SOLARIS_OK);
-                found |= id == g.selected_id;
+                solaris_group_member_info_t member;
+                CHECK(solaris_control_snapshot_get_group_member(s, i, j, &member) == SOLARIS_OK);
+                found |= member.id == g.selected_id;
             }
             CHECK(found);
         }
@@ -265,6 +265,7 @@ int main(void)
     "\"b\" = reject\n"
     "\n"
     "[Proxy Group]\n"
+    "Top = select, Choice\n"
     "\"Choice\" = select, \"a\", \"b\", \"DIRECT\"\n"
     "\n"
     "[Rule]\n"
@@ -273,8 +274,8 @@ int main(void)
     solaris_control_info_t initial;
     solaris_control_snapshot_t *old = snapshot(&f, &initial);
     uint64_t a = node(old, "a"), b = node(old, "b"), direct = node(old, "DIRECT"), choice = group(old, "Choice").id,
-             global = group(old, "GLOBAL").id;
-    CHECK(initial.config_revision == revision && group(old, "Choice").selection_reason == SOLARIS_SELECTION_INITIAL);
+             global = group(old, "GLOBAL").id, top = group(old, "Top").id;
+    CHECK(initial.config_revision == revision && group(old, "Choice").selection_reason == SOLARIS_SELECTION_CONFIG);
     CHECK(set_mode(&f, revision, SOLARIS_MODE_RULE, SOLARIS_OK) == initial.selection_revision);
     CHECK(select_node(&f, revision, global, direct, SOLARIS_OK) == initial.selection_revision);
     queued_cancel(&f, revision, initial.selection_revision);
@@ -289,6 +290,8 @@ int main(void)
     solaris_control_info_t latest_info;
     CHECK(solaris_config_admission_get_state(latest, &latest_info) == SOLARIS_OK &&
           latest_info.mode == SOLARIS_MODE_GLOBAL);
+    verify_admission(&f, old_view, top, a, initial.selection_revision);
+    verify_admission(&f, latest, top, b, latest_info.selection_revision);
     verify_admission(&f, latest, global, b, latest_info.selection_revision);
     solaris_config_admission_release(latest);
     uint64_t rejected = 99;
@@ -317,7 +320,7 @@ int main(void)
     solaris_control_snapshot_t *s = snapshot(&f, &info);
     solaris_group_info_t selected = group(s, "Choice");
     CHECK(info.mode == SOLARIS_MODE_RULE && selected.selected_id == a &&
-          selected.selection_reason == SOLARIS_SELECTION_RELOAD_PRESERVED);
+          selected.selection_reason == SOLARIS_SELECTION_CONFIG);
     solaris_control_snapshot_release(s);
     const char *third = "[General]\n"
     "config-version = 1\n"
@@ -336,8 +339,8 @@ int main(void)
     s = snapshot(&f, &info);
     selected = group(s, "Choice");
     CHECK(selected.selected_id == b && selected.previous_selected_id == a &&
-          selected.selection_reason == SOLARIS_SELECTION_MEMBER_REMOVED);
-    CHECK(group(s, "Added").selection_reason == SOLARIS_SELECTION_GROUP_ADDED && info.mode == SOLARIS_MODE_RULE);
+          selected.selection_reason == SOLARIS_SELECTION_CONFIG);
+    CHECK(group(s, "Added").selection_reason == SOLARIS_SELECTION_CONFIG && info.mode == SOLARIS_MODE_RULE);
     solaris_control_snapshot_release(s);
     verify_admission(&f, old_view, choice, a, initial.selection_revision);
     solaris_config_admission_release(old_view);

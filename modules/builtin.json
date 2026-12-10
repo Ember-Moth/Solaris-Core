@@ -423,18 +423,42 @@
       ]
     },
     {
-      "name": "select_policy",
-      "sources": [
-        "src/policy/select/control.c",
-        "src/policy/select/group.c"
-      ],
-      "dependencies": [
-        "libuv"
-      ],
-      "requires": [
-        "registry",
-        "flow_plan"
-      ]
+      "name": "group_health",
+      "option": "SOLARIS_ENABLE_GROUP_HEALTH",
+      "sources": ["src/policy/group/health_config.c", "src/runtime/config/health.c"],
+      "dependencies": [],
+      "requires": ["http_probe"]
+    },
+    {
+      "name": "group_select",
+      "option": "SOLARIS_ENABLE_GROUP_SELECT",
+      "group_descriptors": ["solaris_group_select"],
+      "sources": ["src/policy/group/select.c"],
+      "dependencies": []
+    },
+    {
+      "name": "group_url_test",
+      "option": "SOLARIS_ENABLE_GROUP_URL_TEST",
+      "group_descriptors": ["solaris_group_url_test"],
+      "prune_without": ["group_health"],
+      "sources": ["src/policy/group/url_test.c"],
+      "dependencies": []
+    },
+    {
+      "name": "group_fallback",
+      "option": "SOLARIS_ENABLE_GROUP_FALLBACK",
+      "group_descriptors": ["solaris_group_fallback"],
+      "prune_without": ["group_health"],
+      "sources": ["src/policy/group/fallback.c"],
+      "dependencies": []
+    },
+    {
+      "name": "group_load_balance",
+      "option": "SOLARIS_ENABLE_GROUP_LOAD_BALANCE",
+      "group_descriptors": ["solaris_group_load_balance"],
+      "prune_without": ["group_health"],
+      "sources": ["src/policy/group/load_balance.c"],
+      "dependencies": []
     },
     {
       "name": "connection_observation",
@@ -460,8 +484,7 @@
       ],
       "dependencies": [],
       "requires": [
-        "connection_observation",
-        "select_policy"
+        "connection_observation"
       ]
     },
     {
@@ -743,6 +766,7 @@
     "solaris_config_get_listener",
     "solaris_engine_set_mode",
     "solaris_engine_select",
+    "solaris_engine_check_now",
     "solaris_engine_get_control_snapshot",
     "solaris_control_snapshot_retain",
     "solaris_control_snapshot_release",

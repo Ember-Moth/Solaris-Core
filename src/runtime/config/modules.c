@@ -75,10 +75,17 @@ solaris_status_t solaris_config_module_set_create(solaris_budget_t *budget, sola
         if (!needs_trust && (nodes[i].requirements & SOLARIS_MODULE_REQUIRES_TRUST))
             needs_trust = &nodes[i];
     }
+    const solaris_config_group_t *groups = solaris_config_groups(image, &count);
+    int probe_trust = 0;
+    for (size_t i = 0; i < count; ++i)
+        if ((groups[i].module->needs & SOLARIS_GROUP_HEALTH) && groups[i].config->tls)
+            probe_trust = 1;
     struct solaris_tls_context *trust = NULL;
-    if (needs_trust) {
+    if (needs_trust || probe_trust) {
         char message[SOLARIS_ERROR_MESSAGE_CAPACITY];
         if (!trust_length) {
+            if (!needs_trust)
+                return solaris_error_set(error, SOLARIS_EINVAL, 0, "HTTPS health probes require a host TLS trust bundle");
             (void)snprintf(message, sizeof(message), "node %.63s at %u:%u: host TLS trust bundle is required",
                            needs_trust->name, needs_trust->line, needs_trust->column);
             return solaris_error_set(error, SOLARIS_EINVAL, 0, message);

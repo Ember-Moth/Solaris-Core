@@ -537,7 +537,19 @@ static void tls_sets(solaris_budget_t *budget, allocations_t *a)
 #endif
     solaris_config_module_set_release(set);
     solaris_config_release(image);
-    /* No node needs trust: host PEM is ignored and no trust object exists. */
+#if SOLARIS_HAS_GROUP_URL_TEST
+    /* HTTPS checks require trust even without any TLS outbound. */
+    image = config("[General]\nconfig-version=1\nmode=direct\n"
+                   "[Proxy Group]\nHealth=url-test,DIRECT,url=https://example.test/\n");
+    CHECK(solaris_config_module_set_create(budget, image, NULL, 0, &set, &error) == SOLARIS_EINVAL && !set &&
+          strstr(error.message, "HTTPS health probes"));
+    atomic_store(&a->calls, 0);
+    CHECK(solaris_config_module_set_create(budget, image, trust_pem, sizeof(trust_pem) - 1, &set, &error) == SOLARIS_OK);
+    CHECK(atomic_load(&a->calls) == one && solaris_config_module_set_trust(set));
+    solaris_config_module_set_release(set);
+    solaris_config_release(image);
+#endif
+    /* No node or group needs trust: host PEM is ignored. */
     image = config("[General]\nconfig-version = 1\nmode = direct\n");
     CHECK(solaris_config_module_set_create(budget, image, "unused", 6, &set, &error) == SOLARIS_OK);
     CHECK(!solaris_config_module_set_trust(set));

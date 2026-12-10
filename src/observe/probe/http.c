@@ -12,12 +12,11 @@ struct solaris_http_probe {
     solaris_dial_plan_t plan;
     solaris_buffer_t *request;
     solaris_tls_context_t *trust;
-    solaris_select_control_t *health;
     solaris_http_probe_target_t target;
     solaris_http_probe_result_t result;
     solaris_http_probe_fn done;
     void *context;
-    uint64_t deadline_ns, token;
+    uint64_t deadline_ns;
     uint8_t header[SOLARIS_HTTP_PROBE_HEADER_LIMIT];
     size_t header_length;
     unsigned int informational;
@@ -44,13 +43,6 @@ static void destroyed(void *context)
 {
     solaris_http_probe_t *probe = context; assert(probe->stream == NULL && probe->deadline == NULL && !probe->write_pending);
     if (probe->plan.outbound != NULL) { solaris_status_t rc = solaris_dial_plan_release(&probe->plan); assert(rc == SOLARIS_OK); (void)rc; }
-    if (probe->token != 0u) {
-        solaris_status_t health = probe->result.status;
-        if (!probe->accepted || health == SOLARIS_ECLOSED || health == SOLARIS_ENOMEM || health == SOLARIS_EAGAIN) health = SOLARIS_ECANCELLED;
-        (void)solaris_select_probe_finish(probe->health, probe->result.node_id, probe->token, health,
-            probe->result.completed_ns, probe->result.duration_ns);
-    }
-    solaris_select_control_release(probe->health);
 #if SOLARIS_HAS_TLS
     solaris_tls_context_release(probe->trust);
 #endif
@@ -159,7 +151,7 @@ solaris_status_t solaris_http_probe_start(solaris_executor_t *owner, solaris_dia
     if (rc == SOLARIS_OK && options->deadline_ns && now >= options->deadline_ns) rc = SOLARIS_ETIMEDOUT;
     if (rc != SOLARIS_OK) { solaris_buffer_release(probe->request); solaris_memory_free(probe); return rc; }
     probe->result = (solaris_http_probe_result_t){.node_id = source->node_id, .selection_revision = source->selection_revision, .started_ns = now};
-    probe->deadline_ns = options->deadline_ns ? options->deadline_ns : now + duration; probe->health = options->health; solaris_select_control_retain(probe->health);
+    probe->deadline_ns = options->deadline_ns ? options->deadline_ns : now + duration;
 #if SOLARIS_HAS_TLS
     if (probe->target.tls) { probe->trust = options->trust; solaris_tls_context_retain(probe->trust); }
 #endif
@@ -174,10 +166,6 @@ solaris_status_t solaris_http_probe_start(solaris_executor_t *owner, solaris_dia
     uint64_t delay_ms = remaining / UINT64_C(1000000) + (remaining % UINT64_C(1000000) != 0);
     rc = solaris_deadline_start(owner, delay_ms, deadline, probe, &probe->deadline);
     if (rc != SOLARIS_OK) { solaris_scope_release(&probe->scope); settle(probe, rc); return rc; }
-    if (probe->health != NULL) {
-        rc = solaris_select_probe_begin(probe->health, source->node_id, &probe->token);
-        if (rc != SOLARIS_OK) { settle(probe, rc); return rc; }
-    }
     if (options->tracker != NULL) {
         solaris_observe_options_t observe = {.kind = SOLARIS_FLOW_STREAM, .purpose = SOLARIS_FLOW_PROBE,
             .target = probe->target.address, .dial_target = probe->target.address,

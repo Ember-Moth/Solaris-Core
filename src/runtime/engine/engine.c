@@ -819,7 +819,7 @@ solaris_status_t solaris_runtime_request_submit(solaris_engine_t *engine, const 
     if (id)
         *id = 0;
     if (!request || !request->start || request->operation < SOLARIS_OPERATION_CONFIG_PREPARE ||
-        request->operation > SOLARIS_OPERATION_PROBE ||
+        request->operation > SOLARIS_OPERATION_CHECK_NOW ||
         (request->requires_running != 0 && request->requires_running != 1))
         return solaris_error_set(error, SOLARIS_EINVAL, 0, NULL);
     return submit(engine, request->operation, request, id, error);

@@ -99,8 +99,10 @@ static void release_plan(void *context)
 static void retain_context(void *context) { captured_t *c = context; CHECK(solaris_executor_is_owner(c->fixture->owner)); c->references++; }
 static void release_context(void *context)
 { captured_t *c = context; CHECK(c->references && solaris_executor_is_owner(c->fixture->owner)); if (--c->references == 0) CHECK(!c->pending); }
-static solaris_status_t acquire(void *context, solaris_executor_t *owner, uint64_t target, solaris_dial_plan_t *plan, uint32_t *caps)
+static solaris_status_t acquire(void *context, solaris_executor_t *owner, uint64_t target,
+                                const solaris_flow_metadata_t *flow, solaris_dial_plan_t *plan, uint32_t *caps)
 {
+    (void)flow;
     captured_t *c = context; CHECK(owner == c->fixture->owner && target == 99u);
     c->acquires++; c->plans++; *caps = capabilities(NULL);
     *plan = (solaris_dial_plan_t){.outbound = &c->fixture->outbound, .context = c, .release = release_plan, .node_id = c->revision}; return SOLARIS_OK;

@@ -22,12 +22,8 @@ int solaris_config_dns_egress_lookup(const solaris_config_t *image, uint64_t egr
     if (!image || !egress_id)
         return 0;
     for (size_t i = 0; i < image->snapshot.group_count; ++i)
-        if (image->groups[i].id == egress_id) {
-            for (size_t j = 0; j < image->groups[i].member_count; ++j)
-                if (node_server_lookup(find_node(image, image->groups[i].members[j])))
-                    return 1;
-            return 0;
-        }
+        if (image->groups[i].id == egress_id)
+            return image->groups[i].server_lookup;
     return node_server_lookup(find_node(image, egress_id));
 }
 static uint64_t egress_target(cfg_context_t *c, const char *name) {

@@ -15,16 +15,26 @@ extern "C"
     } solaris_control_info_t;
     enum
     {
-        SOLARIS_SELECTION_INITIAL = 1,
-        SOLARIS_SELECTION_USER = 2,
-        SOLARIS_SELECTION_RELOAD_PRESERVED = 3,
-        SOLARIS_SELECTION_MEMBER_REMOVED = 4,
-        SOLARIS_SELECTION_GROUP_ADDED = 5
+        SOLARIS_SELECTION_CONFIG = 1,
+        SOLARIS_SELECTION_MANUAL = 2,
+        SOLARIS_SELECTION_HEALTH = 3
     };
+    enum { SOLARIS_HEALTH_UNKNOWN, SOLARIS_HEALTH_PASS, SOLARIS_HEALTH_FAIL };
+    typedef struct solaris_group_health
+    {
+        uint64_t latency_ns, check_revision;
+        uint32_t state;
+    } solaris_group_health_t;
+    typedef struct solaris_group_member_info
+    {
+        uint64_t id; /* Leaf node or policy group. */
+        solaris_group_health_t health;
+        uint32_t alive; /* For a FLOW group: UNKNOWN and PASS are usable. */
+    } solaris_group_member_info_t;
     typedef struct solaris_group_info
     {
         uint64_t id, selected_id, previous_selected_id, reason_revision;
-        char name[128];
+        char name[128], kind[32], strategy[32]; /* FLOW: selected IDs zero; otherwise strategy empty. */
         size_t member_count;
         uint32_t selection_reason;
     } solaris_group_info_t;
@@ -53,9 +63,25 @@ extern "C"
                                                          uint64_t *operation_id, solaris_error_t *error);
     SOLARIS_API solaris_status_t solaris_engine_select(solaris_engine_t *engine,
                                                        uint64_t expected_config_revision, uint64_t group_id,
-                                                       uint64_t node_id, solaris_control_callback_t callback,
+                                                       uint64_t member_id, solaris_control_callback_t callback,
                                                        void *context, uint64_t *operation_id,
                                                        solaris_error_t *error);
+
+    typedef struct solaris_health_check_result
+    {
+        uint64_t config_revision, target_id;
+        size_t passed, failed;
+    } solaris_health_check_result_t;
+    typedef void (*solaris_health_check_callback_t)(void *context, solaris_status_t status,
+                                                  const solaris_health_check_result_t *result);
+    /* Asynchronously refresh the scheduled checks for a node or the leaves of
+     * a group. Reuses in-flight checks. Cancelling only removes this waiter;
+     * periodic/shared checks continue. A target with no configured checks
+     * returns ENOTSUP through completion. Probe failure contributes to failed,
+     * rather than failing the operation. Callback may be NULL. */
+    SOLARIS_API solaris_status_t solaris_engine_check_now(solaris_engine_t *engine,
+        uint64_t expected_config_revision, uint64_t target_id, solaris_health_check_callback_t callback,
+        void *context, uint64_t *operation_id, solaris_error_t *error);
 
     /* One coherent, owned copy of configuration and control metadata. No live
      * worker pointers or credentials. Remains usable after engine destruction. */
@@ -73,7 +99,7 @@ extern "C"
         const solaris_control_snapshot_t *snapshot, size_t index, solaris_group_info_t *out);
     SOLARIS_API solaris_status_t
     solaris_control_snapshot_get_group_member(const solaris_control_snapshot_t *snapshot, size_t group_index,
-                                              size_t member_index, uint64_t *node_id);
+                                              size_t member_index, solaris_group_member_info_t *out);
 #ifdef __cplusplus
 }
 #endif

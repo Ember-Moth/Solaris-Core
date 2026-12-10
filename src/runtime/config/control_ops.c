@@ -8,20 +8,37 @@ solaris_status_t solaris_engine_get_control_snapshot(solaris_engine_t *engine, s
     if (!out)
         return solaris_error_set(error, SOLARIS_EINVAL, 0, NULL);
     *out = NULL;
-    solaris_config_admission_t *admission;
-    solaris_status_t rc = solaris_config_admission_acquire(engine, 0, &admission);
-    if (rc != SOLARIS_OK)
-        return solaris_error_set(error, rc, 0, NULL);
-    solaris_config_bundle_t *bundle = admission->bundle;
-    rc = solaris_control_snapshot_copy(solaris_config_module_set_image(bundle->set), admission->control,
-                                       bundle->revision, bundle->runtime_generation, out);
-    solaris_config_admission_release(admission);
+    solaris_config_manager_t *manager = solaris_config_manager_find(engine);
+    if (!manager)
+        return solaris_error_set(error, engine ? SOLARIS_ECLOSED : SOLARIS_EINVAL, 0, NULL);
+    solaris_snapshot_ref_t active = {0};
+    solaris_control_view_t *control = NULL;
+    solaris_health_snapshot_t *health = NULL;
+    uv_mutex_lock(&manager->policy_mutex);
+    solaris_status_t rc = solaris_publication_acquire(manager->publication, &active);
+    solaris_config_bundle_t *bundle = active.context;
+    if (rc == SOLARIS_OK && bundle) {
+        control = bundle->control;
+        health = bundle->health_snapshot;
+        solaris_control_view_retain(control);
+        solaris_health_snapshot_retain(health);
+    } else if (rc == SOLARIS_OK) {
+        rc = SOLARIS_ECLOSED;
+    }
+    uv_mutex_unlock(&manager->policy_mutex);
+    if (rc == SOLARIS_OK)
+        rc = solaris_control_snapshot_copy(solaris_config_module_set_image(bundle->set), control, health,
+                                           bundle->revision, bundle->runtime_generation, out);
+    solaris_control_view_release(control);
+    solaris_health_snapshot_release(health);
+    solaris_snapshot_ref_release(&active);
     return solaris_error_set(error, rc, 0, NULL);
 }
 typedef struct control_request {
     solaris_config_manager_t *manager;
     solaris_config_admission_t *admission;
     solaris_control_view_t *next, *replaced;
+    solaris_health_snapshot_t *health, *replaced_health;
     uint64_t expected, group_id, node_id, operation_id;
     size_t group_index;
     solaris_mode_t mode;
@@ -31,6 +48,31 @@ typedef struct control_request {
     solaris_control_result_t result;
     solaris_error_t error;
 } control_request_t;
+solaris_status_t solaris_config_control_replace(solaris_config_bundle_t *bundle, const solaris_control_view_t *expected,
+                                                solaris_control_view_t **next, solaris_control_view_t **old,
+                                                solaris_health_snapshot_t **health, solaris_health_snapshot_t **old_health)
+{
+    solaris_config_manager_t *manager = bundle->manager;
+    if (bundle->control != expected)
+        return SOLARIS_EAGAIN;
+    if (*next) {
+        if (manager->selection_serial == UINT64_MAX)
+            return SOLARIS_EOVERFLOW;
+        (*next)->revision = ++manager->selection_serial;
+        for (size_t i = 0; i < (*next)->count; ++i)
+            if (!(*next)->groups[i].reason_revision)
+                (*next)->groups[i].reason_revision = (*next)->revision;
+        *old = bundle->control;
+        bundle->control = *next;
+        *next = NULL;
+    }
+    if (*health) {
+        *old_health = bundle->health_snapshot;
+        bundle->health_snapshot = *health;
+        *health = NULL;
+    }
+    return SOLARIS_OK;
+}
 static solaris_status_t control_publish(void *context, uint64_t *revision)
 {
     control_request_t *request = context;
@@ -43,21 +85,13 @@ static solaris_status_t control_publish(void *context, uint64_t *revision)
     if (status == SOLARIS_OK) {
         if (!bundle || manager->lifecycle != MANAGER_RUNNING)
             status = SOLARIS_ECLOSED;
-        else if (active.revision != request->expected || bundle != request->admission->bundle ||
-                 bundle->control != request->admission->control)
+        else if (active.revision != request->expected || bundle != request->admission->bundle)
             status = SOLARIS_EAGAIN;
-        else if (request->next && manager->selection_serial == UINT64_MAX)
-            status = SOLARIS_EOVERFLOW;
+        else
+            status = solaris_config_control_replace(bundle, request->admission->control, &request->next,
+                                                     &request->replaced, &request->health, &request->replaced_health);
     }
     if (status == SOLARIS_OK) {
-        if (request->next) {
-            request->next->revision = ++manager->selection_serial;
-            if (request->kind == SOLARIS_OPERATION_SELECT)
-                request->next->groups[request->group_index].reason_revision = request->next->revision;
-            request->replaced = bundle->control;
-            bundle->control = request->next;
-            request->next = NULL;
-        }
         request->result = (solaris_control_result_t){.config_revision = active.revision,
                                                      .selection_revision = bundle->control->revision,
                                                      .mode = bundle->control->mode,
@@ -87,6 +121,9 @@ static solaris_status_t control_start(void *context, solaris_engine_t *engine, s
         if (request->mode == SOLARIS_MODE_RULE && !rule_count)
             return solaris_error_set(&request->error, SOLARIS_EINVAL, 0,
                                      "rule mode requires a configuration with an explicit FINAL rule");
+        if (request->mode == SOLARIS_MODE_GLOBAL &&
+            !solaris_config_global_target(solaris_config_module_set_image(request->admission->bundle->set)))
+            return solaris_error_set(&request->error, SOLARIS_ENOTSUP, 0, "global mode is disabled in this build");
         unchanged = current->mode == request->mode;
     } else {
         size_t count;
@@ -96,12 +133,14 @@ static solaris_status_t control_start(void *context, solaris_engine_t *engine, s
         while (index < count && groups[index].id != request->group_id)
             index++;
         if (index == count)
-            return solaris_error_set(&request->error, SOLARIS_EINVAL, 0, "unknown select group");
+            return solaris_error_set(&request->error, SOLARIS_EINVAL, 0, "unknown policy group");
+        if (!(groups[index].module->needs & SOLARIS_GROUP_MANUAL))
+            return solaris_error_set(&request->error, SOLARIS_ENOTSUP, 0, "group does not support manual selection");
         size_t member = 0;
         while (member < groups[index].member_count && groups[index].members[member] != request->node_id)
             member++;
         if (member == groups[index].member_count)
-            return solaris_error_set(&request->error, SOLARIS_EINVAL, 0, "node is not a member of the select group");
+            return solaris_error_set(&request->error, SOLARIS_EINVAL, 0, "target is not a member of the policy group");
         request->group_index = index;
         unchanged = current->groups[index].selected == request->node_id;
     }
@@ -115,7 +154,14 @@ static solaris_status_t control_start(void *context, solaris_engine_t *engine, s
             solaris_control_selection_t *selection = &request->next->groups[request->group_index];
             selection->previous = selection->selected;
             selection->selected = request->node_id;
-            selection->reason = SOLARIS_SELECTION_USER;
+            selection->reason = SOLARIS_SELECTION_MANUAL;
+            selection->reason_revision = 0;
+#if SOLARIS_HAS_GROUP_HEALTH
+            int changed = 0;
+            rc = solaris_config_health_compute(request->admission->bundle, request->next, &request->health, &changed);
+            if (rc != SOLARIS_OK)
+                return solaris_error_set(&request->error, rc, 0, NULL);
+#endif
         }
     }
     rc = solaris_runtime_operation_finish(operation, control_publish, request);
@@ -153,6 +199,8 @@ static void control_dispose(void *context)
     control_request_t *request = context;
     solaris_control_view_release(request->next);
     solaris_control_view_release(request->replaced);
+    solaris_health_snapshot_release(request->health);
+    solaris_health_snapshot_release(request->replaced_health);
     solaris_config_admission_release(request->admission);
     solaris_memory_free(request);
 }
@@ -203,4 +251,55 @@ solaris_status_t solaris_engine_select(solaris_engine_t *engine, uint64_t expect
                                        solaris_error_t *error)
 {
     return control_submit(engine, expected, 0, group, node, SOLARIS_OPERATION_SELECT, callback, context, id, error);
+}
+
+#if SOLARIS_HAS_GROUP_HEALTH
+static solaris_status_t health_start(void *context, solaris_engine_t *engine, solaris_runtime_operation_t *operation)
+{
+    solaris_health_request_t *request = context;
+    request->operation = operation;
+    solaris_config_manager_t *manager = solaris_config_manager_find(engine);
+    return manager ? solaris_config_health_request(manager, request) : SOLARIS_ECLOSED;
+}
+static void health_cancel(void *context) { solaris_config_health_cancel(context); }
+static void health_complete(void *context, solaris_status_t status, uint64_t revision)
+{
+    solaris_health_request_t *request = context;
+    (void)revision;
+    if (request->callback)
+        request->callback(request->context, status, status == SOLARIS_OK ? &request->result : NULL);
+}
+static void health_dispose(void *context)
+{
+    solaris_health_request_t *request = context;
+    solaris_memory_free(request->pending);
+    solaris_memory_free(request);
+}
+#endif
+solaris_status_t solaris_engine_check_now(solaris_engine_t *engine, uint64_t expected, uint64_t target,
+                                           solaris_health_check_callback_t callback, void *context,
+                                           uint64_t *id, solaris_error_t *error)
+{
+    if (id)
+        *id = 0;
+    if (!engine || !expected || !target || !id)
+        return solaris_error_set(error, SOLARIS_EINVAL, 0, NULL);
+#if SOLARIS_HAS_GROUP_HEALTH
+    solaris_health_request_t *request = solaris_memory_allocate(solaris_runtime_budget(engine), sizeof(*request));
+    if (!request)
+        return solaris_error_set(error, SOLARIS_ENOMEM, 0, NULL);
+    *request = (solaris_health_request_t){.result = {.config_revision = expected, .target_id = target},
+                                          .callback = callback, .context = context};
+    solaris_runtime_request_t descriptor = {.operation = SOLARIS_OPERATION_CHECK_NOW, .requires_running = 1,
+                                            .context = request, .start = health_start, .cancel = health_cancel,
+                                            .complete = health_complete, .dispose = health_dispose};
+    solaris_status_t status = solaris_runtime_request_submit(engine, &descriptor, id, error);
+    if (status != SOLARIS_OK)
+        health_dispose(request);
+    return status;
+#else
+    (void)callback;
+    (void)context;
+    return solaris_error_set(error, SOLARIS_ENOTSUP, 0, NULL);
+#endif
 }

@@ -18,6 +18,7 @@ typedef struct sdk_probe {
     solaris_log_service_t *log;
     solaris_executor_t *owner;
     solaris_probe_options_t options;
+    solaris_address_t destination;
     solaris_probe_result_t result;
     solaris_probe_callback_t callback;
     void *context, *pem;
@@ -116,8 +117,9 @@ static void start_on_owner(void *context, solaris_status_t status)
     probe->scope_initialized = 1;
     solaris_dial_plan_t plan = {0};
     uint32_t capabilities;
-    status = solaris_config_admission_acquire_plan(probe->admission, probe->owner, probe->options.target_id, &plan,
-                                                   &capabilities);
+    solaris_flow_metadata_t flow = {.destination = probe->destination};
+    status = solaris_config_admission_acquire_plan(probe->admission, probe->owner, probe->options.target_id, &flow,
+                                                   &plan, &capabilities);
     if (status == SOLARIS_OK && !(capabilities & SOLARIS_OUTBOUND_STREAM))
         status = SOLARIS_ENOTSUP;
     if (status == SOLARIS_OK && solaris_runtime_operation_cancelled(probe->operation))
@@ -344,6 +346,7 @@ solaris_status_t solaris_engine_probe(solaris_engine_t *engine, const solaris_pr
     }
     probe->engine = engine;
     probe->options = *options;
+    probe->destination = target.address;
     probe->tls = target.tls;
     probe->callback = callback;
     probe->context = context;

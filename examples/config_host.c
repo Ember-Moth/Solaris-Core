@@ -369,11 +369,11 @@ static void controls(host_t *host)
         quote(group.name);
         printf(",\"selected\":%" PRIu64 ",\"members\":[", group.selected_id);
         for (size_t j = 0; j < group.member_count; ++j) {
-            uint64_t id;
-            (void)solaris_control_snapshot_get_group_member(snapshot, i, j, &id);
+            solaris_group_member_info_t member;
+            (void)solaris_control_snapshot_get_group_member(snapshot, i, j, &member);
             if (j)
                 putchar(',');
-            printf("%" PRIu64, id);
+            printf("%" PRIu64, member.id);
         }
         printf("]}");
     }

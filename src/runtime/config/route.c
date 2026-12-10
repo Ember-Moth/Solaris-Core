@@ -92,8 +92,43 @@ solaris_status_t solaris_config_admission_get_state(const solaris_config_admissi
                                     .group_count = image.group_count};
     return SOLARIS_OK;
 }
+uint64_t solaris_config_resolve_target(solaris_config_owner_t *owner, const solaris_control_view_t *control,
+                                       uint64_t target, const solaris_flow_metadata_t *flow)
+{
+    size_t count;
+    const solaris_config_group_t *groups =
+        solaris_config_groups(solaris_config_module_set_image(owner->bundle->set), &count);
+    size_t index = 0;
+    while (index < count && groups[index].id != target)
+        ++index;
+    if (index == count)
+        return target;
+    for (size_t depth = 0; depth < count; ++depth) {
+        const solaris_config_group_t *group = &groups[index];
+        size_t member = 0;
+        if (group->module->needs & SOLARIS_GROUP_FLOW) {
+            solaris_group_input_t input = {.members = group->members, .count = group->member_count,
+                                           .current = SIZE_MAX, .alive = solaris_control_alive_read(control, index),
+                                           .source = flow ? &flow->source : NULL,
+                                           .destination = flow ? &flow->destination : NULL,
+                                           .sequence = owner->group_sequence[index]++};
+            member = group->module->choose(group->config, &input);
+        } else {
+            uint64_t selected = control->groups[index].selected;
+            while (member < group->member_count && group->members[member] != selected)
+                ++member;
+        }
+        if (member >= group->member_count)
+            return 0;
+        index = group->member_groups[member];
+        if (index == SIZE_MAX)
+            return group->members[member];
+    }
+    return 0;
+}
 solaris_status_t solaris_config_admission_acquire_plan(solaris_config_admission_t *admission, solaris_executor_t *owner,
-                                                       uint64_t target, solaris_dial_plan_t *plan,
+                                                       uint64_t target, const solaris_flow_metadata_t *flow,
+                                                       solaris_dial_plan_t *plan,
                                                        uint32_t *capabilities)
 {
     if (plan)
@@ -105,23 +140,19 @@ solaris_status_t solaris_config_admission_acquire_plan(solaris_config_admission_
     if (!solaris_executor_is_owner(owner))
         return SOLARIS_ETHREAD;
     solaris_config_bundle_t *bundle = admission->bundle;
-    size_t count;
-    const solaris_config_group_t *groups = solaris_config_groups(solaris_config_module_set_image(bundle->set), &count);
-    for (size_t i = 0; i < count; ++i)
-        if (groups[i].id == target) {
-            target = admission->control->groups[i].selected;
-            break;
-        }
     uint32_t index = solaris_executor_id(owner);
     if (index >= bundle->owner_count || bundle->owners[index].owner != owner || !bundle->owners[index].worker)
         return SOLARIS_ECLOSED;
-    return solaris_config_worker_acquire(bundle->owners[index].worker, target, admission->control->revision, plan,
-                                         capabilities);
+    solaris_config_owner_t *worker = &bundle->owners[index];
+    target = solaris_config_resolve_target(worker, admission->control, target, flow);
+    return target ? solaris_config_worker_acquire(worker->worker, target, admission->control->revision, plan, capabilities)
+                  : SOLARIS_EINVAL;
 }
 static solaris_status_t acquire_plan(void *context, solaris_executor_t *owner, uint64_t target,
-                                     solaris_dial_plan_t *plan, uint32_t *capabilities)
+                                     const solaris_flow_metadata_t *flow, solaris_dial_plan_t *plan,
+                                     uint32_t *capabilities)
 {
-    return solaris_config_admission_acquire_plan(context, owner, target, plan, capabilities);
+    return solaris_config_admission_acquire_plan(context, owner, target, flow, plan, capabilities);
 }
 static solaris_status_t admission_resolve(void *context, solaris_executor_t *owner, const solaris_address_t *target,
                                           uint64_t timeout_ms, solaris_resolve_fn callback, void *user, void **request)

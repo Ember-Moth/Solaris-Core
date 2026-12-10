@@ -106,7 +106,7 @@ static void dns_egress_lease_release(void *context)
     solaris_memory_free(lease);
 }
 static solaris_status_t dns_egress_acquire(void *context, solaris_executor_t *owner, uint64_t egress_id,
-                                           solaris_dns_egress_lease_t *out)
+                                           const solaris_address_t *destination, solaris_dns_egress_lease_t *out)
 {
     solaris_config_dns_egress_t *egress = context;
     memset(out, 0, sizeof(*out));
@@ -123,19 +123,13 @@ static solaris_status_t dns_egress_acquire(void *context, solaris_executor_t *ow
     if (!bundle)
         return SOLARIS_ECLOSED;
     solaris_config_t *image = solaris_config_module_set_image(bundle->set);
-    size_t count;
-    const solaris_config_group_t *groups = solaris_config_groups(image, &count);
-    uint64_t target = egress_id, selection = 0;
-    for (size_t i = 0; i < count; ++i)
-        if (groups[i].id == egress_id) {
-            target = control->groups[i].selected;
-            selection = control->revision;
-            break;
-        }
+    uint64_t target = egress_id;
     solaris_status_t rc = SOLARIS_ECLOSED;
     uint32_t index = solaris_executor_id(owner), capabilities = 0;
     dns_egress_lease_t *lease = NULL;
     if (index < bundle->owner_count && bundle->owners[index].owner == owner && bundle->owners[index].worker) {
+        solaris_flow_metadata_t flow = {.destination = *destination};
+        target = solaris_config_resolve_target(&bundle->owners[index], control, egress_id, &flow);
         lease = solaris_memory_allocate(manager->budget, sizeof(*lease));
         rc = lease ? solaris_config_worker_acquire(bundle->owners[index].worker, target, control->revision,
                                                    &lease->plan, &capabilities)
@@ -147,7 +141,10 @@ static solaris_status_t dns_egress_acquire(void *context, solaris_executor_t *ow
     }
     if (rc == SOLARIS_OK) {
         out->factory = (solaris_stream_factory_t){.context = lease, .open = dns_egress_open};
-        out->selection_revision = selection;
+        /* Pool identity includes the resolved leaf, which can vary per
+         * exchange even without a selection revision change. */
+        out->selection_revision = target == egress_id ? 0 : control->revision;
+        out->node_id = target;
         out->server_lookup = (uint32_t)solaris_config_dns_egress_lookup(image, target);
         out->context = lease;
         out->release = dns_egress_lease_release;

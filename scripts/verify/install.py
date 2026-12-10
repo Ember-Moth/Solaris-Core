@@ -129,8 +129,13 @@ def main():
             if modules.get("RULE_CIDR"):
                 run([sys.executable, str(Path(args.source).resolve().parent / "support/config/runtime_proxy.py"),
                      str(executable)], env=environment)
-            run([sys.executable, str(Path(args.source).resolve().parent / "support/config/runtime_control.py"),
-                 str(executable)], env=environment)
+            if modules.get("GROUP_SELECT"):
+                run([sys.executable, str(Path(args.source).resolve().parent / "support/config/runtime_control.py"),
+                     str(executable)], env=environment)
+            if all(modules.get(module) for module in
+                   ("SOCKS5", "RULE_PORT", "GROUP_URL_TEST", "GROUP_FALLBACK", "GROUP_LOAD_BALANCE")):
+                run([sys.executable, str(Path(args.source).resolve().parent / "support/config/group_acceptance.py"),
+                     str(executable)], env=environment)
             if modules.get("RULE_DOMAIN") and modules.get("RULE_PORT") and modules.get("RULE_NETWORK"):
                 acceptance = [sys.executable,
                               str(Path(args.source).resolve().parent / "support/config/runtime_acceptance.py"),
@@ -168,10 +173,11 @@ def main():
         if args.runtime_proxy:
             modules = configured_modules(build)
             if modules.get("RULE_DOMAIN"):
-                run([sys.executable, str(Path(args.source).resolve().parent / "support/config/config_host.py"),
-                     str(executable_path(example_build, args.config, "solaris_config_host")),
-                     str(example_source / "config_host.conf"),
-                     str(example_source / "config_host_reload.conf")], env=environment)
+                if modules.get("GROUP_SELECT"):
+                    run([sys.executable, str(Path(args.source).resolve().parent / "support/config/config_host.py"),
+                         str(executable_path(example_build, args.config, "solaris_config_host")),
+                         str(example_source / "config_host.conf"),
+                         str(example_source / "config_host_reload.conf")], env=environment)
                 if modules.get("RULE_CIDR"):
                     dns_roles = [sys.executable, str(Path(args.source).resolve().parent / "support/config/dns_roles.py"),
                                  str(executable_path(example_build, args.config, "solaris_config_host"))]

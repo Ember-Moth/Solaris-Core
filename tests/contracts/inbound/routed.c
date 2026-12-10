@@ -133,9 +133,10 @@ static void plan_release(void *context)
     release(lease->view);
     solaris_memory_free(lease);
 }
-static solaris_status_t acquire(void *context, solaris_executor_t *owner, uint64_t target, solaris_dial_plan_t *plan,
-                                uint32_t *caps)
+static solaris_status_t acquire(void *context, solaris_executor_t *owner, uint64_t target,
+                                const solaris_flow_metadata_t *flow, solaris_dial_plan_t *plan, uint32_t *caps)
 {
+    (void)flow;
     view_t *v = context;
     CHECK(owner == v->fixture->owner && atomic_load(&v->refs));
     solaris_module_instance_t *module = target == 1 ? v->fixture->direct : v->fixture->block;

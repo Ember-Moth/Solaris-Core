@@ -26,7 +26,6 @@ struct environment {
     solaris_executor_t *owner;
     solaris_budget_t *budget, *fixture_budget;
     solaris_tracker_t *tracker;
-    solaris_select_control_t *health;
     solaris_outbound_t outbound;
     solaris_http_probe_t *probe;
     solaris_http_probe_result_t result;
@@ -129,7 +128,7 @@ static void start(void *context, solaris_status_t status)
     solaris_dial_plan_t source = {.outbound = &env->outbound, .context = env, .release = released, .node_id = 1u, .selection_revision = 7u};
     char url[128] = "http://example.test:8080/health?x=1#ignored";
     solaris_http_probe_options_t options = {.url = env->mode == BAD_URL ? "http://user@example.test/" : url,
-        .timeout_ms = 10u, .tracker = env->tracker, .health = env->health};
+        .timeout_ms = 10u, .tracker = env->tracker};
     env->allocations = 0; env->fail_at = env->initial_failure;
     env->start_status = solaris_http_probe_start(env->owner, &source, &options, done, env, &env->probe);
     if (env->start_status == SOLARIS_OK) {
@@ -149,8 +148,6 @@ static void run(int mode, int allocation)
     solaris_runtime_services_t services; solaris_runtime_services_init(&services); services.context = &env; services.allocate = allocate; services.now_ns = now_ns;
     CHECK(solaris_budget_create(4u * 1024u * 1024u, &services, &env.budget) == SOLARIS_OK && solaris_budget_create(65536u, NULL, &env.fixture_budget) == SOLARIS_OK);
     CHECK(solaris_tracker_create(env.budget, 2u, 2u, &env.tracker) == SOLARIS_OK);
-    solaris_select_member_t members[] = {{1u,"probe-target"},{2u,"selected"}};
-    CHECK(solaris_select_control_create(env.budget, members, 2u, 2u, &env.health) == SOLARIS_OK);
     solaris_test_event_t *events[] = {&env.ready, &env.pending, &env.cancelled, &env.complete};
     for (size_t i = 0u; i < 4u; ++i) CHECK(solaris_test_event_init(events[i], 0u) == 0);
     solaris_executor_options_t options = {.id = 1u, .queue_capacity = 2u, .resource_limit = 64u, .budget = env.budget, .services = &services};
@@ -179,8 +176,6 @@ static void run(int mode, int allocation)
     solaris_test_event_wait(&env.complete);
     CHECK(solaris_executor_quiesce(env.owner) == SOLARIS_OK && solaris_executor_destroy(env.owner) == SOLARIS_OK);
     CHECK(atomic_load(&env.releases) == 1u);
-    solaris_select_snapshot_t selected; CHECK(solaris_select_snapshot(env.health, &selected) == SOLARIS_OK && selected.selected_id == 2u && selected.revision == 1u);
-    solaris_select_member_snapshot_t health; CHECK(solaris_select_member_snapshot(env.health, 0u, &health) == SOLARIS_OK && !health.checking);
     if (env.start_status == SOLARIS_OK) {
         CHECK(atomic_load(&env.done) == 1u && env.result.node_id == 1u && env.result.selection_revision == 7u);
         solaris_status_t expected = mode == HTTP_ERROR || mode == MALFORMED || mode == TRUNCATED ? SOLARIS_EIO :
@@ -188,14 +183,13 @@ static void run(int mode, int allocation)
             mode == CANCEL_WRITE || mode == STOP_WRITE || mode == CANCEL_BEFORE ? SOLARIS_ECANCELLED : mode == REJECT ? SOLARIS_EACCESS : SOLARIS_OK;
         if (mode == ALLOCATE) CHECK(env.result.status == SOLARIS_OK || env.result.status == SOLARIS_ENOMEM);
         else CHECK(env.result.status == expected);
-        if (env.result.status == SOLARIS_OK) CHECK(env.result.http_status == (mode == INTERIM ? 302u : 204u) && env.result.bytes_written != 0u && env.result.bytes_read != 0u && health.health == SOLARIS_HEALTH_PASS);
+        if (env.result.status == SOLARIS_OK) CHECK(env.result.http_status == (mode == INTERIM ? 302u : 204u) && env.result.bytes_written != 0u && env.result.bytes_read != 0u);
         if (mode == RESPONSE_BEFORE_WRITE) CHECK(env.result.duration_ns == UINT64_C(6000000));
         if (mode == TIMEOUT || mode == LATE_OPEN || mode == LATE_RESPONSE) CHECK(env.result.duration_ns == UINT64_C(11000000));
-        if (mode == CANCEL_WRITE || mode == STOP_WRITE || mode == CANCEL_BEFORE) CHECK(health.health == SOLARIS_HEALTH_UNKNOWN);
-    } else CHECK(atomic_load(&env.done) == 0u && health.health == SOLARIS_HEALTH_UNKNOWN);
+    } else CHECK(atomic_load(&env.done) == 0u);
     solaris_tracker_totals_t users, probes; CHECK(solaris_tracker_totals(env.tracker, SOLARIS_FLOW_USER, &users) == SOLARIS_OK && users.created == 0u);
     CHECK(solaris_tracker_totals(env.tracker, SOLARIS_FLOW_PROBE, &probes) == SOLARIS_OK && probes.active == 0u && probes.created == probes.closed);
-    CHECK(solaris_tracker_destroy(env.tracker) == SOLARIS_OK); solaris_select_control_release(env.health);
+    CHECK(solaris_tracker_destroy(env.tracker) == SOLARIS_OK);
     for (size_t i = 0u; i < 4u; ++i) solaris_test_event_destroy(events[i]);
     CHECK(solaris_budget_used(env.budget) == 0u && solaris_budget_used(env.fixture_budget) == 0u);
     solaris_budget_release(env.budget); solaris_budget_release(env.fixture_budget);
@@ -218,5 +212,5 @@ int main(void)
 {
     codecs(); for (int mode = SUCCESS; mode < ALLOCATE; ++mode) run(mode, 0);
     for (int allocation = 1; allocation <= 9; ++allocation) run(ALLOCATE, allocation);
-    puts("HTTP probe: URL/header validation, request/response completion, deadlines, cancellation, health and separate traffic passed"); return 0;
+    puts("HTTP probe: URL/header validation, request/response completion, deadlines, cancellation and separate traffic passed"); return 0;
 }

@@ -1,7 +1,6 @@
 #ifndef SOLARIS_HTTP_PROBE_H
 #define SOLARIS_HTTP_PROBE_H
 #include "observe/connections/tracker.h"
-#include "policy/select/select.h"
 #include "transport/tls/tls.h"
 
 typedef struct solaris_http_probe solaris_http_probe_t;
@@ -10,7 +9,6 @@ typedef struct solaris_http_probe_options {
     uint64_t timeout_ms;
     solaris_tls_context_t *trust; /* required for https, chain/identity checked */
     solaris_tracker_t *tracker; /* optional separate PROBE traffic bucket */
-    solaris_select_control_t *health; /* optional node health publication */
     /* Optional same-owner full cleanup fence, including rejection after the
      * probe scope was admitted. Its storage outlives the probe destructor. */
     solaris_scope_t *parent_scope;

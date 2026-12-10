@@ -126,7 +126,7 @@ int inspect_config(const char *path) {
 
 1. 在宿主工作线程离线 compile，并处理诊断。
 2. start engine，等待 start 的结果；仅有 RUNNING 不能说明代理就绪，首次提交前 `active_revision=0`。
-3. 初始化 `solaris_config_prepare_options_t`，调用 prepare。API 接纳后可立即释放调用方的 image、PEM 和覆盖参数。
+3. 初始化 `solaris_config_prepare_options_t`，调用 prepare。API 接纳后可立即释放调用方的 image、网络快照、PEM 和覆盖参数。
 4. prepare 成功回调取得一个 owned handle，检查实际绑定地址，再调用 commit。commit 接纳会额外持有 handle，调用方可立即 release。
 5. commit 成功的 revision 才表示新业务配置生效。prepare 失败或未发布的 commit 失败保持原 active 配置。
 
@@ -142,6 +142,9 @@ prepare 必须在已启动的 runtime 上执行。它可提前绑定并 listen�
 必须设置 `SOLARIS_FAKEIP_HOST_DIRTY_RECORDED`，表示宿主已在运行前持久化 dirty 标记；engine 生命周期内第一次启动还必须设置
 `SOLARIS_FAKEIP_HOST_FRESH_POOL`，表示宿主确认该数值范围没有仍可能被客户端使用的旧映射。缺少声明时 prepare 以 EACCESS 失败，不分配地址。
 这两项是宿主声明，核心无法独立验证；地址池已运行时忽略。
+
+`solaris_config_prepare_options_t.network` 可提供新的不可变网络快照。未提供时继承当前活动配置的快照；没有活动配置时使用 `solaris_host_t.network`。
+快照随配置事务生效。现有 DNS 服务不接受在同一运行代际中 prepare 绑定到不同 `network_revision` 的 DNS view（返回 ENETWORK_CHANGED）；此时需 stop/start 后携带新快照重新提交。
 
 宿主可用 `bindings` 按已存在的 listener ID 覆盖数字地址和端口。地址 NULL 保留编译地址，端口 0 明确请求临时端口；
 原生配置的端口 0 被拒绝；禁用监听应移除对应 `[Listener]` 条目。编译、候选与 active 快照的 `solaris_config_listener_info_t.type` 都是模块类型名字符串；宿主仍按 ID/名称识别监听。快照同时提供 configured、requested 和实际地址/端口，以及 `binding_overridden`。
@@ -164,19 +167,21 @@ stop 清空 active、关闭全部业务资源并使未提交候选失效；重�
 
 ## 模式与节点选择
 
-`solaris_engine_get_control_snapshot` 返回 owned 不可变副本。通过 `get_info/get_node/get_group/get_group_member` 读取同一 config/selection revision 的模式、节点、平面组及成员，再用 `solaris_control_snapshot_release` 释放。
+`solaris_engine_get_control_snapshot` 返回 owned 不可变副本。通过 `get_info/get_node/get_group/get_group_member` 读取同一捕获点的配置、选择和健康快照，再用 `solaris_control_snapshot_release` 释放。
+`solaris_group_info_t` 包含组类型 `kind`、直接成员的选中 ID 与上次 ID，以及 `selection_reason`（CONFIG、MANUAL、HEALTH）与 `reason_revision`。
+`load-balance` 的两个选中 ID 为零，改报 `strategy` 和各成员的 `alive` 标记（UNKNOWN/PASS 可用）；其他组的 `strategy` 为空。成员 ID 可为节点或子组。
+`solaris_group_member_info_t` 另报告健康状态、成功时延（`latency_ns`）和 `check_revision`；没有有效检查时 revision 为零，手动组没有自己的探测结果。时延/健康更新若未改变选中成员或 alive 集合，不推进选择 revision。
 这些元数据没有凭据，不保活运行时资源，engine 销毁后仍可读；需要跨持有者共享时使用 retain。
 
 `solaris_engine_set_mode` 和 `solaris_engine_select` 均是异步操作，必须提供快照中的非零 `config_revision`。
-执行时配置已变化则返回 EAGAIN；错误的组/成员或模式返回 EINVAL。成功结果提供 config/selection revision；
-模式或选择没有变化时保持 selection revision。手动选择不会被健康探测自动覆盖。
-模式/选择变化不推进 config revision，因此不会使只因控制变更而准备的候选失效。
+执行时配置已变化则返回 EAGAIN；错误的组/成员或模式返回 EINVAL。只有 MANUAL 组允许手动切换，其他组通过完成回调返回 ENOTSUP。
+成功结果提供 config/selection revision；模式或选择没有变化时保持 selection revision。手动选择不被健康探测覆盖。
+模式/选择变化不推进 config revision，因此不会使只因控制变更而准备的候选失效。没有 GLOBAL 的裁剪构建不能切到 global。
 无 Rule 的 direct/global 配置不能切到 rule；提交候选时如需要保留的当前模式为 rule，候选也必须有显式 FINAL，否则返回 EINVAL 并保留旧配置。
 
 TCP 在接纳时固定控制视图，包含仍在协议握手或 DNS 阶段的连接；UDP 在首条有效包登记 association 时固定。
-后续切换只影响新的接纳；旧连接保持原 plan。reload 在提交点迁移当前模式和仍存在于新组的选中成员，
-不会用 prepare 开始时的值覆盖准备期间的选择。成员失效时使用新组配置的默认成员，组快照提供 previous_selected_id、
-selection_reason 和 reason_revision，区分初始选择、用户选择、保留、成员移除和新增组。
+接纳沿子组选择至实际叶节点。后续切换只影响新的接纳；旧连接保持原 plan。reload 在提交点保留当前模式和仍有效的手动组成员；
+不会覆盖准备期间的最新手动选择。失效成员回到组配置缺省；健康结果按网络修订与探测键决定是否保留。
 
 ## 连接与流量
 
@@ -201,9 +206,14 @@ SOCKS5 UDP 控制 TCP 保留自身零业务字节记录，UDP association 单独
 因此物理计数只提供总体，不能把它与逻辑字节相加。
 这些是运行中的多 worker 观测汇总，并非所有 owner 同时刻的全局屏障。
 
-## 单次测速与日志
+## 健康检查、单次测速与日志
 
-初始化 `solaris_probe_options_t`，提供节点或平面组 target_id、HTTP(S) URL，并调用 `solaris_engine_probe`。
+`solaris_engine_check_now` 提交非零配置 revision 和节点/组 ID，立即刷新匹配的已配置检查（节点按其已配置 URL；自动组按自己的 URL；手动组及其叶节点复用已存在的检查）。
+已在途的相同检查由多个调用共享；取消只移除当前调用的等待，不取消共享检查。完成回调报告成功/失败探测数量，探测 FAIL 本身不算操作失败；无配置检查时异步返回 ENOTSUP。
+提交不同 `network_revision` 的宿主网络快照时，健康结果置为 UNKNOWN 并立即重探测，旧检查等待返回 ENETWORK_CHANGED。
+`network_revision` 不变则保留仍存在的探测键及其时延，旧配置的检查等待返回 EAGAIN；stop 取消等待和检查。裁掉健康服务后 `check_now` 返回 ENOTSUP。
+
+需要对任意节点/组和任意 URL 做独立测量时，初始化 `solaris_probe_options_t` 并调用 `solaris_engine_probe`；单次测速不写入策略组健康状态。
 config_revision 为 0 时在操作开始捕获当前配置；非零时检查该 revision，过期返回 EAGAIN。
 URL 最多 2048 字节、PEM 最多 256 KiB，接纳前复制，宿主可在调用返回后释放输入。
 HTTPS 要求显式 trust PEM 并验证证书链及目标身份；TLS 被裁剪时 HTTPS 返回 ENOTSUP。

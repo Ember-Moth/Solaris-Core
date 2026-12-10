@@ -19,7 +19,7 @@ struct dns_client {
     char server_name[254], path[1025];
     const solaris_tls_context_t *trust;
     solaris_dns_lookup_view_t view; /* resolver/network revisions + egress selection */
-    uint64_t egress_id;
+    uint64_t egress_id, node_id;
     solaris_dns_egress_lease_t egress; /* the client's carrier until on_close */
     void *client;
     size_t active;
@@ -538,7 +538,7 @@ static void client_close(dns_client_t *c, solaris_status_t reason)
 static int same_endpoint(const dns_client_t *c, const dns_client_t *d)
 {
     return c->module == d->module && solaris_address_equal(&c->address, &d->address) && c->egress_id == d->egress_id &&
-        !strcmp(c->server_name, d->server_name) && !strcmp(c->path, d->path);
+        c->node_id == d->node_id && !strcmp(c->server_name, d->server_name) && !strcmp(c->path, d->path);
 }
 /* Older keys for the same endpoint never receive new queries; close them as
  * soon as their in-flight queries are gone. New clients are linked at the
@@ -558,6 +558,7 @@ static void client_key(dns_client_t *c, const dns_group_t *g, const solaris_dns_
     (void)snprintf(c->server_name, sizeof(c->server_name), "%s", u->server_name ? u->server_name : "");
     (void)snprintf(c->path, sizeof(c->path), "%s", u->path ? u->path : "");
     c->trust = u->server_name ? g->view->options.tls_trust : NULL; c->view = *view; c->egress_id = u->egress_id;
+    c->node_id = g->egress.node_id;
 }
 static dns_client_t *client_find(solaris_dns_service_t *s, const dns_client_t *key)
 {
@@ -630,7 +631,7 @@ static solaris_status_t acquire_egress(dns_group_t *g, const solaris_dns_upstrea
     const solaris_dns_egress_t *provider = &g->view->options.egress;
     if (!u->egress_id) return SOLARIS_OK;
     if (!provider->acquire) return SOLARIS_ENOTSUP;
-    solaris_status_t rc = provider->acquire(provider->context, g->scope.owner, u->egress_id, &g->egress);
+    solaris_status_t rc = provider->acquire(provider->context, g->scope.owner, u->egress_id, &u->address, &g->egress);
     /* A retired egress generation only disables this upstream; it is not the
      * caller's cancellation or this service closing. */
     if (rc != SOLARIS_OK) { memset(&g->egress, 0, sizeof(g->egress)); return rc == SOLARIS_ECLOSED ? SOLARIS_EIO : rc; }

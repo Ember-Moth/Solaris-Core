@@ -167,8 +167,9 @@ typedef struct route_context {
     int has_answer;
 } route_context_t;
 static void release_leaf(void *context) { (void)context; }
-static solaris_status_t acquire(void *context, solaris_executor_t *owner, uint64_t id, solaris_dial_plan_t *plan,
-                                uint32_t *caps) {
+static solaris_status_t acquire(void *context, solaris_executor_t *owner, uint64_t id,
+                                const solaris_flow_metadata_t *flow, solaris_dial_plan_t *plan, uint32_t *caps) {
+    (void)flow;
     route_context_t *c = context;
     for (size_t i = 0; i < group_count; ++i)
         if (groups[i].id == id) {

@@ -26,7 +26,7 @@ Solaris Conf v1 是当前字节/文件入口的原生格式。下面第 1–2 �
 | --- | --- | --- |
 | `[General]` | 版本、初始模式、默认认证 profile | 必须出现 |
 | `[Proxy]` | 命名出站记录 | direct、reject、socks5、ss、vless、anytls；受构建裁剪约束 |
-| `[Proxy Group]` | 命名手动选择组 | 平面 select，成员只能是出站节点 |
+| `[Proxy Group]` | 命名策略组 | `select`、`url-test`、`fallback`、`load-balance`，支持无环嵌套及独立裁剪 |
 | `[Rule]` | 有序规则行 | 基础 matcher 与唯一且末尾的 FINAL |
 | `[Listener]` | 命名入站模块实例 | http、socks5、mixed、dns；受构建裁剪约束 |
 | `[Authentication]` | 命名用户密码集合 | 可被 General 和支持认证的入站模块引用 |
@@ -82,7 +82,10 @@ TLS 根证书由宿主 prepare 的 PEM 参数注入；配置不读取证书、�
 
 ```ini
 [Proxy Group]
-Exit = select, Node, DIRECT
+Exit = select, Node, Auto, DIRECT
+Auto = url-test, Node, DIRECT, url=https://www.gstatic.com/generate_204, interval=300, timeout=5000, tolerance=50
+Backup = fallback, Node, DIRECT, url=https://www.gstatic.com/generate_204, interval=60
+Balance = load-balance, Node, DIRECT, strategy=consistent-hashing, url=https://www.gstatic.com/generate_204
 
 [Rule]
 DOMAIN-SUFFIX,example.com,Exit
@@ -91,7 +94,28 @@ RULE-SET,lan,DIRECT,no-resolve
 FINAL,REJECT
 ```
 
-select 至少一个成员，初始选择第一个；重复成员、无效引用、组嵌套和循环拒绝。内置 GLOBAL 包含全部节点，初始选择 DIRECT。
+组记录为 `名称 = 类型, 成员[, 成员...][, 参数=值...]`。至少一个成员，可引用节点或其他组（包括前向引用），拒绝无效引用、重复成员及直接/间接循环。
+内置 `GLOBAL` 是包含全部节点的手动组，初始选择 DIRECT；关闭 `SOLARIS_ENABLE_GROUP_SELECT` 时不生成 GLOBAL，`global` 模式不可用。
+类型和字段由组模块编译；未知与裁掉的类型返回 ENOTSUP。
+
+| 类型 | 选择行为及字段 |
+| --- | --- |
+| `select` | 首次选第一个成员；之后只有宿主可手动切换。无额外字段，不安排自己的探测。 |
+| `url-test` | 选择探测成功且时延最低的成员。当前成员也成功时，只有候选快**超过** `tolerance` 才切换；`tolerance` 单位毫秒（0–60000，缺省 50）。无成功结果时保留当前可用成员，否则选第一个 UNKNOWN；全部失败时保留当前。 |
+| `fallback` | 选配置顺序中第一个非 FAIL 成员；全失败时用第一个配置成员。 |
+| `load-balance` | 接纳时从非 FAIL 成员选择，全部失败时对全体选择。`strategy` 为 `consistent-hashing`（缺省）、`sticky-sessions` 或 `round-robin`。 |
+
+三个自动类型都必须指定 `url`（HTTP/HTTPS，最多 2048 字节），可选 `interval`（秒，1–86400，缺省 300）和 `timeout`（毫秒，1–60000，缺省 5000）。
+HTTPS 使用 prepare 注入的 PEM 信任，校验证书链与身份；关闭 TLS 时拒绝 HTTPS。健康状态为 UNKNOWN、PASS、FAIL；UNKNOWN 是尚未检查或已失效，仍可用。
+健康结果跟随宿主网络快照的 `network_revision`：宿主通过 prepare/commit 提交新快照。提交相同 `network_revision` 时保留仍存在的探测键及其时延，新修订提交时置为 UNKNOWN 并立即重探测；仅 prepare 不影响当前结果。首个候选缺省使用 `solaris_host_t.network`，有活动配置后缺省继承其网络快照。
+健康服务只探测自动组可达的叶节点，通过该节点本身的 outbound 发 HEAD；相同 `(叶节点, URL)` 去重，使用这些组中最短间隔及最短超时。
+提交后立即进行首轮检查，之后每次完成后按间隔加 ±10% 抖动调度；每份配置最多 4096 个去重探测，同一 engine 最多 8 个在途，待检查节点公平取得空闲名额。
+手动组作为自动组的成员时，在上层 URL 取其当前叶节点的结果；非 FLOW 自动组同理。嵌套的 FLOW 组没有当前节点，在其可选叶节点中按上层 URL 取最低成功时延，否则取 UNKNOWN（若存在）或 FAIL。没有候选可用时按该组的全失败回退规则纳入可选叶节点。
+
+`consistent-hashing` 用目的（有域名则优先用域名，否则用 IP）和端口做 rendezvous hashing，成员增删/失效只重映射相关键；`sticky-sessions` 再加入源地址（不含源端口），不保存 TTL 会话表。
+`round-robin` 在每个 worker 的每个组内独立轮转，不做跨线程同步。新 TCP 流和 UDP association 固定 plan，UDP 使用首个目的；不存在流中自动重选。
+通过 `SOLARIS_ENABLE_GROUP_SELECT`、`SOLARIS_ENABLE_GROUP_URL_TEST`、`SOLARIS_ENABLE_GROUP_FALLBACK`、`SOLARIS_ENABLE_GROUP_LOAD_BALANCE` 分别裁剪；`SOLARIS_ENABLE_GROUP_HEALTH=OFF` 连同三个依赖健康服务的组一起裁掉，不影响独立单次测速。
+
 规则保持文件顺序；普通行是 `类型,匹配值,目标[,no-resolve]`，FINAL 是 `FINAL,目标`。
 只要声明 Rule，就必须有唯一且位于末尾的 FINAL；不接受 MATCH 别名。
 
@@ -199,7 +223,7 @@ alias.example = api.example
 
 参数写成 `键=值`，以 `&` 分隔，键不能重复，未知或不适用于该 scheme 的键返回 ENOTSUP。不接受 userinfo、片段 `#`、百分号编码和路径（`https://` 除外）。
 `egress` 缺省为 DIRECT，即使用宿主网络策略保护的物理 socket；也可以填写 `[Proxy]` 节点或 `[Proxy Group]`/GLOBAL 组名，此时 DNS 连接经该出站建立。
-名称必须已定义，不能是 REJECT，不能含 `&`。经组出口时，每次新建上游连接使用该组当前选中的成员。
+名称必须已定义，不能是 REJECT，不能含 `&`。经组出口时，按当前控制视图递归选到叶节点；FLOW 组以上游地址和端口为目的 key。
 多个上游按顺序尝试。传输失败（含连接、出口、协议校验错误）和 `failover-rcodes` 列出的 RCODE 进入下一个上游；NOERROR、NXDOMAIN 与 NODATA 是最终答复。
 全部失败时，若收到过 DNS 答复则返回最后一个，否则返回最后的传输错误。单个上游超时会耗尽同一请求的总期限（缺省 5 秒），不会再尝试后续上游。
 
@@ -226,7 +250,7 @@ reload（包括关闭 Fake-IP 或修改 filter/TTL）不删除、不改绑已有
 1xx 跳过（101 失败），3xx 视为失败且不跟随，拒绝 server push、trailer 与内容编码；`Age` 严格解析后从答复 TTL 中扣除（负答复的 SOA 先取 TTL 与 MINIMUM 的较小值）。
 GOAWAY 只在新连接上按原期限重试一次被证明未处理的流；RST_STREAM 与连接中断只结束受影响的查询。
 任何失败都不会降级为明文、HTTP/1.1 或改用其他地址，只按上面的失败转移进入下一个上游。TC 置位的答复视为传输错误。
-同一池键（传输、上游端点、`server-name`、HTTPS 路径、trust 对象、出口及其当前组成员、resolver/network revision）的查询复用连接，每条连接最多 16 个流水查询或并发流，空闲 30 秒关闭，建连与握手最长 5 秒且不超过等待查询的期限；
+同一池键（传输、上游端点、`server-name`、HTTPS 路径、trust 对象、出口及其实际叶节点、resolver/network revision）的查询复用连接，每条连接最多 16 个流水查询或并发流，空闲 30 秒关闭，建连与握手最长 5 秒且不超过等待查询的期限；
 任一键值变化后，新查询建立新连接，旧连接只为已经发出的旧查询排空，空闲后由服务关闭；网络代际变化与 engine 停止关闭全部连接。取消或超时的查询不打断同连接上的其他查询。
 每种 scheme 是一个独立的 DNS 传输模块（`udp`、`tcp`、`tls`、`https`，选项 `SOLARIS_ENABLE_DNS_UDP/TCP/DOT/DOH`，后两者在关闭 TLS 时随之关闭）。
 模块在 [modules/builtin.json](../../modules/builtin.json) 以 `dns_transport` 描述符登记：scheme、缺省端口、能力（可走出口、TLS 身份、HTTP 路径/方法）、可选的编译期补全，以及创建客户端、查询、取消、关闭。
@@ -276,7 +300,7 @@ Fake-IP 检查点导入/导出、上游主机名的 bootstrap 解析及 TUN 自�
 | diagnostic_limit | 64 | 1024 |
 | resource_limit_bytes | 4 MiB | 64 MiB；单个宿主命名编译资源（`resources`）的字节上限 |
 
-首版没有递归语法、include、alias 或组嵌套，不保留旧 YAML 的 depth/alias 限额选项。
+首版没有递归语法、include 或 YAML alias；策略组嵌套是经过离线环检测的名称引用，不增加文本递归语法。
 source_name 上限 511 字节，base_directory 上限 4095 字节；`resources` 最多 1024 项，每项名称 1–127 字节唯一 UTF-8，字节切片只在编译调用期间借用；选项元数据无效时返回 EINVAL。
 
 ## 2. 配置流水线与宿主切换
@@ -313,7 +337,7 @@ base_directory 仅作为来源元数据保留，当前字段不加载外部资�
 
 metadata 区分原始目的地址、域名、嗅探域名、解析结果、Fake-IP 关系与实际目标，包含网络类型、入站身份和可选进程/UID。修改 metadata 的阶段与效果必须可追踪。
 
-策略组与节点共享 outbound 接口，组引用与 dialer-proxy 引用检测循环。selector、健康检查和负载均衡具有明确的全局/worker 状态归属，规则和 Provider 更新不隐式断开旧连接。UDP 的选路固定在 association 层，见 [UDP/NAT](UDP_NAT.md)。
+策略组与节点共享 outbound 目标空间。选择视图由控制 owner 原子发布，健康探测与选择分别快照化，FLOW 仅在接纳时消费 worker 内序号。规则和策略组更新不隐式断开旧连接。UDP 的选路固定在 association 层，见 [UDP/NAT](UDP_NAT.md)。
 
 DNS 是 TUN 与路由共用服务，覆盖报文解析、UDP/TCP 上游、hosts/cache、policy、DoH/DoT、Fake-IP、fallback 和独立的代理服务器域名解析路径；DoQ/HTTP3 随 QUIC 后端交付。
 

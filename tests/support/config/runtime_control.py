@@ -137,13 +137,13 @@ def test(binary):
     state = runtime.command('G')
     assert state['mode'] == 3
     group = next(g for g in state['groups'] if g['id'] == route)
-    assert group['selected'] == direct and group['reason'] == 3
+    assert group['selected'] == direct and group['reason'] == 1
     select(runtime, revision, route, reject)
     runtime.prepare(2, conf_config(http, socks, members='DIRECT'))
     revision = runtime.commit(2)['revision']
     state = runtime.command('G')
     group = next(g for g in state['groups'] if g['id'] == route)
-    assert group['selected'] == direct and group['previous'] == reject and group['reason'] == 4
+    assert group['selected'] == direct and group['previous'] == reject and group['reason'] == 1
     assert group['reason_revision'] == state['selection']
     assert_echo(old_http, b'old-config-after-reload')
 

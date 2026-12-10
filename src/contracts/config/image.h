@@ -3,6 +3,7 @@
 #include <solaris/config.h>
 #include "contracts/module/config.h"
 #include "contracts/inbound/module.h"
+#include "contracts/policy/group.h"
 
 typedef struct solaris_config_node {
     uint64_t id;
@@ -27,8 +28,12 @@ typedef struct solaris_config_group {
     uint64_t id;
     const char *name;
     const uint64_t *members;
+    const size_t *member_groups; /* SIZE_MAX denotes a leaf. */
     size_t member_count;
-    uint64_t selected_id;
+    uint64_t selected_id; /* Initial choice; zero for FLOW groups. */
+    const solaris_group_module_t *module;
+    solaris_group_options_t *config;
+    int server_lookup; /* Some reachable leaf requires proxy-server DNS. */
 } solaris_config_group_t;
 typedef struct solaris_config_listener {
     uint64_t id;
@@ -43,6 +48,7 @@ typedef struct solaris_config_listener {
  * runtime config revision in public control and observation operations. */
 const solaris_config_node_t *solaris_config_nodes(const solaris_config_t *config, size_t *count);
 const solaris_config_group_t *solaris_config_groups(const solaris_config_t *config, size_t *count);
+const size_t *solaris_config_group_order(const solaris_config_t *config); /* Child first. */
 const solaris_route_table_t *solaris_config_route_table(const solaris_config_t *config);
 const solaris_config_listener_t *solaris_config_listeners(const solaris_config_t *config, size_t *count);
 uint64_t solaris_config_direct_target(const solaris_config_t *config);

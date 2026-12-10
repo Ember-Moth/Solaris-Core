@@ -35,8 +35,9 @@ static void unpin(void *context)
     solaris_config_release(worker->config);
 }
 static solaris_status_t acquire(void *context, solaris_executor_t *owner, uint64_t id,
-    solaris_dial_plan_t *out, uint32_t *capabilities)
+    const solaris_flow_metadata_t *flow, solaris_dial_plan_t *out, uint32_t *capabilities)
 {
+    (void)flow;
     worker_t *worker = context;
     CHECK(owner == worker->owner);
     ++worker->acquired;

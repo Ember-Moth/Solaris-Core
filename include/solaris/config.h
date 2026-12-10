@@ -112,6 +112,9 @@ typedef struct solaris_config_prepare_options {
     /* Host attestations (SOLARIS_FAKEIP_HOST_*), consulted only when this
      * configuration enables Fake-IP and the engine pool must (re)start. */
     uint32_t fakeip_flags;
+    /* Optional replacement network view, retained on acceptance. NULL uses
+     * the active configuration's view, or the host's initial view if inactive. */
+    solaris_network_snapshot_t *network;
 } solaris_config_prepare_options_t;
 /* DIRTY: the host durably recorded a dirty marker before running. FRESH: the
  * host confirms no client may still use a previous mapping of this numeric
@@ -141,9 +144,10 @@ typedef void (*solaris_config_prepare_callback_t)(void *context, solaris_status_
 typedef void (*solaris_config_commit_callback_t)(void *context, solaris_status_t status,
     uint64_t applied_revision, const solaris_error_t *error);
 SOLARIS_API void solaris_config_prepare_options_init(solaris_config_prepare_options_t *options);
-/* Thread-safe asynchronous prepare; requires a running runtime. The image is
- * retained on acceptance, and options/PEM/override strings are copied. Rejection
- * sets operation_id=0, retains nothing, and has no callback. callback required.
+/* Thread-safe asynchronous prepare; requires a running runtime. The image
+ * and optional network snapshot are retained on acceptance; options, PEM and
+ * override strings are copied. Rejection sets operation_id=0, retains nothing,
+ * and has no callback. callback required.
  * Only one prepare runs per engine; an accepted overlapping operation may
  * complete with EBUSY. Base revision is pinned when preparation starts.
  * Preparing may bind candidate ports or duplicate a packet fd. Admission

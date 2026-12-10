@@ -8,6 +8,9 @@
 #include "runtime/config/slots.h"
 #include "runtime/config/publication.h"
 #include "runtime/config/control.h"
+#if SOLARIS_HAS_GROUP_HEALTH
+#include "runtime/config/health.h"
+#endif
 #include "contracts/runtime/network.h"
 #include "contracts/config/dns.h"
 #include "contracts/dns/fakeip.h"
@@ -96,6 +99,7 @@ struct solaris_config_owner {
     solaris_scope_t scope;
     int initialized;
     solaris_config_worker_t *worker;
+    uint64_t *group_sequence; /* Flow chooser input; owner only. */
     solaris_deferred_t action;
     atomic_int desired; /* solaris_owner_action_t */
     solaris_control_completion_t ready_node, done_node;
@@ -113,6 +117,10 @@ struct solaris_config_bundle {
     solaris_config_binding_t *bindings;
     solaris_config_listener_info_t *infos;
     solaris_control_view_t *control;
+    solaris_health_snapshot_t *health_snapshot; /* policy_mutex, like control */
+#if SOLARIS_HAS_GROUP_HEALTH
+    solaris_health_plan_t *health;
+#endif
     solaris_network_snapshot_t *network;
     solaris_dns_resolver_view_t *dns_view;
     solaris_dns_binding_t *dns_binding;
@@ -192,6 +200,14 @@ struct solaris_config_manager {
     int wake_pending, progressing;
     solaris_manager_lifecycle_t lifecycle;
     uint64_t generation, auth_serial, selection_serial;
+#if SOLARIS_HAS_GROUP_HEALTH
+    uv_timer_t health_timer; /* control owner, only initialized when needed */
+    solaris_config_bundle_t *health_active;
+    solaris_health_probe_backend_t health_probe; /* optional internal test injection before prepare */
+    uint64_t health_serial;
+    size_t health_in_flight;
+    int health_timer_initialized, health_timer_closing;
+#endif
     /* One independent service per runtime generation, never a child of a
      * bundle. Its returned reference remains valid through the scope-done
      * control ACK, including when the service has become inert. */
@@ -225,7 +241,15 @@ void solaris_config_bundle_retain(void *context);
 void solaris_config_bundle_release(void *context);
 void solaris_config_bundle_post_owners(solaris_config_bundle_t *bundle);
 
+/* Control owner under policy_mutex; caller has checked the active bundle.
+ * On success consumes supplied replacements and returns old references. */
+solaris_status_t solaris_config_control_replace(solaris_config_bundle_t *bundle, const solaris_control_view_t *expected,
+                                                solaris_control_view_t **next, solaris_control_view_t **old,
+                                                solaris_health_snapshot_t **health, solaris_health_snapshot_t **old_health);
+
 /* Admission capture and routing (route.c) */
+uint64_t solaris_config_resolve_target(solaris_config_owner_t *owner, const solaris_control_view_t *control,
+                                       uint64_t target, const solaris_flow_metadata_t *flow);
 void solaris_config_admission_retain_hook(void *context);
 void solaris_config_admission_release_hook(void *context);
 solaris_status_t solaris_config_capture_current(solaris_config_manager_t *manager, uint64_t expected,

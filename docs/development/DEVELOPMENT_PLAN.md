@@ -26,7 +26,7 @@ Solaris Conf v1 与 M3 基础组件已合入 main。M3-01 当前验证安装宿�
 | CFG-06 模块化索引路由与 RULE-SET | 已实现并完成本机验收，记录见 2.1 之后的 CFG-06 小节 | 5 成员规则模块描述符 + 核心合并索引（域名哈希表、目的/源前缀 trie、剪枝 residual）+ 5 个可裁剪规则模块 + 宿主命名资源 `RULE-SET` |
 | CFG-07 入站模块化 | 已实现，验收记录见 CFG-07 小节 | `[Listener]` 静态模块登记、窄编译与实例契约、通用监听绑定、SDK 类型字符串 |
 | M3 | DNS/Fake-IP/bridge/platform 基础已合入；域名策略、DNS 出口与依赖环、DoT、DoH（h2）、Fake-IP 答复与代理入站恢复已经安装宿主验证 | 原生配置与本批宿主验收见 6.11；Fake-IP 公开检查点、DoH HTTP/1.1、strict TUN、DNS 劫持与平台验收仍在后续工作包 |
-| M4–M6 | 未开始，按需求排期 | 策略/资源管理、协议/平台、性能；不以补齐第三方功能清单为目标 |
+| M4–M6 | M4-02 策略组与主动健康检查已实现；其余按需求排期 | 策略/资源管理、协议/平台、性能；不以补齐第三方功能清单为目标 |
 | 新 SDK/生命周期/安装消费验收 | macOS arm64 原生配置验收通过 | 本次共享 99 项、静态安装/配置 6 项、裁剪 47 项、相关 ASan/UBSan 21 项；更早记录保留在对应阶段 |
 | 远端 CI | `f359e71` 起 Ubuntu 共享/静态 SDK、三种裁剪与 parser fuzz 通过；Windows MSVC 与 Linux ASan/TSan 的剩余失败随后修复 | CFG-05/06 与 DNS 合入后首轮远端矩阵暴露的 GCC/MSVC 诊断、Release 断言参数与 TCP 关闭原因丢失均已修复，后续以 [Actions](https://github.com/Ember-Moth/Solaris-Core/actions) 最新运行为准；本机验证只用 clang 与 MinGW GCC，MSVC 只能由 CI 确认 |
 | 代理协议互通、设备与性能验收 | M1 声明组合的常规互通通过；设备/性能未验收 | 长重复 Xray UDP 存在独立控制端也可复现的外部限制，不宣称生产稳定性 |
@@ -422,7 +422,7 @@ HTTP 入站已经支持 WebSocket 不等于 VLESS 等出站已经支持 `network
 | --- | --- |
 | [typed config view](../../src/contracts/module/config.h)、[字段检查](../../src/config/view/view.c) | 已接 YAML、owned image、路径/line/column 与多诊断；完整参考配置差分仍待验收 |
 | [registry/实例](../../src/core/module/registry.c)、[固定 plan](../../src/contracts/flow/plan.h) | 已接整份配置 image、跨 worker runtime bundle 和 plan lease；新增协议继续模块化 |
-| [select](../../src/policy/select/select.h)、[系统 resolver](../../src/dns/system/resolver.h) | 已接顺序规则与可取消 route job，mode/select 以不可变控制视图发布 |
+| [策略组契约](../../src/contracts/policy/group.h)、[系统 resolver](../../src/dns/system/resolver.h) | 已接顺序规则与可取消 route job，mode/select 以不可变控制视图发布 |
 | [代理入站](../../src/contracts/inbound/proxy.h)、[UDP association](../../src/contracts/flow/udp.h) | 已接异步路由与首包视图；禁止在同步回调中阻塞 DNS |
 | [tracker](../../src/observe/connections/tracker.h)、[probe](../../src/observe/probe/http.h) | 已接公开 owned 结果、跨 worker 观测汇总、配置/规则元数据和可取消测速；快照不是所有 owner 同时刻屏障 |
 | [engine SDK](../../include/solaris/engine.h)、[控制运行时](../../src/runtime/engine/engine.c) | 已接 owned payload/result、配置与控制操作、并发完成和 flush/destroy 回调屏障 |
@@ -1139,10 +1139,13 @@ M3-F01/F03（`config_dns_fakeip_contract`、`route_contract`、`fakeip_pool_cont
 | 任务 | 交付物与范围 | 验收 |
 | --- | --- | --- |
 | M4-01 | 原生节点/规则资源的获取、解析、过滤与原子更新；文件/HTTP后端按需加入 | 失败保留已生效快照，有界资源、取消和更新事务；外部格式解析放独立适配器 |
-| M4-02 | 有实际使用场景的自动选择、故障切换、负载分配与组嵌套 | 先定义策略、健康状态归属和选择语义，再验证多worker一致性与更新边界 |
+| M4-02 | 已实现可裁剪 `select`/`url-test`/`fallback`/`load-balance`、组 DAG、固定 leaf plan；engine 级 `(叶节点, URL)` 去重主动探测与不可变控制/健康快照，公开异步检查，按提交的宿主网络快照修订失效；不含被动检测或持久化 | `group_modules_contract` 验证纯选择算法和离线配置；`group_health_contract` 注入时钟/探测验证去重、发布 revision、两 worker 一致、同网络修订保留时延和新修订失效与取消屏障；`group_acceptance_contract` 用独立回环对端验证自动切换、负载分布与旧连接保活 |
 | M4-03 | 原生规则集、逻辑条件及可选Geo/进程/UID信息 | 各数据格式与平台能力独立声明，不自动覆盖mihomo/Surge的全部语法或数据库 |
 | M4-04 | 选择状态、资源版本及Fake-IP状态的持久化策略 | 原子写入、损坏/崩溃恢复、过期与撤销边界；不复制第三方profile字段 |
 | M4-05 | 选定宿主场景的配置与升级回归 | 覆盖实际使用流程，维护原生规范与功能矩阵，记录未排期项 |
+
+M4-02 本机验收（macOS arm64、AppleClang 21）：Debug 共享、Debug 静态和 `SOLARIS_SANITIZER=address` 完整测试各 118/118，Release 构建通过。`SOLARIS_SANITIZER=thread` 下三个 group 契约通过且无报告（macOS TSan 过慢，`shadowsocks_interop_contract` 超出 120 秒，与本项无关）。Ubuntu 26.10 aarch64 VM（GCC 15.3）构建无警告，完整测试除两项 VM 环境问题（`/etc/hosts` 的 `localhost` 无 `::1`；curl 8.20/OpenSSL 4.0.3 拒绝 proxy 测试自签证书）外全部通过。
+静态分别关闭 `select`、健康服务、`url-test`、`fallback`、`load-balance` 的完整测试依次通过 69/69、74/74、74/74、74/74、74/74；既有六种 CI 裁剪选项也在本机通过完整测试。覆盖搬迁后的安装消费、真实回环探测及在途旧流保活。MinGW GCC Debug DLL 交叉编译通过，未运行 Windows 或 Linux 原生测试。
 
 ## 8. M5–M6：扩展与性能
 

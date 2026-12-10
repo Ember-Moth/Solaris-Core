@@ -31,8 +31,9 @@ static uint32_t mock_caps(void *ctx) { (void)ctx; return SOLARIS_OUTBOUND_STREAM
 static const solaris_outbound_ops_t mock_ops = {.capabilities = mock_caps};
 static void lease_noop(void *ctx) { (void)ctx; }
 static solaris_status_t eval_acquire(void *ctx, solaris_executor_t *owner, uint64_t tid,
-                                     solaris_dial_plan_t *plan, uint32_t *caps)
+                                     const solaris_flow_metadata_t *flow, solaris_dial_plan_t *plan, uint32_t *caps)
 {
+    (void)flow;
     eval_t *e = ctx; CHECK(owner == e->owner && tid >= 1 && tid <= 3);
     *plan = (solaris_dial_plan_t){.outbound = &e->outbounds[tid - 1], .context = e, .release = lease_noop, .node_id = tid};
     *caps = SOLARIS_OUTBOUND_STREAM | SOLARIS_OUTBOUND_DATAGRAM;

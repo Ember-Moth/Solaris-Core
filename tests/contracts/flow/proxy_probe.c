@@ -1,5 +1,6 @@
 #include "support/runtime/files.h"
 #include "observe/probe/http.h"
+#include "contracts/module/module.h"
 #include "support/runtime/event.h"
 #include "support/outbound/view.h"
 #include <stdio.h>
@@ -11,9 +12,6 @@ typedef struct worker {
     solaris_executor_t *owner;
     solaris_module_config_t *config;
     solaris_module_instance_t *nodes[2];
-    solaris_select_control_t *control;
-    solaris_select_group_t *group;
-    solaris_dial_plan_t first;
     solaris_tracker_t *tracker;
     solaris_replay_store_t *replay;
     solaris_traffic_counter_t *traffic;
@@ -38,20 +36,19 @@ static void completed(void *context, solaris_http_probe_t *probe, const solaris_
     CHECK(result->status == expected && result->connection_id != 0u && result->completed_ns >= result->started_ns);
     if (worker->expected_failure == SOLARIS_OK) CHECK(result->http_status == (worker->phase == 2u ? 503u : 204u) && result->bytes_written != 0u && result->bytes_read != 0u);
     worker->bytes_read += result->bytes_read; worker->bytes_written += result->bytes_written;
-    solaris_select_snapshot_t selected; CHECK(solaris_select_snapshot(worker->control, &selected) == SOLARIS_OK && selected.selected_id == 2u && selected.revision == 2u);
     worker->phase++;
     if (worker->phase < 3u) { next(worker); return; }
-    CHECK(solaris_select_group_retire(worker->group) == SOLARIS_OK);
     for (size_t i = 0u; i < 2u; ++i) CHECK(solaris_module_retire(worker->nodes[i]) == SOLARIS_OK);
     solaris_test_event_signal(&worker->done);
 }
 static void next(worker_t *worker)
 {
     solaris_dial_plan_t source;
-    if (worker->phase == 0u) { source = worker->first; memset(&worker->first, 0, sizeof(worker->first)); }
-    else CHECK(solaris_select_plan_acquire(worker->group, &source) == SOLARIS_OK);
+    size_t index = worker->phase == 0u ? 0u : 1u;
+    CHECK(solaris_module_plan_acquire(worker->nodes[index], index + 1u, &source) == SOLARIS_OK);
+    source.selection_revision = index + 1u;
     solaris_http_probe_options_t options = {.url = worker->phase == 2u ? worker->bad_url : worker->good_url,
-        .timeout_ms = 3000u, .trust = worker->trust, .tracker = worker->tracker, .health = worker->control};
+        .timeout_ms = 3000u, .trust = worker->trust, .tracker = worker->tracker};
     CHECK(solaris_http_probe_start(worker->owner, &source, &options, completed, worker, &worker->probe) == SOLARIS_OK && source.outbound == NULL);
 }
 static void begin(void *context, solaris_status_t status) { CHECK(status == SOLARIS_OK); next(context); }
@@ -61,8 +58,6 @@ static void create(void *context, solaris_status_t status)
     solaris_module_services_t services = {.owner = worker->owner, .replay = worker->replay, .trust = worker->outer,
         .dialer = {.traffic = worker->traffic, .pending_byte_limit = 4096u, .pending_request_limit = 1u, .read_chunk_size = 31u}};
     for (size_t i = 0u; i < 2u; ++i) CHECK(solaris_module_create(worker->config, &services, NULL, NULL, &worker->nodes[i], NULL) == SOLARIS_OK);
-    CHECK(solaris_select_group_create(worker->owner, worker->control, worker->nodes, 2u, NULL, NULL, &worker->group) == SOLARIS_OK);
-    CHECK(solaris_select_plan_acquire(worker->group, &worker->first) == SOLARIS_OK);
     solaris_test_event_signal(&worker->ready);
 }
 static size_t read_file(const char *path, char *out, size_t capacity)
@@ -97,15 +92,13 @@ int main(int argc, char **argv)
     solaris_status_t rc = solaris_registry_compile(registry, argv[1], &view.view, NULL, &config, &error);
     if (rc != SOLARIS_OK) fprintf(stderr, "compile: %s\n", error.message);
     CHECK(rc == SOLARIS_OK); solaris_registry_destroy(registry);
-    solaris_select_member_t members[] = {{1u,"first"},{2u,"second"}}; solaris_select_control_t *control;
-    CHECK(solaris_select_control_create(budget, members, 2u, 1u, &control) == SOLARIS_OK);
     solaris_tracker_t *tracker; CHECK(solaris_tracker_create(budget, 16u, 16u, &tracker) == SOLARIS_OK);
     solaris_replay_store_t *replay; CHECK(solaris_replay_create(budget, 1024u, 0u, NULL, NULL, &replay) == SOLARIS_OK);
     solaris_tls_context_t *trust = NULL;
     if (strcmp(argv[6], "-") != 0) { size_t n = read_file(argv[6], pem, sizeof(pem)); CHECK(solaris_tls_context_create(budget, pem, n, &trust) == SOLARIS_OK); }
     worker_t workers[2] = {{0}};
     for (size_t i = 0u; i < 2u; ++i) {
-        worker_t *worker = &workers[i]; worker->config = config; worker->control = control; worker->tracker = tracker; worker->replay = replay;
+        worker_t *worker = &workers[i]; worker->config = config; worker->tracker = tracker; worker->replay = replay;
         worker->trust = trust; worker->outer = outer; worker->good_url = argv[7]; worker->bad_url = argv[8]; worker->peer_may_disconnect = !strcmp(argv[9], "auth-denial-or-disconnect");
         worker->expected_failure = worker->peer_may_disconnect ? SOLARIS_EACCESS : (solaris_status_t)atoi(argv[9]);
         CHECK(solaris_traffic_counter_create(budget, &worker->traffic) == SOLARIS_OK);
@@ -115,7 +108,7 @@ int main(int argc, char **argv)
         CHECK(solaris_executor_post(worker->owner, create, worker) == SOLARIS_OK);
     }
     for (size_t i = 0u; i < 2u; ++i) solaris_test_event_wait(&workers[i].ready);
-    solaris_module_config_release(config); CHECK(solaris_select_set(control, 2u) == SOLARIS_OK);
+    solaris_module_config_release(config);
     for (size_t i = 0u; i < 2u; ++i) CHECK(solaris_executor_post(workers[i].owner, begin, &workers[i]) == SOLARIS_OK);
     for (size_t i = 0u; i < 2u; ++i) {
         worker_t *worker = &workers[i]; solaris_test_event_wait(&worker->done);
@@ -124,9 +117,6 @@ int main(int argc, char **argv)
         CHECK(wire.stream_read >= worker->bytes_read && wire.stream_written >= worker->bytes_written && wire.packets_written == 0u);
         solaris_traffic_counter_release(worker->traffic); solaris_test_event_destroy(&worker->ready); solaris_test_event_destroy(&worker->done);
     }
-    solaris_select_member_snapshot_t one, two;
-    CHECK(solaris_select_member_snapshot(control, 0u, &one) == SOLARIS_OK && solaris_select_member_snapshot(control, 1u, &two) == SOLARIS_OK);
-    CHECK(!one.checking && !two.checking && one.health == (uint32_t)(workers[0].expected_failure == SOLARIS_OK ? SOLARIS_HEALTH_PASS : SOLARIS_HEALTH_FAIL) && two.health == SOLARIS_HEALTH_FAIL);
     solaris_tracker_totals_t users, probes; CHECK(solaris_tracker_totals(tracker, SOLARIS_FLOW_USER, &users) == SOLARIS_OK && users.created == 0u);
     CHECK(solaris_tracker_totals(tracker, SOLARIS_FLOW_PROBE, &probes) == SOLARIS_OK && probes.created == 6u && probes.closed == 6u && probes.active == 0u);
     solaris_connection_snapshot_t entries[16]; size_t needed;
@@ -138,8 +128,8 @@ int main(int argc, char **argv)
         else { CHECK(entries[i].node_id == 2u && entries[i].selection_revision == 2u); second++; }
     }
     CHECK(first == 2u && second == 4u);
-    CHECK(solaris_tracker_destroy(tracker) == SOLARIS_OK); solaris_select_control_release(control); solaris_replay_release(replay); solaris_tls_context_release(trust);
+    CHECK(solaris_tracker_destroy(tracker) == SOLARIS_OK); solaris_replay_release(replay); solaris_tls_context_release(trust);
     solaris_tls_context_release(outer);
     CHECK(solaris_budget_used(budget) == 0u); solaris_budget_release(budget);
-    printf("%s probes: old/new selected plans, two workers, HTTP status, health and isolated traffic passed\n", argv[1]); return 0;
+    printf("%s probes: leaf plans, two workers, HTTP status and isolated traffic passed\n", argv[1]); return 0;
 }

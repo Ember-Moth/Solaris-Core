@@ -88,8 +88,9 @@ static void after_acquire(void *context)
     }
 }
 static solaris_status_t acquire(void *context, solaris_executor_t *owner, uint64_t target,
-    solaris_dial_plan_t *out, uint32_t *caps)
+    const solaris_flow_metadata_t *flow, solaris_dial_plan_t *out, uint32_t *caps)
 {
+    (void)flow;
     scenario_t *s = context; CHECK(owner == s->owner && solaris_executor_is_owner(owner));
     s->acquisitions++;
     if (s->fail_target == target) return s->acquire_error;

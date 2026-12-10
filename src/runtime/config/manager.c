@@ -121,6 +121,7 @@ static void owner_done_control(void *context)
 static void owner_done(void *context)
 {
     solaris_config_owner_t *owner = context;
+    solaris_memory_free(owner->group_sequence);
     solaris_status_t rc = solaris_runtime_control_post(owner->bundle->manager->engine, &owner->done_node);
     assert(rc == SOLARIS_OK);
     (void)rc;
@@ -134,6 +135,17 @@ static void owner_ready_control(void *context)
 static solaris_status_t owner_create_worker(solaris_config_owner_t *owner)
 {
     solaris_config_bundle_t *bundle = owner->bundle;
+    size_t count;
+    const solaris_config_group_t *groups = solaris_config_groups(solaris_config_module_set_image(bundle->set), &count);
+    for (size_t i = 0; i < count; ++i) {
+        if (!(groups[i].module->needs & SOLARIS_GROUP_FLOW))
+            continue;
+        owner->group_sequence = solaris_memory_allocate(bundle->manager->budget, count * sizeof(*owner->group_sequence));
+        if (!owner->group_sequence)
+            return SOLARIS_ENOMEM;
+        memset(owner->group_sequence, 0, count * sizeof(*owner->group_sequence));
+        break;
+    }
     solaris_config_worker_options_t options = {.owner = owner->owner,
                                                .set = bundle->set,
                                                .parent_scope = &owner->scope,
@@ -257,6 +269,10 @@ static void bundle_destroy_unlinked(solaris_config_bundle_t *bundle)
         return;
     solaris_config_module_set_release(bundle->set);
     solaris_control_view_release(bundle->control);
+    solaris_health_snapshot_release(bundle->health_snapshot);
+#if SOLARIS_HAS_GROUP_HEALTH
+    solaris_config_health_plan_destroy(bundle->health);
+#endif
     solaris_dns_binding_release(bundle->dns_binding);
     solaris_dns_resolver_view_release(bundle->dns_view);
     solaris_memory_free(bundle->infos);
@@ -452,6 +468,13 @@ static solaris_status_t bundle_allocate(solaris_config_request_t *request, solar
     }
     memset(bundle->owners, 0, owner_count * sizeof(*bundle->owners));
     memset(bundle->infos, 0, listener_count * sizeof(*bundle->infos));
+#if SOLARIS_HAS_GROUP_HEALTH
+    rc = solaris_config_health_prepare(bundle, request->image);
+    if (rc != SOLARIS_OK) {
+        bundle_destroy_unlinked(bundle);
+        return rc;
+    }
+#endif
     /* The base was pinned before asynchronous module preparation. Never
      * silently rebase a candidate over a commit that happened meanwhile.
      * Keep the final revision available for a stop tombstone, even at the
@@ -560,7 +583,15 @@ static solaris_status_t prepare_start(void *context, solaris_engine_t *engine, s
     manager->generation = runtime.generation;
     manager->preparing = request;
     request->operation = operation;
-    request->network = solaris_runtime_network_acquire(engine);
+    if (!request->network) {
+        solaris_config_bundle_t *base = request->base.context;
+        if (base) {
+            request->network = base->network;
+            solaris_network_snapshot_retain(request->network);
+        } else {
+            request->network = solaris_runtime_network_acquire(engine);
+        }
+    }
     request->work.data = request;
     int rc = uv_queue_work(solaris_runtime_control_loop(engine), &request->work, prepare_work, prepare_after_work);
     if (rc != 0) {
@@ -605,6 +636,9 @@ static solaris_status_t commit_publish(void *context, uint64_t *revision)
     solaris_control_view_migrate(bundle->control, solaris_config_module_set_image(bundle->set),
                                  old ? old->control : NULL, old ? solaris_config_module_set_image(old->set) : NULL,
                                  manager->selection_serial + 1);
+#if SOLARIS_HAS_GROUP_HEALTH
+    solaris_config_health_rebase(bundle, old);
+#endif
     solaris_snapshot_ref_t next = {.context = bundle,
                                    .retain = solaris_config_bundle_retain,
                                    .release = solaris_config_bundle_release,
@@ -634,6 +668,9 @@ static void commit_complete(solaris_config_request_t *request, solaris_status_t 
      * while runtime_operation_finish holds the cancellation mutex. */
     solaris_snapshot_ref_release(&request->base);
     if (status == SOLARIS_OK) {
+#if SOLARIS_HAS_GROUP_HEALTH
+        solaris_config_health_activate(manager, request->bundle);
+#endif
         request->operation = NULL;
         request->bundle = NULL;
         prepared_drop(request->prepared); /* release candidate's internal metadata ref */
@@ -813,6 +850,9 @@ static solaris_status_t manager_stop(void *context, int destroy)
     else if (manager->lifecycle == MANAGER_RUNNING)
         manager->lifecycle = MANAGER_STOPPING;
     solaris_config_dns_schedule_close(manager);
+#if SOLARIS_HAS_GROUP_HEALTH
+    solaris_config_health_stop(manager, destroy);
+#endif
     solaris_snapshot_ref_t old = {0};
     uv_mutex_lock(&manager->policy_mutex);
     solaris_status_t rc = solaris_publication_acquire(manager->publication, &old);
@@ -846,6 +886,10 @@ static int manager_drained(void *context)
     uv_mutex_lock(&manager->mutex);
     int queued = manager->wake_pending || manager->dns_close_pending;
     uv_mutex_unlock(&manager->mutex);
+#if SOLARIS_HAS_GROUP_HEALTH
+    if (manager->health_timer_closing || manager->health_in_flight)
+        return 0;
+#endif
     return !manager->bundles && !manager->preparing && !queued && manager->dns_state == DNS_RUNTIME_OFF &&
            solaris_config_slots_drained(manager->slots) && solaris_tracker_drained(manager->tracker) &&
            solaris_log_service_drained(manager->log);
@@ -981,6 +1025,8 @@ solaris_status_t solaris_engine_prepare_config(solaris_engine_t *engine, solaris
     request->user = context;
     request->image = image;
     solaris_config_retain(image);
+    request->network = options ? options->network : NULL;
+    solaris_network_snapshot_retain(request->network);
     request->override_count = overrides;
     rc = solaris_config_parse_overrides(request, listeners, count, options);
     if (rc != SOLARIS_OK)

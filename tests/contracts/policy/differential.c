@@ -69,8 +69,9 @@ static const solaris_outbound_ops_t mock_ops = {.capabilities = node_caps};
 static void lease_noop(void *ctx) { (void)ctx; }
 
 static solaris_status_t prod_acquire(void *ctx, solaris_executor_t *owner, uint64_t target,
-                                     solaris_dial_plan_t *plan, uint32_t *caps)
+                                     const solaris_flow_metadata_t *flow, solaris_dial_plan_t *plan, uint32_t *caps)
 {
+    (void)flow;
     diff_case_t *c = ctx;
     CHECK(owner == c->owner && target >= 1u && target <= NUM_NODES);
     mock_node_t *n = &c->nodes[target - 1u];

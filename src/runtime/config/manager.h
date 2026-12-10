@@ -25,10 +25,11 @@ void solaris_config_admission_retain(solaris_config_admission_t *admission);
 void solaris_config_admission_release(solaris_config_admission_t *admission);
 solaris_status_t solaris_config_admission_get_state(const solaris_config_admission_t *admission,
                                                     solaris_control_info_t *out);
-/* Owner-only. Resolves a flat group using only captured selected members;
- * explicit leaf probes do not apply the captured routing mode. Success owns
- * the returned plan, including its complete runtime bundle lease. */
+/* Owner-only. Resolves groups with the captured control view and original
+ * flow (optional). Explicit leaf probes ignore the captured routing mode.
+ * Success owns a plan including its complete runtime bundle lease. */
 solaris_status_t solaris_config_admission_acquire_plan(solaris_config_admission_t *admission, solaris_executor_t *owner,
-                                                       uint64_t target_id, solaris_dial_plan_t *out,
+                                                       uint64_t target_id, const solaris_flow_metadata_t *flow,
+                                                       solaris_dial_plan_t *out,
                                                        uint32_t *capabilities);
 #endif
