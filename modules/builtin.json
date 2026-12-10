@@ -28,7 +28,12 @@
         "src/runtime/config/modules.c",
         "src/runtime/config/worker.c",
         "src/runtime/config/manager.c",
+        "src/runtime/config/listeners.c",
+        "src/runtime/config/dns_service.c",
+        "src/runtime/config/fakeip.c",
+        "src/runtime/config/route.c",
         "src/runtime/config/control.c",
+        "src/runtime/config/control_ops.c",
         "src/observe/log/service.c"
       ],
       "dependencies": [
