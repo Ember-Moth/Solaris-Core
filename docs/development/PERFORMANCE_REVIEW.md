@@ -160,3 +160,62 @@ Linux aarch64 Lima VM（Ubuntu、7.3.0-9、GCC 15.3），用同一公开 SDK 宿
 - **Linux 实际 syscall 抽查。** `strace -f -c -e trace=read,readv,write,writev,%network,epoll_wait,epoll_pwait -o trace.txt "$H" "$@"` 包进单独的宿主脚本，然后 `relay.py ./trace-host --cases udp --workers 1 --flows 1 --repeats 5`（输出文件按 PID 区分）。每进程 2,048 个计时 echo + 1 暖包 + 128 延迟包，另含启动/关闭：`recvmsg` 8,708（错误/空转 4,354）、`sendmsg` 4,354、`epoll_pwait` 6,554 [6,552–6,554]。仅所列 syscall 中位 **21,852 [21,850–21,852]**，约 **8,771/MiB**（按 2,177 × 1,200 B 归一）；剔除非网络调用后的主要两项合计 **5,243/MiB**，符合 Darwin 的 4 读 + 2 写/echo。`strace` 扰动时间，不取该轮吞吐。`perf stat -e instructions,cycles true` 受 VM `perf_event_paranoid=4` 限制，未测 PMU 指令数。
 
 未测 Windows/MSVC/Wintun、Apple NE 真机、x86/ARM SIMD 对比、公网 RTT/丢包、TLS/route 冷启动、真实 TUN FD、DoH/naive/AnyTLS/Trojan 的完整吞吐，也未测设备能耗。保留 `tests/bench/` 的公开宿主、运行驱动/汇总、计数与同进程实验；丢弃单独编译的本地原型与构建、测量产物。
+
+## 实施结果
+
+以 `8f23608` 为 A；每个 B 仅包含相应候选核心改动（SOCKS5 与 VLESS/Vision 分开测）。同机 RelWithDebInfo、公开 SDK host、每格 5 对 AB/BA，括号为 min–max；仍与其他任务共享主机，计数 pass 不用于比较墙钟。命令同「复现」，另加 `--compare-host "$B" --workers 1 --flows 1,8,64 --repeats 5`；以下列出各项 `--cases` / 参数。对统计变化不稳定的路径不声称吞吐收益。
+
+### 1. 物理 socket `TCP_NODELAY`：不改变默认
+
+实测候选在 `src/transport/socket/tcp.c:289` 出站每次 native attempt 创建/绑定后、宿主策略前设默认值，在 `:556` 成功 accept 后设同一默认值；连接完成时没有第二次写，测试了宿主通过 duplicate 显式关闭该选项后，建连和失败回退不会把它重新打开。macOS/Linux 验证策略、连接失败/候选切换及半关闭。用 `--cases tcp,tcp-bulk` 区分 64 KiB 请求/回显和连续发送（独立接收线程验证回显）；长流 `--cases tcp-bulk --scale 8` 每个单/8 流格 64 MiB。
+
+| 1 worker / 1 流 | macOS A → B | Linux A → B |
+| --- | ---: | ---: |
+| 1 KiB RTT p50（μs） | 51 (49–79) → 76 (49–96) | 53 (44–198) → 48 (40–51) |
+| 1 KiB RTT p95（μs） | 97 (61–140) → 82 (64–126) | 122 (77–2460) → 66 (55–210) |
+| 64 KiB 请求/回显（MiB/s） | 386 (277–402) → 385 (243–398) | 1.48 (1.43–1.53) → 162 (72–263) |
+| 连续流（MiB/s；Linux `--scale 8`） | 689 (499–844) → 602 (499–1110) | 93 (79–226) → 76 (54–254) |
+| 连续流宿主 CPU（ms，同格同字节） | 11.3 (9.1–15.4) → 13.0 (7.1–14.6) | 464 (202–521) → 585 (225–723) |
+
+Linux 64 KiB 单流配对 **48–172×**；8 流 11.7 (11.4–11.7) → 126 (39.9–201) MiB/s。持续流另一次 5 对 `--scale 8 --loopback-packets`：单/8 流吞吐配对中位 −16%/−21%（各 4/5 对退化），宿主 CPU 比值 1.36/1.35×。同期 `/proc/net/dev` loopback TX 每 MiB **196 (165–302) → 315 (258–365)**、**295 (226–343) → 417 (378–469)**，每对均增；PPS 中位单/8 流 46/44 → 51/50 kpps。这个接口计数含两段 TCP、ACK 和 VM 上其他 loopback 流量，不是逐 socket 的包数；macOS 计数 pass 仅见宿主单流读/写调用各 198→204/MiB（连续流），不能当作 PPS。短流持续传输的另一轮波动方向不同；Linux 64 流初轮在预热时一对超时，不拿不完整的格作结论。Linux 明确改善 64 KiB 交互，但持续带宽场景包数和 CPU 代价过高；**未过默认开关的门槛，不提交 socket 默认改动**。保留连续流 fixture 和同进程测试 peer 的 FD 复用防误判（`tests/contracts/transport/socket_policy_io.c:321`）。MinGW x64 裁剪构建编译了候选；未测 MSVC 或 Windows RTT。
+
+### 2. 完整 immutable buffer：通过计数门槛
+
+- SOCKS5（`src/adapters/inbound/proxy/server.c:509,632`）：只在连接成功、回复与 prefix 均已排空时保留完整读 buffer，仍由同一 deferred pump 交付，保持 read pause 和 EOF 顺序；取消时释放（`:27`）。握手共包 prefix + 200 KiB 稳态写 + 半关闭合约校验完整顺序。
+- VLESS/Vision（`src/adapters/outbound/vless/stream.c:50`、`src/adapters/outbound/vless/vision/codec.c:76`）：完整 identity slice 返回已发布 buffer 的独立引用；partial slice、Vision padding、raw 转换、preface 不变。Vision 合约分别注入 padded/partial 分配失败，并在完整直通时释放输入引用后核对输出仍有效。
+
+| macOS，1 worker / 1 流 | `memcpy+memmove` B/B | 分配 / MiB | MiB/s（不插桩） |
+| --- | ---: | ---: | ---: |
+| SOCKS5（`tcp`） | 2.0032 → 0.00323 | 672 (662–683) → 549 (538–554) | 235 (124–492) → 231 (184–512) |
+| VLESS（`vless-tls`） | 10.016 → 9.016 | 2490 (2478–2560) → 2359 (2344–2368) | 169 (141–335) → 198 (134–339) |
+| Vision（`vless-vision`） | 7.013 → 6.012 | 1527 (1523–1552) → 1390 (1386–1391) | 191 (148–316) → 159 (29–225) |
+
+8/64 流分配中位：SOCKS5 670/670 → 543/543，VLESS 2469/2430 → 2336/2306，Vision 1642/1649 → 1497/1508。各格保留 **−2 B/B、约 −19%** / **−5%** / **−9%** 的目标量级。无稳定墙钟退化或加速，选择按分配和复制合并。
+
+### 3. SDK packet I/O 同源批量：通过计数门槛
+
+`include/solaris/config.h:221–239`：以 `solaris_engine_input_packets(engine, listener_id, generation, views, count, &accepted)` 替换单包 API（无 shim），`solaris_packet_view_t` 为指针 + 长度，最多 32 包。`src/runtime/config/sources.c:352–422`：外部线程仅 post/wait 一次；只同步借用，owner 上顺序提交到首个失败，返回状态和精确成功前缀。保留递归、跨 owner、控制线程、每包栈/预算及活动 generation 检查；无为了凑批的等待或包拷贝。测试包括无效中项、同步 emit 背压、同 owner 重入、旧/重建 generation、与 commit/stop 竞争及 stop 后拒绝。原生 FD `src/platform/tun/posix.c:83–106` 已在 poll owner 每 wake 直接读/交付至多 32 包，仅用一个预算内 MTU scratch；再次收集不会省 post，反会占多块内存，因此不改。
+
+基准 `--cases tun-tcp,tun-udp --tun-batch 8` 在两边 host 都解析相同的批帧，A 对每个已到达数据包调用旧 API，B 合并；TCP 的 ACK 仍立即单独提交。下表是 macOS 同格 CPU 毫秒（整格）、p95 微秒；K=1 没有聚集延迟。FD 负载另用 `--tun-fd` 走 adopted datagram socketpair，不用 SDK 输入或真实设备。Linux `strace -f -yy -e write,writev` 单独测真实 `eventfd` 写，仅计两个 M 采样帧间发起线程；不是每次 `uv_async_send` 都产生写，不把它误称为调度次数。
+
+| 路径 / 流数 | MiB/s | CPU ms | p95 μs | SDK post/输入包 |
+| --- | ---: | ---: | ---: | ---: |
+| SDK TCP 1 | 9.24 (7.89–13.1) → 9.73 (7.35–11.3) | 25.4 (18.7–26.8) → 23.6 (21.3–26.7) | 131 (79–201) → 156 (104–224) | 1 → 1 |
+| SDK TCP 8 | 12.4 (11.1–15.8) → 15.3 (13.1–18.6) | 25.6 (22.0–26.7) → 16.8 (14.6–18.7) | 675 (520–1050) → 472 (406–766) | 1 → 0.5625 |
+| SDK TCP 64 | 14.9 (14.0–17.3) → 17.8 (17.6–18.5) | 99.5 (92.4–103) → 66.6 (64.8–69.5) | 4580 (3720–5190) → 3250 (3110–4150) | 1 → 0.5625 |
+| SDK UDP 1 | 15.5 (14.8–21.7) → 15.0 (14.2–22.1) | 18.0 (14.4–19.4) → 18.7 (14.4–19.8) | 99 (61–119) → 113 (54–141) | 1 → 1 |
+| SDK UDP 8 | 22.6 (20.9–29.0) → 30.4 (29.4–39.0) | 20.2 (16.0–20.7) → 11.2 (8.7–12.4) | 434 (348–690) → 337 (298–347) | 1 → 0.125 |
+| SDK UDP 64 | 27.1 (25.7–27.4) → 45.9 (34.9–49.8) | 79.0 (77.1–80.0) → 37.2 (32.4–41.1) | 2550 (2530–12500) → 1670 (1460–1830) | 1 → 0.125 |
+
+事件计数（Linux，K=8，8 流）：TCP 每输入包 `eventfd` 写 **0.216 (0.167–0.265) → 0.207 (0.160–0.223)**；UDP **0.217 (0.180–0.359) → 0.125 (恒定)**；含 owner 内 deferred 唤醒则为 TCP 0.581→0.524，UDP 0.473→0.250。Linux SDK 吞吐高度受其他负载影响，例如 TCP 8 流 1.01 (0.65–2.52) → 2.04 (0.41–3.63)，UDP 64 流 5.15 (1.28–8.84) → 5.57 (3.05–23.2) MiB/s；post 比例与 macOS 相同。FD 对照两平台均 **0→0 post/包**：macOS 8 流 TCP 5.91 (2.63–9.80) → 6.25 (4.47–9.09)，UDP 15.4 (6.24–23.5) → 21.8 (6.53–25.5) MiB/s；Linux 2.61 (2.00–6.85) → 3.54 (1.77–5.72)、17.7 (2.20–22.0) → 6.63 (2.01–20.6) MiB/s。FD 代码相同，这些波动仅作噪声对照。SDK 单 owner 分配计数不变（TCP 11/UDP 8 次每 1,200 B 往返）；64 流引擎预算峰值 TCP 1.42→1.44、UDP 1.20→1.31 MiB，因同时在途量变化而非批缓冲。
+
+### 4. DNS hit：通过分配门槛
+
+`src/codec/dns/build.c:103–211` 直接从只读 RR 构建新 wire 及对应元数据，在新 buffer 写 ID/问题大小写与 TTL（负缓存 SOA cap、stale=1；OPT 按当前请求重建）。`src/dns/cache/cache.c:272` 无临时 RR 数组；`src/dns/service/service.c:735` 不再解析缓存输出，Hosts CNAME alias 仍按既有逻辑补别名。缓存 eligibility、LRU/stale refresh/取消和监听 truncation 不变；opaque（包括压缩指针）仍不能走 typed cache。合约比较独立重解析的 metadata/offset、截断边界、持有的原消息不变、cache 销毁后输出可用、分配失败预算归还。多记录 CNAME/A 同跑 TTL/过期和 stale，现有 service 合约另测刷新取消。`--cases dns --dns-answers 1`、`--dns-answers 8`，每次都断言同进程上游只收到初次请求。
+
+| macOS，1 worker / 1 流 | 分配/命中 | kq/s | p95 μs | 预算峰值 MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 1 RR | 14 → 12（每轮相同） | 30.2 (27.8–37.9) → 30.1 (26.7–34.2) | 45.6 (39.4–51.5) → 44.3 (41.4–77.7) | 0.708 → 0.708 |
+| 8 RR | 14 → 12（每轮相同） | 12.0 (11.3–15.2) → 12.3 (8.5–17.3) | 111 (96–118) → 104 (90–672) | 0.714 → 0.714 |
+
+8/64 流也降低约 2 次/命中（8 RR：13.61/13.61 → 11.57/11.57）；未声明稳定的吞吐改善。按最大 4096 RR 和 wire 字节上限检查，不增大热点栈缓冲。未纳入旁路 UDP 构包优化。

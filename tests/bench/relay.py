@@ -26,13 +26,15 @@ sys.path.insert(0, str(SUPPORT / 'outbound'))
 from vless_peers import UUID
 from shadowsocks.peers import password
 
-CASES = ('tcp', 'udp', 'ss', 'ss2022', 'vless-tls', 'vless-vision', 'tun-tcp', 'tun-udp', 'dns')
+CASES = ('tcp', 'tcp-bulk', 'udp', 'ss', 'ss2022', 'vless-tls', 'vless-vision', 'tun-tcp', 'tun-udp', 'dns')
 LOCAL = '127.0.0.1'
 CLIENT_IP = '10.12.0.2'
 MIB = 1024 * 1024
 SS_METHODS = {'ss': 'aes-128-gcm', 'ss2022': '2022-blake3-aes-128-gcm'}
 QUESTION = b'\x06bench0\x04test\0\0\1\0\1'
-ANSWER = b'\xc0\x0c' + struct.pack('!HHIH4s', 1, 1, 3600, 4, socket.inet_aton(LOCAL))
+
+def dns_record(index):
+    return b'\xc0\x0c' + struct.pack('!HHIH4B', 1, 1, 3600, 4, 127, 0, 0, index + 1)
 
 
 def exact(stream, n):
@@ -47,14 +49,33 @@ def exact(stream, n):
 
 
 class Host:
-    def __init__(self, args, workers, config, cert, root):
+    def __init__(self, args, workers, config, cert, root, native_fd):
         path = root / 'solaris.conf'
         path.write_text(config)
         env = os.environ.copy()
         if args.counts:
             env['DYLD_INSERT_LIBRARIES'] = str(Path(args.counts).resolve())
         command = [args.host, str(workers), str(path)] + ([str(cert)] if cert else [])
-        self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+        self.native = None
+        self.sent_packets = 0
+        self.loopback_packets = args.loopback_packets
+        with contextlib.ExitStack() as stack:
+            pass_fds = ()
+            if native_fd:
+                peer, device = socket.socketpair(type=socket.SOCK_DGRAM)
+                stack.enter_context(peer)
+                stack.enter_context(device)
+                device.setblocking(False)
+                peer.settimeout(10)
+                for sock in (peer, device):
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 512 * 1024)
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
+                pass_fds = (device.fileno(),)
+                env['SOLARIS_BENCH_TUN_FD'] = str(device.fileno())
+            self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, pass_fds=pass_fds)
+            if native_fd:
+                self.native = socket.socket(fileno=peer.detach())
+                self.native.settimeout(10)
         self.events = queue.Queue()
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
@@ -84,6 +105,8 @@ class Host:
             self.reader.join(timeout=10)
             self.proc.stdin.close()
             self.proc.stdout.close()
+            if self.native:
+                self.native.close()
 
     def listeners(self):
         ports = []
@@ -106,9 +129,39 @@ class Host:
         self.proc.stdin.write(kind.encode() + struct.pack('!I', len(value)) + value)
         self.proc.stdin.flush()
 
+    def send_packet(self, packet):
+        if self.native:
+            assert self.native.send(packet) == len(packet)
+            self.sent_packets += 1
+        else:
+            self.send('P', packet)
+
+    def take_packet(self):
+        return self.native.recv(65535) if self.native else self.take('P')
+
+    def send_packets(self, packets, limit):
+        if self.native:
+            for packet in packets:
+                self.send_packet(packet)
+            return
+        for offset in range(0, len(packets), limit):
+            group = packets[offset:offset + limit]
+            if len(group) == 1:
+                self.send('P', group[0])
+            else:
+                self.send('B', b''.join(struct.pack('!H', len(packet)) + packet for packet in group))
+
     def measure(self):
         self.send('M')
-        return list(map(int, self.take('M').split(b',')))
+        values = list(map(int, self.take('M').split(b',')))
+        if self.native:
+            values[11:] = [0, self.sent_packets]
+        if self.loopback_packets:
+            row = next(line.split(':')[1] for line in Path('/proc/net/dev').read_text().splitlines()
+                       if line.split(':')[0].strip() == 'lo')
+            # TX packets (all protocols on lo): run in an isolated Linux network namespace.
+            values[13:] = [int(row.split()[9])]
+        return values
 
 
 class TCPServer(socketserver.ThreadingTCPServer):
@@ -137,7 +190,8 @@ class UDPHandler(socketserver.BaseRequestHandler):
         if self.server.dns:
             assert data[12:] == QUESTION
             self.server.upstream_queries += 1
-            data = data[:2] + struct.pack('!5H', 0x8180, 1, 1, 0, 0) + QUESTION + ANSWER
+            data = data[:2] + struct.pack('!5H', 0x8180, 1, self.server.dns, 0, 0) + QUESTION
+            data += b''.join(dns_record(i) for i in range(self.server.dns))
         sock.sendto(data, self.client_address)
 
 
@@ -283,7 +337,7 @@ def socks_connection(port, destination, stack, udp=False):
     return conn, (socket.inet_ntoa(reply[4:8]), struct.unpack_from('!H', reply, 8)[0])
 
 
-def tcp_work(port, destination, ctx, index, gate, rounds, chunk, lat_rounds, start_phase, finish_phase):
+def tcp_work(port, destination, ctx, index, gate, rounds, chunk, lat_rounds, start_phase, finish_phase, pipeline):
     with contextlib.ExitStack() as stack:
         conn, _ = socks_connection(port, destination, stack)
         if ctx:
@@ -293,10 +347,23 @@ def tcp_work(port, destination, ctx, index, gate, rounds, chunk, lat_rounds, sta
         for _ in range(3):
             conn.sendall(payload)
             assert exact(conn, len(payload)) == payload
-        gate.wait(timeout=15)
-        for _ in range(rounds):
-            conn.sendall(payload)
-            assert exact(conn, len(payload)) == payload
+        if pipeline:
+            # Drive writes continuously while a separate thread drains and checks echoes.
+            def drain():
+                for _ in range(rounds):
+                    assert exact(conn, len(payload)) == payload
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as receiver:
+                gate.wait(timeout=15)
+                read = receiver.submit(drain)
+                for _ in range(rounds):
+                    conn.sendall(payload)
+                read.result(timeout=20)
+        else:
+            gate.wait(timeout=15)
+            for _ in range(rounds):
+                conn.sendall(payload)
+                assert exact(conn, len(payload)) == payload
         finish_phase.wait(timeout=20)
         start_phase.wait(timeout=20)
         samples = []
@@ -308,20 +375,23 @@ def tcp_work(port, destination, ctx, index, gate, rounds, chunk, lat_rounds, sta
         return samples
 
 
-def check_dns(result, ident):
-    assert struct.unpack_from('!6H', result) == (ident, 0x8180, 1, 1, 0, 0), result.hex()
-    records = result[12 + len(QUESTION):]
-    if records.startswith(b'\xc0\x0c'):
-        records = records[2:]
-    else:
-        assert records.startswith(QUESTION[:-4]), result.hex()
-        records = records[len(QUESTION) - 4:]
+def check_dns(result, ident, answers):
+    assert struct.unpack_from('!6H', result) == (ident, 0x8180, 1, answers, 0, 0), result.hex()
     assert result[12:12 + len(QUESTION)] == QUESTION
-    kind, klass, ttl, size, address = struct.unpack('!HHIH4s', records)
-    assert (kind, klass, size, address) == (1, 1, 4, socket.inet_aton(LOCAL)) and 0 < ttl <= 3600
+    offset = 12 + len(QUESTION)
+    for i in range(answers):
+        if result[offset:offset + 2] == b'\xc0\x0c':
+            offset += 2
+        else:
+            assert result[offset:].startswith(QUESTION[:-4]), result.hex()
+            offset += len(QUESTION) - 4
+        kind, klass, ttl, size, address = struct.unpack_from('!HHIH4s', result, offset)
+        assert (kind, klass, size, address) == (1, 1, 4, bytes((127, 0, 0, i + 1))) and 0 < ttl <= 3600
+        offset += 14
+    assert offset == len(result)
 
 
-def datagram_work(port, destination, case, index, gate, rounds, chunk, lat_rounds, start_phase, finish_phase):
+def datagram_work(port, destination, case, index, gate, rounds, chunk, lat_rounds, start_phase, finish_phase, answers):
     with contextlib.ExitStack() as stack:
         conn = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         conn.settimeout(10)
@@ -331,7 +401,7 @@ def datagram_work(port, destination, case, index, gate, rounds, chunk, lat_round
                 ident = (i + index * 1021) & 65535
                 query = struct.pack('!6H', ident, 0x0100, 1, 0, 0, 0) + QUESTION
                 conn.send(query)
-                check_dns(conn.recv(4096), ident)
+                check_dns(conn.recv(4096), ident, answers)
         else:
             _, bound = socks_connection(port, destination, stack, udp=True)
             conn.connect(bound)
@@ -355,7 +425,7 @@ def datagram_work(port, destination, case, index, gate, rounds, chunk, lat_round
         return samples
 
 
-def sockets_run(host, case, ports, destination, ctx, flows, scale):
+def sockets_run(host, case, ports, destination, ctx, flows, scale, answers):
     bulk = case not in ('udp', 'dns')
     chunk = 65536 if bulk else 1200 if case == 'udp' else 12 + len(QUESTION)
     rounds = scale * ((128 if bulk else 4096 if case == 'dns' else 2048) // min(flows, 16))
@@ -378,10 +448,10 @@ def sockets_run(host, case, ports, destination, ctx, flows, scale):
     with concurrent.futures.ThreadPoolExecutor(max_workers=flows) as pool:
         if bulk:
             jobs = [pool.submit(tcp_work, ports[i % len(ports)], destination, ctx, i, gate, rounds,
-                                chunk, lat_rounds, start, finish) for i in range(flows)]
+                                chunk, lat_rounds, start, finish, case == 'tcp-bulk') for i in range(flows)]
         else:
             jobs = [pool.submit(datagram_work, ports[i % len(ports)], destination, case, i, gate, rounds,
-                                chunk, lat_rounds, start, finish) for i in range(flows)]
+                                chunk, lat_rounds, start, finish, answers) for i in range(flows)]
         try:
             gate.wait(timeout=20)
             finish.wait(timeout=30 + scale)
@@ -403,13 +473,17 @@ class RawTCP:
         self.host, self.port, self.sport = host, port, sport
         self.seq, self.ack, self.received = 1000 + sport, 0, bytearray()
 
-    def send(self, flags, payload=b''):
-        self.host.send('P', tcp_packet(CLIENT_IP, LOCAL, self.sport, self.port, self.seq, self.ack, flags, payload))
+    def wire(self, flags, payload=b''):
+        wire = tcp_packet(CLIENT_IP, LOCAL, self.sport, self.port, self.seq, self.ack, flags, payload)
         self.seq += len(payload) + bool(flags & 2)
+        return wire
+
+    def send(self, flags, payload=b''):
+        self.host.send_packet(self.wire(flags, payload))
 
     def connect(self):
         self.send(2)
-        result = decode(self.host.take('P'))
+        result = decode(self.host.take_packet())
         assert result[2:4] == (self.port, self.sport) and result[6] & 0x12 == 0x12 and result[5] == self.seq, result
         self.ack = result[4] + 1
         self.send(0x10)
@@ -425,7 +499,7 @@ class RawTCP:
         return len(data)
 
 
-def tun_run(host, case, destination, flows, scale):
+def tun_run(host, case, destination, flows, scale, batch):
     chunk = 1200
     rounds = scale * (512 // min(flows, 16))
     lat_rounds = max(4, 64 // flows)
@@ -438,13 +512,19 @@ def tun_run(host, case, destination, flows, scale):
 
         def exchange(samples=None):
             starts = {} if samples is not None else None
-            for p, client in clients.items():
+            if batch == 1:
+                for p, client in clients.items():
+                    if starts is not None:
+                        starts[p] = time.perf_counter_ns()
+                    client.send(0x18, payloads[p])
+            else:
+                wires = [client.wire(0x18, payloads[p]) for p, client in clients.items()]
                 if starts is not None:
-                    starts[p] = time.perf_counter_ns()
-                client.send(0x18, payloads[p])
+                    starts = dict.fromkeys(clients, time.perf_counter_ns())
+                host.send_packets(wires, batch)
             pending = set(clients)
             while pending:
-                result = decode(host.take('P'))
+                result = decode(host.take_packet())
                 assert result[:3] == (LOCAL, CLIENT_IP, destination), result[:7]
                 p = result[3]
                 client = clients[p]
@@ -462,13 +542,18 @@ def tun_run(host, case, destination, flows, scale):
 
         def exchange(samples=None, selected_wires=wires):
             starts = {} if samples is not None else None
-            for p, wire in selected_wires.items():
+            if batch == 1:
+                for p, wire in selected_wires.items():
+                    if starts is not None:
+                        starts[p] = time.perf_counter_ns()
+                    host.send_packet(wire)
+            else:
                 if starts is not None:
-                    starts[p] = time.perf_counter_ns()
-                host.send('P', wire)
+                    starts = dict.fromkeys(selected_wires, time.perf_counter_ns())
+                host.send_packets(list(selected_wires.values()), batch)
             pending = set(selected_wires)
             while pending:
-                result = host.take('P')
+                result = host.take_packet()
                 assert result[0] == 0x45 and result[9] == 17 and checksum(result[:20]) == 0
                 assert result[12:20] == socket.inet_aton(LOCAL) + socket.inet_aton(CLIENT_IP)
                 sport, p, size = struct.unpack_from('!3H', result, 20)
@@ -496,7 +581,7 @@ def tun_run(host, case, destination, flows, scale):
 def workload(args, case, workers, flows, root, nodes, cert, target, targets, upstream, inner_tls, iteration):
     configuration_text = configuration(case, workers, nodes, upstream)
     cert = cert if case in ('vless-tls', 'vless-vision') else None
-    with Host(args, workers, configuration_text, cert, root) as host:
+    with Host(args, workers, configuration_text, cert, root, args.tun_fd and case.startswith('tun-')) as host:
         listeners = host.listeners()
         ports, owners = zip(*listeners)
         if case not in ('dns', 'tun-tcp', 'tun-udp'):
@@ -508,7 +593,7 @@ def workload(args, case, workers, flows, root, nodes, cert, target, targets, ups
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
                 client.settimeout(5)
                 client.sendto(struct.pack('!6H', 4242, 0x100, 1, 0, 0, 0) + QUESTION, (LOCAL, ports[0]))
-                check_dns(client.recv(4096), 4242)
+                check_dns(client.recv(4096), 4242, args.dns_answers)
         profiler = None
         if args.sample_dir:
             path = Path(args.sample_dir) / f'{case}-{workers}w-{flows}f-{iteration}.txt'
@@ -517,10 +602,10 @@ def workload(args, case, workers, flows, root, nodes, cert, target, targets, ups
         try:
             destination = targets[target].server_address[1] if case != 'dns' else 0
             if case.startswith('tun-'):
-                result = tun_run(host, case, destination, flows, args.scale)
+                result = tun_run(host, case, destination, flows, args.scale, args.tun_batch)
             else:
                 result = sockets_run(host, case, ports, destination, inner_tls if case == 'vless-vision' else None,
-                                     flows, args.scale)
+                                     flows, args.scale, args.dns_answers)
         finally:
             if profiler:
                 profiler.wait(timeout=10)
@@ -536,6 +621,13 @@ def workload(args, case, workers, flows, root, nodes, cert, target, targets, ups
                       p50_us=statistics.median(lat) / 1000, p95_us=sorted(lat)[(95 * len(lat) - 1) // 100] / 1000,
                       cpu_ms=(after[0] + after[1] - before[0] - before[1]) / 1000, rss_mib=after[2] / MIB,
                       engine_peak_mib=after[3] / MIB, listener_owners=owners)
+        if case in ('tun-tcp', 'tun-udp') and len(after) >= 13:
+            posts, packets = after[11] - before[11], after[12] - before[12]
+            values.update(packet_posts=posts, input_packets=packets, posts_per_packet=posts / packets,
+                          tun_source='fd' if args.tun_fd else 'sdk')
+        if args.loopback_packets:
+            transmitted = after[-1] - before[-1]
+            values.update(loopback_packets_per_mib=transmitted / mb, loopback_packets_s=transmitted / (ns / 1e9))
         if has_counts:
             for i, key in enumerate(('alloc', 'read', 'write', 'vector'), 5):
                 values[key + '_per_mib'] = (after[i] - before[i]) / mb
@@ -557,10 +649,17 @@ def main():
     parser.add_argument('--flows', default='1,8,64')
     parser.add_argument('--repeats', default=5, type=int)
     parser.add_argument('--scale', default=1, type=int, help='multiply measurement rounds; startup/latency unchanged')
+    parser.add_argument('--tun-batch', default=1, type=int, choices=range(1, 33), metavar='1..32',
+                        help='submit at most this many already-ready TUN data packets per admission')
+    parser.add_argument('--tun-fd', action='store_true', help='feed TUN cases through an adopted datagram socket FD')
+    parser.add_argument('--dns-answers', default=1, type=int, choices=range(1, 17), metavar='1..16',
+                        help='answer records per DNS cache hit')
     parser.add_argument('--sing-box')
     parser.add_argument('--xray')
     parser.add_argument('--counts', help='Darwin-only interposition library (separate pass; ignore wall time)')
     parser.add_argument('--sample-dir', help='Darwin-only sample outputs (separate pass, use --scale)')
+    parser.add_argument('--loopback-packets', action='store_true',
+                        help='Linux lo TX counts; requires an isolated network namespace for meaningful counts')
     args = parser.parse_args()
     selected = parse_list(args.cases)
     workers = parse_list(args.workers, type_=int)
@@ -569,6 +668,8 @@ def main():
     assert args.scale >= 1 and args.repeats >= 1
     if (args.counts or args.sample_dir) and sys.platform != 'darwin':
         parser.error('--counts and --sample-dir require macOS')
+    if args.loopback_packets and not sys.platform.startswith('linux'):
+        parser.error('--loopback-packets requires Linux')
     if args.sample_dir and (args.counts or args.compare_host):
         parser.error('sample separately from counters or comparisons')
     if args.sample_dir:
@@ -587,7 +688,7 @@ def main():
         nodes, cert, inner, tls = peers(args, root, stack, set(selected))
         targets = {'tcp': stack.enter_context(server(TCPServer, TCPHandler)),
                    'udp': stack.enter_context(server(UDPServer, UDPHandler)), 'vless-vision': inner}
-        upstream = stack.enter_context(server(UDPServer, UDPHandler, dns=True))
+        upstream = stack.enter_context(server(UDPServer, UDPHandler, dns=args.dns_answers))
         cells = [(case, w, n) for n in flows for case in selected for w in workers]
         for repeat in range(args.repeats):
             # Rotate and reverse the matrix across rounds; variants span the same run.
