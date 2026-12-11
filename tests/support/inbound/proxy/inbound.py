@@ -213,13 +213,13 @@ def http(conn):
     conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: ' + str(len(result)).encode() + b'\r\nConnection: close\r\n\r\n' + result)
 
 
-def socks(h, peer, auth=False, command=1, coalesced=False, host=None):
+def socks(h, peer, auth=False, command=1, coalesced=False, host=None, early=b''):
     conn = h.connect()
     greeting = b'\x05\x01' + (b'\x02' if auth else b'\x00')
     credentials = b'\x01\x04user\x04pass' if auth else b''
     request = b'\x05' + bytes([command, 0]) + address(host or peer.host, peer.port)
     if coalesced:
-        conn.sendall(greeting + credentials + request)
+        conn.sendall(greeting + credentials + request + early)
     else:
         for byte in greeting:
             conn.sendall(bytes([byte]))
@@ -521,11 +521,12 @@ def test(binary):
                     assert all_bytes(conn) == b'half-close'
             if protocol != 1:
                 for coalesced in [False, True]:
-                    with socks(h, tcp, auth, coalesced=coalesced)[0] as conn:
+                    early = b'buffered with the handshake' if coalesced else b''
+                    with socks(h, tcp, auth, coalesced=coalesced, early=early)[0] as conn:
                         content = os.urandom(200000)
                         conn.sendall(content)
                         conn.shutdown(socket.SHUT_WR)
-                        assert all_bytes(conn) == content
+                        assert all_bytes(conn) == early + content
                 with socks(h, tcp, auth, host='localhost')[0] as conn:
                     conn.sendall(b'domain')
                     assert exact(conn, 6) == b'domain'

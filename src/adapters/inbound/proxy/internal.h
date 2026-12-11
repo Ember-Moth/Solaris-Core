@@ -57,6 +57,7 @@ struct proxy_connection {
     size_t upgrade_offset;
     int upgrade_writing, upgrade_settled, http_upgraded;
     solaris_buffer_t *header, *reply;
+    const solaris_buffer_t *stream_pending;
     uint8_t *input;
     size_t input_length, input_capacity;
     uint8_t username[256];

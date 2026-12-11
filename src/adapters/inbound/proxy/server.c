@@ -24,6 +24,8 @@ void solaris_proxy_cancel(proxy_connection_t *c, solaris_status_t status)
 static void connection_cancel(void *context)
 {
     proxy_connection_t *c = context;
+    solaris_buffer_release(c->stream_pending);
+    c->stream_pending = NULL;
     if (c->native)
         (void)solaris_stream_close(c->native);
     if (c->route_job)
@@ -503,8 +505,11 @@ static void stream_input(proxy_connection_t *c)
 {
     if (!c->reading || c->scope.cancelled)
         return;
-    solaris_buffer_t *data = NULL;
-    if (c->header) {
+    const solaris_buffer_t *data = NULL;
+    if (c->stream_pending) {
+        data = c->stream_pending;
+        c->stream_pending = NULL;
+    } else if (c->header) {
         data = c->header;
         c->header = NULL;
     } else if (c->upgrade && !c->http_upgraded) {
@@ -512,22 +517,26 @@ static void stream_input(proxy_connection_t *c)
         return;
     } else if (c->http && !c->http_connect && !c->http_upgraded) {
         size_t used;
-        solaris_status_t rc = solaris_http_request_body(c->http, c->input, c->input_length, &used, &data);
+        solaris_buffer_t *body = NULL;
+        solaris_status_t rc = solaris_http_request_body(c->http, c->input, c->input_length, &used, &body);
         if (rc != SOLARIS_OK) {
             c->inbound->stats.protocol_failed++;
             solaris_proxy_cancel(c, rc);
             return;
         }
+        data = body;
         solaris_proxy_consume(c, used);
         if (solaris_http_request_complete(c->http))
             c->input_length = 0; /* never forward another request */
     } else if (c->input_length) {
+        solaris_buffer_t *prefix = NULL;
         solaris_status_t rc =
-            solaris_buffer_copy(solaris_executor_budget(c->scope.owner), c->input, c->input_length, &data);
+            solaris_buffer_copy(solaris_executor_budget(c->scope.owner), c->input, c->input_length, &prefix);
         if (rc != SOLARIS_OK) {
             solaris_proxy_cancel(c, rc);
             return;
         }
+        data = prefix;
         c->input_length = 0;
     }
     if (data) {
@@ -620,12 +629,20 @@ static void native_data(void *context, solaris_stream_t *stream, const solaris_b
         return;
     (void)solaris_stream_set_reading(stream, 0);
     size_t n = solaris_buffer_length(buffer);
-    if (n > c->input_capacity - c->input_length) {
+    size_t pending = c->stream_pending ? solaris_buffer_length(c->stream_pending) : 0u;
+    if (n > c->input_capacity - c->input_length - pending) {
         solaris_proxy_cancel(c, SOLARIS_EOVERFLOW);
         return;
     }
-    memcpy(c->input + c->input_length, solaris_buffer_data(buffer), n);
-    c->input_length += n;
+    if (n && c->protocol == SOLARIS_INBOUND_SOCKS5 && c->state == PROXY_STREAM &&
+        !c->reply && !c->input_length && !c->stream_pending) {
+        /* Native reading stays paused until the deferred stream pump drains this. */
+        solaris_buffer_retain(buffer);
+        c->stream_pending = buffer;
+    } else {
+        memcpy(c->input + c->input_length, solaris_buffer_data(buffer), n);
+        c->input_length += n;
+    }
     c->activity_ns = solaris_executor_now_ns(c->scope.owner);
     solaris_proxy_schedule(c);
 }
