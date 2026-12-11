@@ -61,12 +61,22 @@ class Runtime:
 class DualStackPeer(Peer):
     def __init__(self):
         self.handler = echo
-        self.s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-        self.s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-        self.s.bind(('::1', 0))
-        self.host, self.port = self.s.getsockname()[:2]
-        self.v4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.v4.bind(('127.0.0.1', self.port))
+        # The IPv6 ephemeral port may already be taken on IPv4 by a parallel
+        # test; pick another pair instead of failing with EADDRINUSE.
+        for attempt in range(32):
+            self.s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            self.s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            self.s.bind(('::1', 0))
+            self.host, self.port = self.s.getsockname()[:2]
+            self.v4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                self.v4.bind(('127.0.0.1', self.port))
+                break
+            except OSError:
+                self.v4.close()
+                self.s.close()
+                if attempt == 31:
+                    raise
         self.errors = queue.Queue()
         for sock in (self.s, self.v4):
             sock.listen(32)
