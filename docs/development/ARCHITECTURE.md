@@ -77,6 +77,17 @@ flowchart TD
 接口采用 opaque state、C 结构体和 const vtable 组合。规则、DNS upstream、provider 使用各自的窄接口，不加入一个覆盖所有业务的巨型 vtable。
 DNS upstream 传输（udp/tcp/tls/https）与 outbound 一样以清单描述符登记并可单独裁剪（`src/contracts/dns/transport.h`）；域名规范化与 EXACT/SUFFIX/KEYWORD 匹配是路由与 DNS 共用的独立组件（`src/core/domain/`）。
 
+`modules/builtin.json` 声明源码、依赖和可选能力；CMake 先按 `SOLARIS_ENABLE_*` 与 `prune_without` 的前置模块列表裁剪，再沿有效模块的 `requires` 拉入 `prune_without: true` 的内部组件，最后按清单顺序生成静态注册表。没有使用者的 codec、session、bridge 与 probe 不进入库；测试同样按实际构建能力登记。关闭 `SOLARIS_ENABLE_PROBE` 移除宿主显式 probe 的实现（SDK 可调用，返回 `SOLARIS_ENOTSUP`），不影响策略组探测。两种探测都关闭时才移除共享 HTTP probe。
+
+### 引擎服务契约
+
+`src/runtime/config/service.h` 定义 5 成员 `solaris_engine_service_t`：`name`、`prepare`、`commit`、`stop` 和 `release`。`engine_service` 清单条目生成静态表；配置事务只在已有阶段遍历启用的服务，不按模块名或构建宏派发。
+
+- prepare 先在后台计算独立资源，再在控制 owner 上装入候选配置。DNS 首次启动可等待 DNS owner 的完成通知；收到 ACK 后才投递候选配置的各 I/O owner，不提前发布。
+- commit 在发布围栏内重用同网络的健康测量，发布成功后切换 DNS 网络；健康调度器等退出围栏才激活新计划、取消旧计划。各服务保留自己的 owner、scope 与排空条件。release 在最后一个 bundle 引用仍受保护时断开弱引用，然后在围栏外释放资源。
+- 健康服务另外提供 2 成员 `health_control` 能力：手动选择后的健康重算与 `check_now`。关闭 `SOLARIS_ENABLE_GROUP_HEALTH` 后，该服务及控制能力不注册；无需为策略编译、提交或停机保留替代实现。
+- DNS 的离线配置与运行时入口各用窄描述符登记。`SOLARIS_ENABLE_DNS=OFF` 时整个 DNS 服务栈和 Fake-IP 一起移除；拨号仍可用系统 resolver，明确要求 DNS 服务或 strict DNS 的输入则拒绝。Fake-IP 候选池在 worker 0 准备、在发布围栏内移交，未发布的池在该 worker 排空时释放。
+
 ### 入站模块契约
 
 `src/contracts/inbound/module.h` 定义 6 成员 `solaris_inbound_module_t`：`name`（`[Listener]` 类型词）、`transports`、`address`（是否需要地址/端口位置参数）、`compile`、`free_config` 和 `create`。
@@ -87,7 +98,7 @@ DNS upstream 传输（udp/tcp/tls/https）与 outbound 一样以清单描述符�
 - 核心根据 `transports` 管理物理 TCP、UDP 或同端口 TCP+UDP 的 slot、owner、绑定覆盖、通配冲突、端口复用及失败回滚。`create` 在 owner 上接收窄 services（scope、路由、认证、观测与 resolver 等），不接收 manager，也不创建这些物理监听 socket。
 - 实例 ops 仅处理已接纳 stream、datagram、`retire` 和 `close`。核心从当前 publication 捕获 admission lease（UDP 同时保活物理回复端点）；模块可保留 lease 供旧流排空。`retire` 禁止新接纳、保留已有工作，`close` 取消并排空，owner scope 是最终析构屏障。
 - `transports = 0` 的入站（如 TUN）持有独立的 owner scope，不分配 socket slot。prepare 按 listener ID 注入宿主 packet attachment；模块从当前 publication 捕获不可变的 admission，和 socket 入站共用异步 route job。物理包源与配置代际分离，规则或控制视图变化不会替换相同的包源。DNS wire handler 接受两类入站的 TCP stream/UDP 请求，并使用其 admission 持有的 DNS binding 与 view。
-- TUN 的 stack owner 持有真实栈与 packet I/O；flow owner 按 TCP 四元组或 UDP 源端点固定，双方只经有界队列传递 owned buffer 和 admission。TCP bridge 对每个方向预留读 credit，半关闭等待两侧 DATA/FIN 排空；UDP stack owner 编码回包，流侧在 ACK 前保留 association 与租约。scope 分属各自 owner，停机通过预留完成节点交换 ACK，不跨线程 retain/release scope。
+- TUN 以 `tun_backend` 登记可选的 lwIP 和 system 工厂，编译与实例化共享同一张静态表。TUN 的 stack owner 持有真实栈与 packet I/O；flow owner 按 TCP 四元组或 UDP 源端点固定，双方只经有界队列传递 owned buffer 和 admission。TCP bridge 对每个方向预留读 credit，半关闭等待两侧 DATA/FIN 排空；UDP stack owner 编码回包，流侧在 ACK 前保留 association 与租约。scope 分属各自 owner，停机通过预留完成节点交换 ACK，不跨线程 retain/release scope。
 
 ### 嗅探模块契约
 
@@ -100,6 +111,8 @@ DNS upstream 传输（udp/tcp/tls/https）与 outbound 一样以清单描述符�
 `open` 在 owner 上以借用的不可变配置、信任对象和上游 carrier 发起连接，异步使用的数据由子流复制或持有。SS 在 TCP/UoT 的请求编码层与通用上游之间组合插件；原生 UDP 不变。
 
 ### TLS 安全模块契约
+
+`tls_backend` 登记传输层的 5 个入口（信任对象创建、持有、释放，TLS stream 打开和 ALPN 查询）。共享 probe、解析器和载体通过该能力实例化 TLS；关闭 TLS 后仅移除 TLS 路径，请求 TLS 时不会降级到明文。Shadowsocks 本身使用 crypto，可在无 TLS 的构建中保留。
 
 `src/transport/tls/security.h` 声明 `solaris_tls_security_module_t`，`modules/builtin.json` 的 `tls_security` 条目生成字段到描述符的查找表。支持 TLS 的出站在共享 `proxy_transport` 中选择并离线编译一个安全模块；无模块匹配的未知字段返回 ENOTSUP。
 安全模块提供自己的字段、编译和握手认证回调；每条连接在 owner 上创建并销毁握手状态。成功认证后仍使用原有 TLS stream，不加外层封装，不改变 Vision 的 raw 交接。普通 TLS 继续使用宿主的 PEM 信任与名称校验。

@@ -4,7 +4,7 @@
 #include "contracts/inbound/module.h"
 
 typedef struct solaris_tun solaris_tun_t;
-enum { SOLARIS_TUN_STACK_LWIP = 1, SOLARIS_TUN_STACK_SYSTEM = 2, SOLARIS_TUN_DNS_MAX_TARGETS = 16 };
+enum { SOLARIS_TUN_DNS_MAX_TARGETS = 16 };
 typedef struct solaris_tun_snapshot {
     uint64_t packets_in, packets_out, bytes_in, bytes_out;
     uint64_t malformed, unsupported, congested, udp_failed, tcp_failed;

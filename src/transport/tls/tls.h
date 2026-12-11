@@ -95,4 +95,20 @@ solaris_status_t solaris_tls_selected_alpn(solaris_stream_t *stream,
 /* REALITY adds Ed25519 for its authenticated certificate. */
 int solaris_tls_set_chrome_verify_prefs(struct ssl_st *ssl, int allow_ed25519);
 
+/* Optional TLS transport for callers that can also run without TLS. A
+ * non-null trust context always came from the registered backend. */
+typedef struct solaris_tls_backend {
+    solaris_status_t (*create_context)(solaris_budget_t *budget,
+        const void *ca_pem, size_t ca_pem_length, solaris_tls_context_t **out);
+    void (*retain_context)(solaris_tls_context_t *context);
+    void (*release_context)(solaris_tls_context_t *context);
+    solaris_status_t (*open)(solaris_executor_t *owner, solaris_tls_context_t *context,
+        const char *identity, uint16_t minimum_version, const solaris_tls_open_options_t *tls_options,
+        const solaris_stream_factory_t *carrier, const solaris_dialer_options_t *options,
+        const solaris_address_t *peer, const solaris_stream_callbacks_t *callbacks,
+        void *callback_context, solaris_stream_t **out);
+    solaris_status_t (*selected_alpn)(solaris_stream_t *stream, void *out, size_t capacity, size_t *length);
+} solaris_tls_backend_t;
+extern const solaris_tls_backend_t *const solaris_tls_backend;
+
 #endif

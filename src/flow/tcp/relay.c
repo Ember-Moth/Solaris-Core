@@ -1,7 +1,6 @@
 #include "contracts/flow/tcp.h"
 #include "contracts/policy/sniff.h"
 #include "observe/connections/tracker.h"
-#include "transport/stream/bridge.h"
 #include <assert.h>
 #include <string.h>
 
@@ -110,7 +109,7 @@ static void shut(void *context, solaris_status_t status)
         if (!relay->scope.cancelled && relay->side[0].eof && relay->side[1].eof &&
             relay->side[0].shutdown_done && relay->side[1].shutdown_done &&
             !relay->side[0].pending && !relay->side[1].pending) {
-            if (relay->bridge_side) solaris_stream_bridge_drained(relay->bridge_side->stream);
+            if (relay->bridge_side) relay->options.bridge_drained(relay->bridge_side->stream);
             else fail(relay, SOLARIS_OK);
         }
     }
@@ -142,7 +141,7 @@ static void pump(relay_side_t *side)
             else if (rc != SOLARIS_EAGAIN) fail(relay, rc);
         }
     } else if (side->stream && side->opened) {
-        if (peer == relay->bridge_side && !solaris_stream_bridge_want_writable(peer->stream)) return;
+        if (peer == relay->bridge_side && !relay->options.bridge_want_writable(peer->stream)) return;
         solaris_status_t rc = solaris_stream_set_reading(side->stream, 1);
         if (rc != SOLARIS_OK) fail(relay, rc);
     }
@@ -173,11 +172,11 @@ static void sniff_timeout(void *context, solaris_status_t status)
 static void begin_sniff(solaris_tcp_relay_t *relay)
 {
     relay_sniff_t *sniff = relay->sniff;
-    size_t capacity = solaris_sniff_prefix_limit(sniff->route.sniff);
+    size_t capacity = sniff->route.sniff->prefix_limit;
     if (capacity > relay->options.pending_byte_limit) capacity = relay->options.pending_byte_limit;
     solaris_status_t rc = solaris_buffer_allocate(solaris_executor_budget(relay->scope.owner), capacity, &sniff->prefix);
     if (rc == SOLARIS_OK)
-        rc = solaris_deadline_start(relay->scope.owner, solaris_sniff_timeout(sniff->route.sniff), sniff_timeout,
+        rc = solaris_deadline_start(relay->scope.owner, sniff->route.sniff->timeout_ms, sniff_timeout,
                                     relay, &relay->sniff_deadline);
     if (rc != SOLARIS_OK) { end_sniff(relay); return; }
     solaris_scope_retain(&relay->scope);
@@ -194,7 +193,7 @@ static void sniff_received(relay_side_t *side, const solaris_buffer_t *buffer)
     memcpy(data + used, solaris_buffer_data(buffer), copy);
     solaris_status_t rc = solaris_buffer_set_length(sniff->prefix, used + copy);
     assert(rc == SOLARIS_OK); (void)rc;
-    solaris_sniff_result_t result = solaris_sniff_apply(&sniff->route, &sniff->candidates, data, used + copy);
+    solaris_sniff_result_t result = sniff->route.sniff->apply(&sniff->route, &sniff->candidates, data, used + copy);
     if (result == SOLARIS_SNIFF_MORE && copy < room) return;
     if (copy < size) {
         side->next = buffer; side->next_offset = copy;
@@ -306,7 +305,9 @@ static solaris_status_t prepare(const solaris_tcp_relay_options_t *options,
     if (!out) return SOLARIS_EINVAL;
     *out = NULL;
     if (!options || !options->owner || !options->on_close || !options->pending_byte_limit ||
-        !inbound_callbacks || !context || (splice ? options->route != NULL || plan != NULL :
+        !inbound_callbacks || !context ||
+        ((options->bridge_want_writable == NULL) != (options->bridge_drained == NULL)) ||
+        (splice ? options->route != NULL || plan != NULL || !options->bridge_drained :
         (options->route ? plan != NULL : (!plan || !plan->outbound || !options->destination.port || options->tracker))))
         return SOLARIS_EINVAL;
     if (!solaris_executor_is_owner(options->owner) ||
@@ -319,7 +320,7 @@ static solaris_status_t prepare(const solaris_tcp_relay_options_t *options,
     if (rc != SOLARIS_OK) { solaris_memory_free(relay); return rc; }
     relay->options.route = NULL;
     relay->splice = splice;
-    if (splice || options->bridged) relay->bridge_side = &relay->side[splice ? 1 : 0];
+    if (options->bridge_drained) relay->bridge_side = &relay->side[splice ? 1 : 0];
     relay->status = SOLARIS_ECANCELLED;
     if (options->route) {
         solaris_route_options_t route = *options->route;

@@ -766,8 +766,8 @@ static solaris_status_t initialize_entry(association_t *entry, const packet_t *f
     if (entry->routed) {
         uint32_t candidates = solaris_sniff_candidates(&entry->route_options);
         const solaris_slice_t *payload = &first_packet->payload;
-        if (candidates && payload->length <= solaris_sniff_prefix_limit(entry->route_options.sniff))
-            (void)solaris_sniff_apply(&entry->route_options, &candidates,
+        if (candidates && payload->length <= entry->route_options.sniff->prefix_limit)
+            (void)entry->route_options.sniff->apply(&entry->route_options, &candidates,
                 solaris_buffer_data(payload->buffer) + payload->offset, payload->length);
         entry->route_options.done = route_completed;
         entry->route_options.user = entry;

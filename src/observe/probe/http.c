@@ -1,6 +1,5 @@
 #include "observe/probe/http.h"
 #include "observe/probe/http_codec.h"
-#include "solaris_builtin_modules.h"
 #include <assert.h>
 #include <string.h>
 
@@ -43,9 +42,7 @@ static void destroyed(void *context)
 {
     solaris_http_probe_t *probe = context; assert(probe->stream == NULL && probe->deadline == NULL && !probe->write_pending);
     if (probe->plan.outbound != NULL) { solaris_status_t rc = solaris_dial_plan_release(&probe->plan); assert(rc == SOLARIS_OK); (void)rc; }
-#if SOLARIS_HAS_TLS
-    solaris_tls_context_release(probe->trust);
-#endif
+    if (probe->trust) solaris_tls_backend->release_context(probe->trust);
     solaris_buffer_release(probe->request);
     if (probe->accepted) probe->done(probe->context, probe, &probe->result);
     solaris_scope_t *parent = probe->parent_scope;
@@ -114,14 +111,12 @@ static void closed(void *context, solaris_stream_t *stream, solaris_status_t sta
     solaris_scope_release(&probe->scope);
 }
 static const solaris_stream_callbacks_t callbacks = {opened, data, stream_eof, NULL, closed};
-#if SOLARIS_HAS_TLS
 static solaris_status_t carrier_open(void *context, solaris_executor_t *owner, const solaris_dialer_options_t *options,
     const solaris_address_t *peer, const solaris_stream_callbacks_t *cb, void *user, solaris_stream_t **out)
 {
     (void)options; (void)owner; solaris_http_probe_t *probe = context; assert(owner == probe->scope.owner);
     return solaris_outbound_open_stream(probe->plan.outbound, peer, cb, user, out);
 }
-#endif
 solaris_status_t solaris_http_probe_start(solaris_executor_t *owner, solaris_dial_plan_t *source,
     const solaris_http_probe_options_t *options, solaris_http_probe_fn done, void *context, solaris_http_probe_t **out)
 {
@@ -140,11 +135,8 @@ solaris_status_t solaris_http_probe_start(solaris_executor_t *owner, solaris_dia
     rc = solaris_http_probe_request(solaris_executor_budget(owner), options->url, &probe->target, &probe->request);
     if (rc == SOLARIS_OK && probe->target.address.family == SOLARIS_ADDRESS_DOMAIN && !(caps & SOLARIS_OUTBOUND_STREAM_DOMAIN)) rc = SOLARIS_ENOTSUP;
     if (rc == SOLARIS_OK && probe->target.tls) {
-#if SOLARIS_HAS_TLS
-        if (options->trust == NULL) rc = SOLARIS_EINVAL;
-#else
-        rc = SOLARIS_ENOTSUP;
-#endif
+        if (!solaris_tls_backend) rc = SOLARIS_ENOTSUP;
+        else if (!options->trust) rc = SOLARIS_EINVAL;
     }
     uint64_t now = solaris_executor_now_ns(owner), duration = options->timeout_ms * UINT64_C(1000000);
     if (rc == SOLARIS_OK && !options->deadline_ns && now > UINT64_MAX - duration) rc = SOLARIS_EOVERFLOW;
@@ -152,9 +144,7 @@ solaris_status_t solaris_http_probe_start(solaris_executor_t *owner, solaris_dia
     if (rc != SOLARIS_OK) { solaris_buffer_release(probe->request); solaris_memory_free(probe); return rc; }
     probe->result = (solaris_http_probe_result_t){.node_id = source->node_id, .selection_revision = source->selection_revision, .started_ns = now};
     probe->deadline_ns = options->deadline_ns ? options->deadline_ns : now + duration;
-#if SOLARIS_HAS_TLS
-    if (probe->target.tls) { probe->trust = options->trust; solaris_tls_context_retain(probe->trust); }
-#endif
+    if (probe->target.tls) { probe->trust = options->trust; solaris_tls_backend->retain_context(probe->trust); }
     rc = solaris_scope_init(&probe->scope, owner, cancelled, destroyed, probe);
     if (rc != SOLARIS_OK) { destroyed(probe); return rc; }
     if (options->parent_scope) {
@@ -177,14 +167,12 @@ solaris_status_t solaris_http_probe_start(solaris_executor_t *owner, solaris_dia
     } else probe->plan = *source;
     memset(source, 0, sizeof(*source)); probe->accepted = 1; *out = probe;
     if (solaris_executor_now_ns(owner) >= probe->deadline_ns) { settle(probe, SOLARIS_ETIMEDOUT); return SOLARIS_OK; }
-#if SOLARIS_HAS_TLS
     if (probe->target.tls) {
         solaris_stream_factory_t carrier = {.context = probe, .open = carrier_open};
         solaris_dialer_options_t dialer = {.pending_byte_limit = 4096u, .pending_request_limit = 1u, .read_chunk_size = 4096u, .open_timeout_ms = options->timeout_ms};
-        rc = solaris_tls_open(owner, probe->trust, probe->target.identity, SOLARIS_TLS_1_2, &carrier, &dialer,
-            &probe->target.address, &callbacks, probe, &probe->stream);
+        rc = solaris_tls_backend->open(owner, probe->trust, probe->target.identity, SOLARIS_TLS_1_2,
+            NULL, &carrier, &dialer, &probe->target.address, &callbacks, probe, &probe->stream);
     } else
-#endif
         rc = solaris_outbound_open_stream(probe->plan.outbound, &probe->target.address, &callbacks, probe, &probe->stream);
     if (rc == SOLARIS_OK) solaris_scope_retain(&probe->scope);
     else settle(probe, rc);

@@ -202,7 +202,6 @@ static void policy_contract(void) {
         DIRECT "[DNS Policy]\nDOMAIN,a.example,127.0.0.1\n",
         ENABLED "failover-rcodes=nxdomain\n",
         ENABLED "failover-rcodes=servfail,servfail\n",
-        DIRECT "[DNS]\nupstream=tcp://127.0.0.1:53?egress=REJECT\n",
         DIRECT "[DNS]\nupstream=tcp://127.0.0.1:53?egress=Missing\n",
         DIRECT "[DNS]\nupstream=tcp://127.0.0.1:53?egress=DIRECT&egress=DIRECT\n",
         DIRECT "[DNS]\nupstream=tcp://127.0.0.1:53?egress\n",
@@ -218,6 +217,8 @@ static void policy_contract(void) {
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
         invalid(bad[i], SOLARIS_EINVAL);
+    invalid(DIRECT "[DNS]\nupstream=tcp://127.0.0.1:53?egress=REJECT\n",
+            SOLARIS_HAS_BLOCK ? SOLARIS_EINVAL : SOLARIS_ENOTSUP);
     image = valid(ENABLED "[DNS Policy]\nDOMAIN,a.example,udp://127.0.0.1?egress=DIRECT\n");
     CHECK(!solaris_config_dns(image)->policies[0].servers.upstreams[0].egress_id);
     solaris_config_release(image);

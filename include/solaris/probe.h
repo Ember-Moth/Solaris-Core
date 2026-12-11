@@ -35,6 +35,7 @@ extern "C"
      * once after cleanup, including cancellation and engine stop/destroy.
      * Generic event.config_revision is zero: only the typed result identifies the
      * observed configuration. PROBE traffic is separate from USER logical bytes. */
+    /* When the SDK probe module is disabled, returns ENOTSUP without accepting an operation. */
     SOLARIS_API solaris_status_t solaris_engine_probe(solaris_engine_t *engine,
                                                       const solaris_probe_options_t *options,
                                                       solaris_probe_callback_t callback, void *context,

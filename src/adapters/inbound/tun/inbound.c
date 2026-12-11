@@ -3,8 +3,7 @@
 #include "solaris/engine.h"
 #include "contracts/flow/udp.h"
 #include "codec/ip/packet.h"
-#include "dns/listener/listener.h"
-#include "solaris_builtin_modules.h"
+#include "contracts/dns/module.h"
 #include <assert.h>
 #include <string.h>
 #include <uv.h>
@@ -447,6 +446,8 @@ solaris_status_t solaris_tun_create(const solaris_tun_options_t *options, solari
      * Open/configure it first, then use host packet I/O or a preconfigured fd. */
     if (options->stack == SOLARIS_TUN_STACK_SYSTEM && options->device.kind &&
         options->device.kind != SOLARIS_TUN_DEVICE_FD) return SOLARIS_ENOTSUP;
+    const solaris_tun_backend_t *backend = solaris_tun_backend_find(options->stack);
+    if (!backend || (options->dns_target_count && !solaris_dns_runtime)) return SOLARIS_ENOTSUP;
     size_t dns_bytes = options->dns_target_count * sizeof(*options->dns_targets);
     solaris_tun_t *tun = solaris_memory_allocate(solaris_executor_budget(options->owner), sizeof(*tun) + dns_bytes);
     if (!tun) return SOLARIS_ENOMEM;
@@ -463,7 +464,7 @@ solaris_status_t solaris_tun_create(const solaris_tun_options_t *options, solari
     if (rc != SOLARIS_OK) { uv_mutex_destroy(&tun->reply_mutex); solaris_memory_free(tun); return rc; }
     if (options->parent) solaris_scope_retain(options->parent);
     if (dns_bytes) {
-        rc = solaris_dns_client_listener_create(&tun->scope, &tun->dns);
+        rc = solaris_dns_runtime->client_listener(&tun->scope, &tun->dns);
         if (rc != SOLARIS_OK) goto fail;
     }
     solaris_udp_dispatcher_options_t udp; memset(&udp, 0, sizeof(udp));
@@ -488,13 +489,7 @@ solaris_status_t solaris_tun_create(const solaris_tun_options_t *options, solari
     stack.idle_timeout_ms = options->idle_timeout_ms; stack.include_all_networks = options->include_all_networks;
     stack.interface_index = options->interface_index;
     solaris_scope_retain(&tun->scope);
-    rc = SOLARIS_ENOTSUP;
-#if SOLARIS_HAS_TUN_LWIP
-    if (options->stack == SOLARIS_TUN_STACK_LWIP) rc = solaris_tun_lwip_create(&stack, &tun->stack);
-#endif
-#if SOLARIS_HAS_TUN_SYSTEM
-    if (options->stack == SOLARIS_TUN_STACK_SYSTEM) rc = solaris_tun_system_create(&stack, &tun->stack);
-#endif
+    rc = backend->create(&stack, &tun->stack);
     if (rc != SOLARIS_OK) { solaris_scope_release(&tun->scope); goto fail; }
     if (options->device.kind) {
         solaris_tun_device_options_t device = options->device;

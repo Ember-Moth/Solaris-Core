@@ -1,5 +1,4 @@
 #include "contracts/dns/exchange.h"
-#include "solaris_builtin_modules.h"
 #include <assert.h>
 #include <string.h>
 
@@ -81,9 +80,7 @@ static void destroyed(void *context)
     solaris_scope_t *parent = exchange->parent;
     solaris_dns_wire_release(exchange->query); solaris_dns_wire_release(exchange->response);
     solaris_buffer_release(exchange->frame); solaris_memory_free(exchange->receive);
-#if SOLARIS_HAS_TLS
-    solaris_tls_context_release(exchange->trust);
-#endif
+    if (exchange->trust) solaris_tls_backend->release_context(exchange->trust);
     solaris_memory_free(exchange);
     if (parent) solaris_scope_release(parent);
 }
@@ -198,20 +195,18 @@ static void udp_closed(void *context, solaris_datagram_t *datagram, solaris_stat
 static const solaris_datagram_callbacks_t udp_callbacks = {udp_opened, udp_packet, udp_writable, udp_closed};
 static void tcp_opened(void *context, solaris_stream_t *stream, solaris_status_t status)
 {
-    (void)stream; solaris_dns_exchange_t *exchange = context;
+    solaris_dns_exchange_t *exchange = context;
     if (!live(exchange)) return;
     if (status != SOLARIS_OK) { settle(exchange, status); return; }
-#if SOLARIS_HAS_TLS
     if (exchange->result.transport == SOLARIS_DNS_TRANSPORT_TLS) {
         size_t length = 0;
-        status = solaris_tls_selected_alpn(stream, exchange->result.selected_alpn,
+        status = solaris_tls_backend->selected_alpn(stream, exchange->result.selected_alpn,
             sizeof(exchange->result.selected_alpn), &length);
         if (status != SOLARIS_OK || (length && (length != 3 || memcmp(exchange->result.selected_alpn, "dot", 3)))) {
             settle(exchange, status == SOLARIS_OK ? SOLARIS_ENOTSUP : status); return;
         }
         exchange->result.selected_alpn_length = length;
     }
-#endif
     send_query(exchange);
 }
 static void tcp_data(void *context, solaris_stream_t *stream, const solaris_buffer_t *buffer)
@@ -266,16 +261,14 @@ static void start_tcp(solaris_dns_exchange_t *exchange)
     }
     if (rc == SOLARIS_OK && live(exchange)) {
         solaris_dialer_options_t options = dialer(exchange);
-#if SOLARIS_HAS_TLS
         if (exchange->result.transport == SOLARIS_DNS_TRANSPORT_TLS) {
             const uint8_t offer[] = {3, 'd', 'o', 't'};
             solaris_tls_open_options_t tls_options = {.alpn = offer, .alpn_length = sizeof(offer),
                 .require_alpn = exchange->options.tls_require_alpn, .deadline_ns = exchange->options.deadline_ns};
-            rc = solaris_tls_open_ex(exchange->scope.owner, exchange->trust, exchange->identity, SOLARIS_TLS_1_2,
+            rc = solaris_tls_backend->open(exchange->scope.owner, exchange->trust, exchange->identity, SOLARIS_TLS_1_2,
                 &tls_options, exchange->options.carrier.open ? &exchange->options.carrier : NULL, &options,
                 &exchange->options.upstream, &tcp_callbacks, exchange, &exchange->tcp);
         } else
-#endif
             rc = solaris_carrier_open(exchange->options.carrier.open ? &exchange->options.carrier : NULL,
                 exchange->scope.owner, &options, &exchange->options.upstream, &tcp_callbacks, exchange, &exchange->tcp);
         if (rc == SOLARIS_OK && exchange->settled) (void)solaris_stream_close(exchange->tcp);
@@ -311,16 +304,13 @@ solaris_status_t solaris_dns_exchange_start(solaris_executor_t *owner, const sol
     if (options->parent_scope && (options->parent_scope->cancelled || options->parent_scope->finishing)) return SOLARIS_ECLOSED;
     size_t identity_length = 0;
     if (options->transport == SOLARIS_DNS_TRANSPORT_TLS) {
-#if !SOLARIS_HAS_TLS
-        return SOLARIS_ENOTSUP;
-#else
+        if (!solaris_tls_backend) return SOLARIS_ENOTSUP;
         if (!options->tls_trust || !options->tls_identity ||
             (options->tls_require_alpn != 0 && options->tls_require_alpn != 1)) return SOLARIS_EINVAL;
         while (identity_length < 254 && options->tls_identity[identity_length]) ++identity_length;
         solaris_address_t identity;
         if (!identity_length || identity_length > 253 ||
             solaris_address_parse(options->tls_identity, 853, &identity) != SOLARIS_OK) return SOLARIS_EINVAL;
-#endif
     } else if (options->tls_trust || options->tls_identity || options->tls_require_alpn) return SOLARIS_EINVAL;
     if (options->transport == SOLARIS_DNS_TRANSPORT_UDP && (options->carrier.open || options->carrier.context))
         return SOLARIS_EINVAL;
@@ -345,15 +335,11 @@ solaris_status_t solaris_dns_exchange_start(solaris_executor_t *owner, const sol
     solaris_dns_exchange_t *exchange = solaris_memory_allocate(solaris_executor_budget(owner), sizeof(*exchange));
     if (!exchange) return SOLARIS_ENOMEM;
     memset(exchange, 0, sizeof(*exchange)); exchange->options = selected; exchange->done = done; exchange->context = context;
-#if SOLARIS_HAS_TLS
     if (selected.transport == SOLARIS_DNS_TRANSPORT_TLS) {
-        exchange->trust = selected.tls_trust; solaris_tls_context_retain(exchange->trust);
+        exchange->trust = selected.tls_trust; solaris_tls_backend->retain_context(exchange->trust);
         memcpy(exchange->identity, selected.tls_identity, identity_length + 1);
         exchange->options.tls_identity = exchange->identity;
     }
-#else
-    (void)identity_length;
-#endif
     exchange->query = query; solaris_dns_wire_retain(query);
     exchange->result = (solaris_dns_exchange_result_t){.view = selected.view, .upstream = selected.upstream,
         .transport = selected.transport, .started_ns = now, .status = SOLARIS_ECANCELLED};

@@ -1,5 +1,5 @@
 #include "dns/service/internal.h"
-#include "solaris_builtin_modules.h"
+#include "transport/tls/tls.h"
 #include <string.h>
 
 void solaris_dns_resolver_view_options_init(solaris_dns_resolver_view_options_t *o)
@@ -82,6 +82,7 @@ solaris_status_t solaris_dns_resolver_view_create(solaris_budget_t *budget,
         o->fakeip_filter_count > SOLARIS_DNS_MAX_FAKEIP_FILTERS || (o->fakeip_filter_count && !o->fakeip_filter))
         return SOLARIS_EINVAL;
     int egress = o->egress.acquire != NULL, trust = o->tls_trust != NULL;
+    if (trust && !solaris_tls_backend) return SOLARIS_ENOTSUP;
     size_t upstreams = 0, text = 0;
     for (size_t r = 0; r < SOLARIS_DNS_ROLE_COUNT; r++) {
         if (!valid_servers(&o->role[r], egress, trust, &text)) return SOLARIS_EINVAL;
@@ -143,9 +144,7 @@ solaris_status_t solaris_dns_resolver_view_create(solaris_budget_t *budget,
     if (o->hosts) solaris_hosts_retain(o->hosts);
     if (o->egress.retain) o->egress.retain(o->egress.context);
     if (o->fakeip.retain) o->fakeip.retain(o->fakeip.context);
-#if SOLARIS_HAS_TLS
-    if (o->tls_trust) solaris_tls_context_retain(o->tls_trust);
-#endif
+    if (trust) solaris_tls_backend->retain_context(o->tls_trust);
     *out = v; return SOLARIS_OK;
 }
 void solaris_dns_resolver_view_retain(const solaris_dns_resolver_view_t *v)
@@ -156,9 +155,7 @@ void solaris_dns_resolver_view_release(const solaris_dns_resolver_view_t *v)
         solaris_hosts_release(v->options.hosts);
         if (v->options.egress.release) v->options.egress.release(v->options.egress.context);
         if (v->options.fakeip.release) v->options.fakeip.release(v->options.fakeip.context);
-#if SOLARIS_HAS_TLS
-        solaris_tls_context_release(v->options.tls_trust);
-#endif
+        if (v->options.tls_trust) solaris_tls_backend->release_context(v->options.tls_trust);
         solaris_memory_free((void *)v);
     }
 }

@@ -3,42 +3,6 @@
 #include <stdio.h>
 #include <string.h>
 
-static const solaris_config_node_t *find_node(const solaris_config_t *image, uint64_t id) {
-    for (size_t i = 0; i < image->snapshot.node_count; ++i)
-        if (image->nodes[i].id == id)
-            return &image->nodes[i];
-    return NULL;
-}
-/* A leaf whose configured server is a name resolves it through the
- * PROXY_SERVER role; numeric servers and local nodes need no lookup. */
-static int node_server_lookup(const solaris_config_node_t *node) {
-    if (!node || !node->server)
-        return 0;
-    solaris_address_t address;
-    return solaris_address_parse(node->server, 1, &address) != SOLARIS_OK ||
-           address.family == SOLARIS_ADDRESS_DOMAIN;
-}
-int solaris_config_dns_egress_lookup(const solaris_config_t *image, uint64_t egress_id) {
-    if (!image || !egress_id)
-        return 0;
-    for (size_t i = 0; i < image->snapshot.group_count; ++i)
-        if (image->groups[i].id == egress_id)
-            return image->groups[i].server_lookup;
-    return node_server_lookup(find_node(image, egress_id));
-}
-static uint64_t egress_target(cfg_context_t *c, const char *name) {
-    if (!strcmp(name, "DIRECT"))
-        return 0;
-    if (!strcmp(name, "REJECT"))
-        return UINT64_MAX;
-    for (size_t i = 0; i < c->image->snapshot.node_count; ++i)
-        if (!strcmp(c->image->nodes[i].name, name))
-            return c->image->nodes[i].id;
-    for (size_t i = 0; i < c->image->snapshot.group_count; ++i)
-        if (!strcmp(c->image->groups[i].name, name))
-            return c->image->groups[i].id;
-    return UINT64_MAX;
-}
 static int decimal_port(const char *text, size_t size, uint16_t *out) {
     unsigned value = 0;
     if (!size)
@@ -187,12 +151,16 @@ static solaris_status_t parse_upstream(cfg_context_t *c, const char *text, solar
             }
             memcpy(name, eq + 1, name_length);
             name[name_length] = 0;
-            out->egress_id = egress_target(c, name);
-            if (out->egress_id == UINT64_MAX) {
-                out->egress_id = 0;
+            uint64_t id = cfg_target(c, name);
+            if (!id && (*message = cfg_trimmed_outbound(name)))
+                return SOLARIS_ENOTSUP;
+            if (!id || !strcmp(name, "REJECT")) {
                 *message = "DNS upstream egress must be DIRECT or a defined proxy node or group (not REJECT)";
                 return SOLARIS_EINVAL;
             }
+            /* The built-in name selects the native DNS socket path, also the
+             * default when no egress name was supplied. */
+            out->egress_id = id == c->image->direct_target ? 0 : id;
         } else {
             *message = "unknown DNS upstream parameter";
             return SOLARIS_ENOTSUP;
@@ -540,7 +508,7 @@ static void hosts(cfg_context_t *c, cfg_node_t *map, solaris_config_dns_t *dns) 
         }
     }
 }
-void cfg_dns_compile(cfg_context_t *c, cfg_node_t *root) {
+static void dns_compile(cfg_context_t *c, cfg_node_t *root) {
     cfg_node_t *map = cfg_field(root, "DNS"), *host_map = cfg_field(root, "Host"),
                *policy_section = cfg_field(root, "DNS Policy");
     if (!map && !host_map && !policy_section)
@@ -653,8 +621,12 @@ void cfg_dns_compile(cfg_context_t *c, cfg_node_t *root) {
         dns->validated_hosts = compiled;
 }
 
-void cfg_dns_validate_fakeip(cfg_context_t *c, cfg_node_t *root) {
+static void dns_validate(cfg_context_t *c, cfg_node_t *root) {
     const solaris_config_dns_t *dns = c->image->dns;
     if (dns && dns->fakeip && !c->errors)
         fakeip_conflicts(c, cfg_field(root, "DNS"), dns);
 }
+
+static void dns_release(solaris_config_dns_t *dns) { solaris_hosts_release(dns->validated_hosts); }
+const solaris_dns_config_module_t solaris_builtin_dns_config = {
+    .compile = dns_compile, .validate = dns_validate, .release = dns_release};

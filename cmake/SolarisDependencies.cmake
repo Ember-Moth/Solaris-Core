@@ -199,10 +199,13 @@ if("boringssl" IN_LIST SOLARIS_DEPENDENCIES)
     # C++ runtime dependency without exposing private crypto headers.
     foreach(runtime IN LISTS CMAKE_CXX_IMPLICIT_LINK_LIBRARIES)
         if(runtime MATCHES "^(stdc\\+\\+|c\\+\\+|c\\+\\+abi)$")
-            target_link_libraries(ssl "${runtime}")
+            target_link_libraries(crypto "${runtime}")
         endif()
     endforeach()
-    list(APPEND SOLARIS_PRIVATE_LIBRARIES ssl crypto)
+    if("tls" IN_LIST solaris_enabled_modules)
+        list(APPEND SOLARIS_PRIVATE_LIBRARIES ssl)
+    endif()
+    list(APPEND SOLARIS_PRIVATE_LIBRARIES crypto)
     # Imported targets created in the vendor subdirectory need not be visible
     # here, but the exported crypto link interface still references them.
     get_target_property(solaris_crypto_links crypto INTERFACE_LINK_LIBRARIES)

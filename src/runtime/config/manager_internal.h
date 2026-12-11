@@ -2,15 +2,12 @@
 #define SOLARIS_CONFIG_MANAGER_INTERNAL_H
 
 #include "runtime/config/manager.h"
-#include "solaris_builtin_modules.h"
 #include "runtime/config/modules.h"
 #include "runtime/config/worker.h"
 #include "runtime/config/slots.h"
 #include "runtime/config/publication.h"
 #include "runtime/config/control.h"
-#if SOLARIS_HAS_GROUP_HEALTH
-#include "runtime/config/health.h"
-#endif
+#include "runtime/config/service.h"
 #include "contracts/runtime/network.h"
 #include "contracts/config/dns.h"
 #include "contracts/dns/fakeip.h"
@@ -20,10 +17,10 @@
 #include <stdatomic.h>
 #include <uv.h>
 
-typedef struct solaris_config_bundle solaris_config_bundle_t;
 typedef struct solaris_config_owner solaris_config_owner_t;
 typedef struct solaris_config_binding solaris_config_binding_t;
-typedef struct solaris_config_request solaris_config_request_t;
+typedef struct solaris_health_plan solaris_health_plan_t;
+typedef struct solaris_health_runtime solaris_health_runtime_t;
 typedef struct solaris_config_dns_egress solaris_config_dns_egress_t;
 typedef struct solaris_config_source solaris_config_source_t;
 typedef struct solaris_config_source_input {
@@ -112,18 +109,17 @@ struct solaris_config_bundle {
     solaris_config_listener_info_t *infos;
     solaris_control_view_t *control;
     solaris_health_snapshot_t *health_snapshot; /* policy_mutex, like control */
-#if SOLARIS_HAS_GROUP_HEALTH
     solaris_health_plan_t *health;
-#endif
     solaris_network_snapshot_t *network;
     solaris_dns_resolver_view_t *dns_view;
     solaris_dns_binding_t *dns_binding;
+    solaris_dns_lookup_t dns_lookup;
     solaris_dns_lookup_view_t dns_lookup_view;
     solaris_config_dns_egress_t *dns_egress; /* borrowed through dns_view */
     size_t owner_count, binding_count, group_count, source_rebuild_count;
     uint64_t base_revision, revision, runtime_generation;
     solaris_bundle_state_t state;
-    int dns_pending, fakeip_enable;
+    int prepare_pending, fakeip_enable;
     atomic_uintptr_t fakeip_candidate; /* Private worker 0 store until commit transfers ownership. */
     solaris_config_request_t *request;
     solaris_prepared_config_t *prepared;
@@ -196,14 +192,7 @@ struct solaris_config_manager {
     int wake_pending, progressing;
     solaris_manager_lifecycle_t lifecycle;
     uint64_t generation, auth_serial, selection_serial;
-#if SOLARIS_HAS_GROUP_HEALTH
-    uv_timer_t health_timer; /* control owner, only initialized when needed */
-    solaris_config_bundle_t *health_active;
-    solaris_health_probe_backend_t health_probe; /* optional internal test injection before prepare */
-    uint64_t health_serial;
-    size_t health_in_flight;
-    int health_timer_initialized, health_timer_closing;
-#endif
+    solaris_health_runtime_t *health;
     /* One independent service per runtime generation, never a child of a
      * bundle. Its returned reference remains valid through the scope-done
      * control ACK, including when the service has become inert. */
@@ -235,7 +224,7 @@ void solaris_config_manager_schedule(solaris_config_manager_t *manager);
 void solaris_config_manager_progress(solaris_config_manager_t *manager);
 void solaris_config_bundle_retain(void *context);
 void solaris_config_bundle_release(void *context);
-void solaris_config_bundle_post_owners(solaris_config_bundle_t *bundle);
+void solaris_config_bundle_resume_owners(solaris_config_bundle_t *bundle, solaris_status_t status);
 
 /* Control owner under policy_mutex; caller has checked the active bundle.
  * On success consumes supplied replacements and returns old references. */
@@ -281,25 +270,5 @@ solaris_status_t solaris_config_slot_accept(void *context, solaris_config_slot_t
                                             const solaris_address_t *peer, const solaris_address_t *local,
                                             solaris_stream_t *stream, solaris_stream_callbacks_t *callbacks,
                                             void **stream_context);
-
-/* DNS runtime service, resolver view and upstream egress (dns_service.c) */
-void solaris_config_dns_init(solaris_config_manager_t *manager);
-solaris_status_t solaris_config_dns_prepare_view(solaris_config_request_t *request);
-void solaris_config_dns_prepare_bundle(solaris_config_bundle_t *bundle);
-void solaris_config_dns_follow(solaris_config_request_t *request);
-void solaris_config_dns_schedule_close(solaris_config_manager_t *manager);
-void solaris_config_dns_egress_bind(solaris_config_bundle_t *bundle);
-int solaris_config_dns_egress_detach(solaris_config_bundle_t *bundle);
-
-/* Engine-lifetime Fake-IP pool (fakeip.c) */
-solaris_status_t solaris_config_fakeip_prepare(solaris_config_bundle_t *bundle, solaris_executor_t *owner,
-                                               solaris_error_t *error);
-void solaris_config_fakeip_publish(solaris_config_bundle_t *bundle);
-void solaris_config_fakeip_discard(solaris_config_bundle_t *bundle);
-void solaris_config_fakeip_stop_owner(solaris_config_manager_t *manager, solaris_executor_t *owner);
-void solaris_config_fakeip_destroy(solaris_config_manager_t *manager);
-void solaris_config_fakeip_wire_dns(solaris_config_manager_t *manager, const solaris_config_dns_t *config,
-                                    solaris_dns_resolver_view_options_t *options);
-void solaris_config_fakeip_wire_route(solaris_config_manager_t *manager, solaris_route_options_t *out);
 
 #endif

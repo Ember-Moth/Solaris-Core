@@ -1,10 +1,6 @@
 #include "runtime/config/manager_internal.h"
 #include "api/common/error.h"
-
-struct solaris_fakeip_checkpoint {
-    solaris_buffer_t *bytes;
-    solaris_fakeip_checkpoint_manifest_t manifest;
-};
+#include "api/engine/fakeip.h"
 
 typedef struct export_request {
     solaris_fakeip_export_callback_t callback;
@@ -14,21 +10,6 @@ typedef struct export_request {
     solaris_fakeip_checkpoint_t *output;
     solaris_error_t error;
 } export_request_t;
-
-const void *solaris_fakeip_checkpoint_bytes(const solaris_fakeip_checkpoint_t *checkpoint,
-    size_t *length, solaris_fakeip_checkpoint_manifest_t *manifest)
-{
-    if (length) *length = checkpoint ? solaris_buffer_length(checkpoint->bytes) : 0;
-    if (manifest) *manifest = checkpoint ? checkpoint->manifest : (solaris_fakeip_checkpoint_manifest_t){0};
-    return checkpoint ? solaris_buffer_data(checkpoint->bytes) : NULL;
-}
-
-void solaris_fakeip_checkpoint_release(solaris_fakeip_checkpoint_t *checkpoint)
-{
-    if (!checkpoint) return;
-    solaris_buffer_release(checkpoint->bytes);
-    solaris_memory_free(checkpoint);
-}
 
 static solaris_status_t commit_seal(void *context, uint64_t *revision)
 {
@@ -82,11 +63,9 @@ static void dispose_export(void *context)
     solaris_memory_free(request);
 }
 
-solaris_status_t solaris_engine_export_fakeip_checkpoint(solaris_engine_t *engine, uint64_t seal_id,
+solaris_status_t solaris_config_fakeip_export(solaris_engine_t *engine, uint64_t seal_id,
     solaris_fakeip_export_callback_t callback, void *context, uint64_t *operation_id, solaris_error_t *error)
 {
-    if (operation_id) *operation_id = 0;
-    if (!engine || !seal_id || !callback || !operation_id) return solaris_error_set(error, SOLARIS_EINVAL, 0, NULL);
     export_request_t *request = solaris_memory_allocate(solaris_runtime_budget(engine), sizeof(*request));
     if (!request) return solaris_error_set(error, SOLARIS_ENOMEM, 0, NULL);
     *request = (export_request_t){.callback = callback, .context = context, .seal_id = seal_id};

@@ -146,15 +146,25 @@ static int register_name(cfg_context_t *c, cfg_node_t *n, const char *path, cons
     }
     return 1;
 }
-static uint64_t target(cfg_context_t *c, const char *name, int groups) {
+uint64_t cfg_target(cfg_context_t *c, const char *name) {
     for (size_t i = 0; i < c->image->snapshot.node_count; ++i)
         if (!strcmp(c->image->nodes[i].name, name))
             return c->image->nodes[i].id;
-    if (groups)
-        for (size_t i = 0; i < c->image->snapshot.group_count; ++i)
-            if (!strcmp(c->image->groups[i].name, name))
-                return c->image->groups[i].id;
+    for (size_t i = 0; i < c->image->snapshot.group_count; ++i)
+        if (!strcmp(c->image->groups[i].name, name))
+            return c->image->groups[i].id;
     return 0;
+}
+const char *cfg_trimmed_outbound(const char *name) {
+    if (!strcmp(name, "DIRECT"))
+        return "built-in DIRECT outbound is disabled in this build";
+    if (!strcmp(name, "REJECT"))
+        return "built-in REJECT outbound is disabled in this build";
+    return NULL;
+}
+static void target_fail(cfg_context_t *c, cfg_node_t *node, const char *path, const char *unknown) {
+    const char *message = cfg_trimmed_outbound(node->scalar);
+    cfg_fail(c, node, path, message ? SOLARIS_ENOTSUP : SOLARIS_EINVAL, message ? message : unknown);
 }
 /* Compiles one record through its module; the module owns every field, name,
  * default and range. Returns the compiled configuration or NULL after
@@ -270,6 +280,24 @@ static void node_compile(cfg_context_t *c, cfg_node_t *map, size_t index) {
             cfg_fail(c, server, path, SOLARIS_ENOMEM, "configuration memory budget exhausted");
     }
 }
+/* A leaf with a named server resolves it through the PROXY_SERVER role;
+ * numeric servers and local nodes need no lookup. */
+int solaris_config_dns_egress_lookup(const solaris_config_t *image, uint64_t id) {
+    if (!image || !id)
+        return 0;
+    for (size_t i = 0; i < image->snapshot.group_count; ++i)
+        if (image->groups[i].id == id)
+            return image->groups[i].server_lookup;
+    for (size_t i = 0; i < image->snapshot.node_count; ++i) {
+        const solaris_config_node_t *node = &image->nodes[i];
+        if (node->id != id || !node->server)
+            continue;
+        solaris_address_t address;
+        return solaris_address_parse(node->server, 1, &address) != SOLARIS_OK ||
+               address.family == SOLARIS_ADDRESS_DOMAIN;
+    }
+    return 0;
+}
 /* Explicit DFS frames keep compile stack use independent of DAG depth. */
 static void group_order(cfg_context_t *c, cfg_node_t **records) {
     solaris_config_t *image = c->image;
@@ -318,7 +346,7 @@ static void group_order(cfg_context_t *c, cfg_node_t **records) {
         }
     }
 }
-static void groups_compile(cfg_context_t *c, cfg_node_t *groups) {
+static void groups_compile(cfg_context_t *c, cfg_node_t *groups, cfg_node_t *mode) {
     solaris_config_t *image = c->image;
     size_t count = groups ? groups->count : 0;
     image->groups = cfg_alloc(&image->arena, (count + 1) * sizeof(*image->groups));
@@ -344,7 +372,7 @@ static void groups_compile(cfg_context_t *c, cfg_node_t *groups) {
             (solaris_config_group_t){.id = identity(name), .name = name, .module = module};
     }
     const solaris_group_module_t *manual = solaris_group_module_manual();
-    if (manual) {
+    if (manual && image->snapshot.node_count) {
         uint64_t id = identity("GLOBAL");
         for (size_t i = 0; i < image->snapshot.node_count; ++i)
             if (image->nodes[i].id == id)
@@ -356,7 +384,8 @@ static void groups_compile(cfg_context_t *c, cfg_node_t *groups) {
             (solaris_config_group_t){.id = id, .name = "GLOBAL", .module = manual};
         image->global_target = id;
     } else if (image->snapshot.mode == SOLARIS_MODE_GLOBAL) {
-        cfg_fail(c, groups, "General.mode", SOLARIS_ENOTSUP, "global mode is disabled in this build");
+        cfg_fail(c, mode, "General.mode", manual ? SOLARIS_EINVAL : SOLARIS_ENOTSUP,
+                 manual ? "global mode requires at least one outbound node" : "global mode is disabled in this build");
     }
     for (size_t i = 0; i < image->snapshot.group_count; ++i) {
         solaris_config_group_t *group = &image->groups[i];
@@ -387,9 +416,9 @@ static void groups_compile(cfg_context_t *c, cfg_node_t *groups) {
             char full[256];
             (void)snprintf(full, sizeof(full), "Proxy Group[%zu].members[%zu]", i, j);
             const char *ref = member->scalar;
-            ids[j] = member->length && member->length <= 127 ? target(c, ref, 1) : 0;
+            ids[j] = member->length && member->length <= 127 ? cfg_target(c, ref) : 0;
             if (!ids[j])
-                cfg_fail(c, member, full, SOLARIS_EINVAL, "unknown or invalid group member");
+                target_fail(c, member, full, "unknown or invalid group member");
             else {
                 for (size_t k = 0; k < j; ++k)
                     if (ids[k] == ids[j])
@@ -462,16 +491,16 @@ static void rules_compile(cfg_context_t *c, cfg_node_t *rules, cfg_node_t *gener
     for (cfg_node_t *item = rules->children; item; item = item->next, ++index) {
         char path[256];
         (void)snprintf(path, sizeof(path), "Rule[%zu]", index);
-        const char *parts[4] = {0};
+        cfg_node_t *parts[4] = {0};
         size_t n = 0;
         for (cfg_node_t *part = item->children; part; part = part->next) {
             if (n < 4)
-                parts[n] = part->scalar;
+                parts[n] = part;
             ++n;
         }
-        int is_final = n && !strcmp(parts[0], "FINAL"), no_resolve = 0;
+        int is_final = n && !strcmp(parts[0]->scalar, "FINAL"), no_resolve = 0;
         size_t expected = is_final ? 2 : 3;
-        if (!is_final && n == expected + 1 && !strcmp(parts[n - 1], "no-resolve"))
+        if (!is_final && n == expected + 1 && !strcmp(parts[n - 1]->scalar, "no-resolve"))
             no_resolve = 1;
         else if (n != expected) {
             cfg_fail(c, item, path, SOLARIS_EINVAL, "invalid rule field count or modifier");
@@ -482,9 +511,12 @@ static void rules_compile(cfg_context_t *c, cfg_node_t *rules, cfg_node_t *gener
                 cfg_fail(c, item, path, SOLARIS_EINVAL, "FINAL must occur once at the end");
             final = 1;
         }
-        uint64_t id = target(c, parts[is_final ? 1 : 2], 1);
+        cfg_node_t *ref = parts[is_final ? 1 : 2];
+        uint64_t id = cfg_target(c, ref->scalar);
         if (!id) {
-            cfg_fail(c, item, path, SOLARIS_EINVAL, "unknown rule target");
+            char full[256];
+            path_field(full, path, "target");
+            target_fail(c, ref, full, "unknown rule target");
             continue;
         }
         if (is_final) {
@@ -495,7 +527,7 @@ static void rules_compile(cfg_context_t *c, cfg_node_t *rules, cfg_node_t *gener
         }
         cfg_sink_t sink_state;
         solaris_config_sink_t sink = cfg_sink(c, &sink_state, path, item->line, item->column);
-        solaris_status_t rc = solaris_rule_builder_add(builder, parts[0], parts[1], no_resolve, id, &sink);
+        solaris_status_t rc = solaris_rule_builder_add(builder, parts[0]->scalar, parts[1]->scalar, no_resolve, id, &sink);
         if (rc != SOLARIS_OK && !sink_state.reported)
             cfg_fail(c, item, path, rc, "invalid or unsupported routing rule");
     }
@@ -703,11 +735,9 @@ void cfg_image_compile(cfg_context_t *c, cfg_node_t *root) {
             return;
         node_add(c, identity(module->builtin), module->builtin, module->name, module->udp_default, config, 0, 0);
     }
-    c->image->direct_target = target(c, "DIRECT", 0);
-    if (!c->image->direct_target || !target(c, "REJECT", 0)) {
-        cfg_fail(c, root, "Proxy", SOLARIS_ENOTSUP, "configuration requires built-in DIRECT and REJECT modules");
-        return;
-    }
+    c->image->direct_target = cfg_target(c, "DIRECT");
+    if (c->image->snapshot.mode == SOLARIS_MODE_DIRECT && !c->image->direct_target)
+        cfg_fail(c, get(general, "mode"), "General.mode", SOLARIS_ENOTSUP, cfg_trimmed_outbound("DIRECT"));
     if (proxies && !null_value(proxies)) {
         if (proxies->kind != CFG_SEQUENCE)
             cfg_fail(c, proxies, "Proxy", SOLARIS_EINVAL, "expected a sequence");
@@ -717,11 +747,21 @@ void cfg_image_compile(cfg_context_t *c, cfg_node_t *root) {
                 node_compile(c, item, i++);
         }
     }
-    groups_compile(c, get(root, "Proxy Group"));
+    groups_compile(c, get(root, "Proxy Group"), get(general, "mode"));
     rules_compile(c, get(root, "Rule"), general);
-    cfg_dns_compile(c, root);
+    if (solaris_dns_config_module)
+        solaris_dns_config_module->compile(c, root);
+    else {
+        const char *const dns_sections[] = {"DNS", "DNS Policy", "Host"};
+        for (size_t i = 0; i < sizeof(dns_sections) / sizeof(*dns_sections); ++i) {
+            cfg_node_t *section = get(root, dns_sections[i]);
+            if (section)
+                cfg_fail(c, section, dns_sections[i], SOLARIS_ENOTSUP, "DNS service is disabled in this build");
+        }
+    }
     listeners_compile(c, root, general);
-    cfg_dns_validate_fakeip(c, root);
+    if (solaris_dns_config_module)
+        solaris_dns_config_module->validate(c, root);
     uint64_t fingerprint = UINT64_C(14695981039346656037);
     for (size_t i = 0; i < c->image->snapshot.node_count; ++i) {
         fingerprint ^= c->image->nodes[i].id;

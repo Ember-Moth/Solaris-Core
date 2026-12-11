@@ -517,3 +517,6 @@ solaris_status_t solaris_tun_lwip_create(const solaris_tun_stack_options_t *opti
     if (rc != SOLARIS_OK) { stack_close_status(stack, rc); return rc; }
     solaris_scope_retain(&stack->scope); stack->accepted = 1; *out = &stack->public; return SOLARIS_OK;
 }
+
+const solaris_tun_backend_t solaris_tun_lwip_backend = {
+    .kind = SOLARIS_TUN_STACK_LWIP, .create = solaris_tun_lwip_create};

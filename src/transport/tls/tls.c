@@ -794,3 +794,7 @@ solaris_status_t solaris_tls_selected_alpn(solaris_stream_t *stream, void *out, 
     if (*length) memcpy(out, tls->selected_alpn, *length);
     return SOLARIS_OK;
 }
+
+const solaris_tls_backend_t solaris_builtin_tls_backend = {.create_context = solaris_tls_context_create,
+    .retain_context = solaris_tls_context_retain, .release_context = solaris_tls_context_release,
+    .open = solaris_tls_open_ex, .selected_alpn = solaris_tls_selected_alpn};

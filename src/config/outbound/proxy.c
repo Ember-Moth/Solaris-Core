@@ -1,5 +1,4 @@
 #include "config/outbound/proxy.h"
-#include "solaris_builtin_modules.h"
 #include <string.h>
 
 static int dns_identity(const solaris_address_t *name)
@@ -122,39 +121,30 @@ solaris_status_t solaris_proxy_transport_init(const solaris_proxy_config_t *conf
     const solaris_module_services_t *services, solaris_proxy_transport_t *transport)
 {
     memset(transport, 0, sizeof(*transport));
-#if SOLARIS_HAS_TLS
-    if (solaris_proxy_config_requirements(config) && services->trust == NULL) return SOLARIS_EINVAL;
-#else
-    if (config->tls) return SOLARIS_ENOTSUP;
-#endif
+    if (config->tls && !solaris_tls_backend) return SOLARIS_ENOTSUP;
+    if (solaris_proxy_config_requirements(config) && !services->trust) return SOLARIS_EINVAL;
     solaris_status_t rc = solaris_dialer_options_normalize(&services->dialer, &transport->dialer);
     if (rc != SOLARIS_OK) return rc;
     transport->dialer.lookup_view.role = SOLARIS_DNS_PROXY_SERVER;
     transport->server = config->server; transport->carrier = services->carrier;
     memcpy(transport->identity, config->identity, sizeof(transport->identity));
     transport->tls_minimum_version = config->tls_minimum_version == 0u ? SOLARIS_TLS_1_2 : config->tls_minimum_version;
-#if SOLARIS_HAS_TLS
     if (config->tls) {
         if (!config->security) transport->tls = services->trust;
         transport->security = config->security;
         transport->auth_config = config->auth_config;
         solaris_proxy_transport_retain(transport);
     }
-#endif
     return SOLARIS_OK;
 }
 void solaris_proxy_transport_retain(const solaris_proxy_transport_t *transport)
 {
-#if SOLARIS_HAS_TLS
-    if (transport->tls) solaris_tls_context_retain(transport->tls);
-#endif
+    if (transport->tls) solaris_tls_backend->retain_context(transport->tls);
     solaris_buffer_retain(transport->auth_config);
 }
 void solaris_proxy_transport_clear(solaris_proxy_transport_t *transport)
 {
-#if SOLARIS_HAS_TLS
-    solaris_tls_context_release(transport->tls);
-#endif
+    if (transport->tls) solaris_tls_backend->release_context(transport->tls);
     transport->tls = NULL;
     transport->security = NULL;
     solaris_buffer_release(transport->auth_config);
@@ -165,16 +155,14 @@ solaris_status_t solaris_proxy_transport_open(void *context, solaris_executor_t 
     const solaris_stream_callbacks_t *callbacks, void *callback_context, solaris_stream_t **out)
 {
     solaris_proxy_transport_t *transport = context;
-#if SOLARIS_HAS_TLS
     if (transport->tls || transport->security) {
         solaris_tls_open_options_t tls_options = {0};
         if (transport->security) {
             tls_options.auth = &transport->security->auth;
             tls_options.auth_config = transport->auth_config;
         }
-        return solaris_tls_open_ex(owner, transport->tls, transport->identity, transport->tls_minimum_version,
+        return solaris_tls_backend->open(owner, transport->tls, transport->identity, transport->tls_minimum_version,
             &tls_options, &transport->carrier, options, peer, callbacks, callback_context, out);
     }
-#endif
     return solaris_carrier_open(&transport->carrier, owner, options, peer, callbacks, callback_context, out);
 }

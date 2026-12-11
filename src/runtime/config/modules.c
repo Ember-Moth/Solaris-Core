@@ -1,9 +1,6 @@
 #include "runtime/config/modules.h"
 #include "api/common/error.h"
-#include "solaris_builtin_modules.h"
-#if SOLARIS_HAS_TLS
 #include "transport/tls/tls.h"
-#endif
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -14,14 +11,6 @@ struct solaris_config_module_set {
     solaris_config_t *image;
     struct solaris_tls_context *trust;
 };
-static void trust_release(struct solaris_tls_context *trust)
-{
-#if SOLARIS_HAS_TLS
-    solaris_tls_context_release(trust);
-#else
-    (void)trust;
-#endif
-}
 void solaris_config_module_set_retain(solaris_config_module_set_t *set)
 {
     if (set)
@@ -31,7 +20,8 @@ void solaris_config_module_set_release(solaris_config_module_set_t *set)
 {
     if (!set || atomic_fetch_sub_explicit(&set->references, 1, memory_order_acq_rel) != 1)
         return;
-    trust_release(set->trust);
+    if (set->trust)
+        solaris_tls_backend->release_context(set->trust);
     solaris_config_release(set->image);
     solaris_memory_free(set);
 }
@@ -92,18 +82,17 @@ solaris_status_t solaris_config_module_set_create(solaris_budget_t *budget, sola
         }
         if (trust_length > TRUST_LIMIT)
             return solaris_error_set(error, SOLARIS_EMSGSIZE, 0, "host TLS trust bundle exceeds its limit");
-#if SOLARIS_HAS_TLS
-        solaris_status_t rc = solaris_tls_context_create(budget, trust_pem, trust_length, &trust);
+        if (!solaris_tls_backend)
+            return solaris_error_set(error, SOLARIS_ENOTSUP, 0, "TLS is disabled in this build");
+        solaris_status_t rc = solaris_tls_backend->create_context(budget, trust_pem, trust_length, &trust);
         if (rc != SOLARIS_OK)
             return solaris_error_set(error, rc, 0,
                                      rc == SOLARIS_EINVAL ? "host TLS trust bundle is invalid" : NULL);
-#else
-        return solaris_error_set(error, SOLARIS_ENOTSUP, 0, "TLS is disabled in this build");
-#endif
     }
     solaris_config_module_set_t *set = solaris_memory_allocate(budget, sizeof(*set));
     if (!set) {
-        trust_release(trust);
+        if (trust)
+            solaris_tls_backend->release_context(trust);
         return solaris_error_set(error, SOLARIS_ENOMEM, 0, NULL);
     }
     atomic_init(&set->references, 1);

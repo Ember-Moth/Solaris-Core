@@ -9,6 +9,44 @@ static void owner_action(void *context);
 static void owner_prepare(void *context, solaris_status_t status);
 static void prepare_start_owners(solaris_config_request_t *request);
 
+static solaris_status_t services_prepare(solaris_service_prepare_t phase, solaris_config_request_t *request,
+                                         solaris_config_bundle_t *bundle)
+{
+    const solaris_engine_service_t *service;
+    for (size_t i = 0; (service = solaris_engine_service_at(i)); ++i) {
+        if (!service->prepare)
+            continue;
+        solaris_status_t rc = service->prepare(phase, request, bundle);
+        if (rc != SOLARIS_OK)
+            return rc;
+    }
+    return SOLARIS_OK;
+}
+static void services_commit(solaris_service_commit_t phase, solaris_config_request_t *request)
+{
+    const solaris_engine_service_t *service;
+    for (size_t i = 0; (service = solaris_engine_service_at(i)); ++i)
+        if (service->commit)
+            service->commit(phase, request);
+}
+static int services_stop(solaris_service_stop_t phase, solaris_config_manager_t *manager)
+{
+    const solaris_engine_service_t *service;
+    int drained = 1;
+    for (size_t i = 0; (service = solaris_engine_service_at(i)); ++i)
+        if (service->stop)
+            drained &= service->stop(phase, manager);
+    return drained;
+}
+static void services_release(solaris_service_release_t phase, solaris_config_request_t *request,
+                             solaris_config_bundle_t *bundle)
+{
+    const solaris_engine_service_t *service;
+    for (size_t i = 0; (service = solaris_engine_service_at(i)); ++i)
+        if (service->release)
+            service->release(phase, request, bundle);
+}
+
 void solaris_config_manager_retain(solaris_config_manager_t *manager)
 {
     atomic_fetch_add_explicit(&manager->references, 1, memory_order_relaxed);
@@ -121,7 +159,8 @@ static void owner_done_control(void *context)
 static void owner_done(void *context)
 {
     solaris_config_owner_t *owner = context;
-    if (owner->index == 0) solaris_config_fakeip_discard(owner->bundle);
+    if (owner->index == 0)
+        services_release(SOLARIS_SERVICE_RELEASE_OWNER_ZERO, NULL, owner->bundle);
     solaris_memory_free(owner->group_sequence);
     solaris_status_t rc = solaris_runtime_control_post(owner->bundle->manager->engine, &owner->done_node);
     assert(rc == SOLARIS_OK);
@@ -170,8 +209,8 @@ static solaris_status_t owner_create_worker(solaris_config_owner_t *owner)
         options.services.dialer.network_view_present = 1;
         options.services.dialer.allowed_families = (info.ipv4_available ? 1u : 0u) | (info.ipv6_available ? 2u : 0u);
     }
-    if (bundle->dns_binding) {
-        options.services.dialer.lookup = solaris_dns_binding_lookup(bundle->dns_binding);
+    if (bundle->dns_lookup.start) {
+        options.services.dialer.lookup = bundle->dns_lookup;
         options.services.dialer.lookup_view = bundle->dns_lookup_view;
     }
     options.services.diagnostic = solaris_log_service_diagnostic(bundle->manager->log);
@@ -188,7 +227,7 @@ static void owner_prepare(void *context, solaris_status_t status)
         status = owner_create_worker(owner);
     }
     if (status == SOLARIS_OK && owner->index == 0)
-        status = solaris_config_fakeip_prepare(bundle, owner->owner, &owner->error);
+        status = services_prepare(SOLARIS_SERVICE_PREPARE_OWNER_ZERO, NULL, bundle);
     if (status == SOLARIS_OK)
         status = solaris_config_owner_bind_listeners(owner);
     owner->status = status;
@@ -207,16 +246,24 @@ static void owner_prepare(void *context, solaris_status_t status)
         (void)rc;
     }
 }
-void solaris_config_bundle_post_owners(solaris_config_bundle_t *bundle)
+void solaris_config_bundle_resume_owners(solaris_config_bundle_t *bundle, solaris_status_t status)
 {
+    solaris_config_manager_t *manager = bundle->manager;
+    solaris_config_request_t *request = bundle->request;
+    bundle->prepare_pending = 0;
+    if (request->cancelled || manager->lifecycle != MANAGER_RUNNING || bundle->state != BUNDLE_PREPARING)
+        status = SOLARIS_ECANCELLED;
     for (size_t i = 0; i < bundle->owner_count; ++i) {
         solaris_config_owner_t *owner = &bundle->owners[i];
-        solaris_status_t rc = solaris_executor_post(owner->owner, owner_prepare, owner);
+        solaris_status_t rc = status == SOLARIS_OK ? solaris_executor_post(owner->owner, owner_prepare, owner) : status;
         if (rc != SOLARIS_OK) {
             owner->ready = owner->drained = 1;
             owner->status = rc;
+            if (status != SOLARIS_OK && request->error.code == rc)
+                owner->error = request->error;
         }
     }
+    solaris_config_manager_progress(manager);
 }
 static void owner_action(void *context)
 {
@@ -271,11 +318,7 @@ static void bundle_destroy_unlinked(solaris_config_bundle_t *bundle)
     solaris_config_module_set_release(bundle->set);
     solaris_control_view_release(bundle->control);
     solaris_health_snapshot_release(bundle->health_snapshot);
-#if SOLARIS_HAS_GROUP_HEALTH
-    solaris_config_health_plan_destroy(bundle->health);
-#endif
-    solaris_dns_binding_release(bundle->dns_binding);
-    solaris_dns_resolver_view_release(bundle->dns_view);
+    services_release(SOLARIS_SERVICE_RELEASE_BUNDLE, NULL, bundle);
     solaris_memory_free(bundle->infos);
     for (size_t i = 0; bundle->bindings && i < bundle->binding_count; ++i)
         solaris_config_source_release(bundle->bindings[i].source);
@@ -353,6 +396,18 @@ static void bundle_finish_prepare(solaris_config_bundle_t *bundle)
         bundle_abort(bundle);
     }
 }
+/* Services may let borrowers upgrade a weak bundle pointer under policy_mutex.
+ * Detach those pointers before giving up the final list reference. */
+static int bundle_detach(solaris_config_bundle_t *bundle)
+{
+    solaris_config_manager_t *manager = bundle->manager;
+    uv_mutex_lock(&manager->policy_mutex);
+    int idle = atomic_load_explicit(&bundle->references, memory_order_acquire) == 1;
+    if (idle)
+        services_release(SOLARIS_SERVICE_DETACH_BUNDLE, NULL, bundle);
+    uv_mutex_unlock(&manager->policy_mutex);
+    return idle;
+}
 void solaris_config_manager_progress(solaris_config_manager_t *manager)
 {
     if (manager->progressing)
@@ -360,7 +415,7 @@ void solaris_config_manager_progress(solaris_config_manager_t *manager)
     manager->progressing = 1;
     for (solaris_config_bundle_t *bundle = manager->bundles, *next; bundle; bundle = next) {
         next = bundle->next;
-        int ready = !bundle->dns_pending, drained = !bundle->dns_pending;
+        int ready = !bundle->prepare_pending, drained = !bundle->prepare_pending;
         for (size_t i = 0; i < bundle->owner_count; ++i) {
             ready &= bundle->owners[i].ready;
             drained &= bundle->owners[i].drained;
@@ -382,7 +437,7 @@ void solaris_config_manager_progress(solaris_config_manager_t *manager)
         if (bundle->state >= BUNDLE_RETIRING && drained &&
             atomic_load_explicit(&bundle->references, memory_order_acquire) == 1 &&
             (manager->lifecycle == MANAGER_RUNNING || solaris_config_slots_drained(manager->slots)) &&
-            solaris_config_dns_egress_detach(bundle)) {
+            bundle_detach(bundle)) {
             solaris_config_request_t *request = bundle->request;
             if (request) {
                 request->bundle = NULL;
@@ -401,7 +456,7 @@ static void prepare_work(uv_work_t *work)
     request->status = solaris_config_module_set_create(request->manager->budget, request->image, request->trust,
                                                        request->trust_length, &request->set, &request->error);
     if (request->status == SOLARIS_OK)
-        request->status = solaris_config_dns_prepare_view(request);
+        request->status = services_prepare(SOLARIS_SERVICE_PREPARE_WORK, request, NULL);
 }
 static void prepare_after_work(uv_work_t *work, int status)
 {
@@ -446,12 +501,7 @@ static solaris_status_t bundle_allocate(solaris_config_request_t *request, solar
     bundle->manager = manager;
     bundle->network = request->network;
     request->network = NULL;
-    bundle->dns_view = request->dns_view;
-    request->dns_view = NULL;
-    bundle->dns_egress = request->dns_egress;
-    request->dns_egress = NULL;
     atomic_init(&bundle->fakeip_candidate, 0);
-    bundle->dns_lookup_view = request->dns_lookup_view;
     atomic_init(&bundle->references, 1);
     bundle->owner_count = owner_count;
     bundle->binding_count = listener_count;
@@ -469,13 +519,11 @@ static solaris_status_t bundle_allocate(solaris_config_request_t *request, solar
     }
     memset(bundle->owners, 0, owner_count * sizeof(*bundle->owners));
     memset(bundle->infos, 0, listener_count * sizeof(*bundle->infos));
-#if SOLARIS_HAS_GROUP_HEALTH
-    rc = solaris_config_health_prepare(bundle, request->image);
+    rc = services_prepare(SOLARIS_SERVICE_PREPARE_BUNDLE, request, bundle);
     if (rc != SOLARIS_OK) {
         bundle_destroy_unlinked(bundle);
         return rc;
     }
-#endif
     /* The base was pinned before asynchronous module preparation. Never
      * silently rebase a candidate over a commit that happened meanwhile.
      * Keep the final revision available for a stop tombstone, even at the
@@ -548,7 +596,6 @@ static void prepare_start_owners(solaris_config_request_t *request)
         finish_request(request, rc);
         return;
     }
-    solaris_config_dns_egress_bind(bundle);
     bundle->set = request->set;
     request->set = NULL;
     bundle->state = BUNDLE_PREPARING;
@@ -559,11 +606,11 @@ static void prepare_start_owners(solaris_config_request_t *request)
     /* Base/auth metadata is now copied. Do not keep the old runtime lease
      * through rollback callbacks: stop must be able to drain that old bundle. */
     solaris_snapshot_ref_release(&request->base);
-    if (bundle->dns_view)
-        solaris_config_dns_prepare_bundle(bundle);
+    rc = services_prepare(SOLARIS_SERVICE_PREPARE_OWNERS, request, bundle);
+    if (rc == SOLARIS_OK && bundle->prepare_pending)
+        solaris_config_manager_progress(manager);
     else
-        solaris_config_bundle_post_owners(bundle);
-    solaris_config_manager_progress(manager);
+        solaris_config_bundle_resume_owners(bundle, rc);
 }
 static solaris_status_t prepare_start(void *context, solaris_engine_t *engine, solaris_runtime_operation_t *operation)
 {
@@ -637,9 +684,7 @@ static solaris_status_t commit_publish(void *context, uint64_t *revision)
     solaris_control_view_migrate(bundle->control, solaris_config_module_set_image(bundle->set),
                                  old ? old->control : NULL, old ? solaris_config_module_set_image(old->set) : NULL,
                                  manager->selection_serial + 1);
-#if SOLARIS_HAS_GROUP_HEALTH
-    solaris_config_health_rebase(bundle, old);
-#endif
+    services_commit(SOLARIS_SERVICE_BEFORE_PUBLISH, request);
     solaris_snapshot_ref_t next = {.context = bundle,
                                    .retain = solaris_config_bundle_retain,
                                    .release = solaris_config_bundle_release,
@@ -648,8 +693,7 @@ static solaris_status_t commit_publish(void *context, uint64_t *revision)
     solaris_status_t rc = solaris_publication_publish(manager->publication, bundle->base_revision, &next, &actual);
     if (rc == SOLARIS_OK) {
         manager->selection_serial++;
-        solaris_config_fakeip_publish(bundle);
-        solaris_config_dns_follow(request);
+        services_commit(SOLARIS_SERVICE_PUBLISHED, request);
         bundle->state = BUNDLE_ACTIVE;
         bundle->request = NULL;
         if (old)
@@ -671,9 +715,7 @@ static void commit_complete(solaris_config_request_t *request, solaris_status_t 
      * while runtime_operation_finish holds the cancellation mutex. */
     solaris_snapshot_ref_release(&request->base);
     if (status == SOLARIS_OK) {
-#if SOLARIS_HAS_GROUP_HEALTH
-        solaris_config_health_activate(manager, request->bundle);
-#endif
+        services_commit(SOLARIS_SERVICE_ACTIVATE, request);
         request->operation = NULL;
         request->bundle = NULL;
         prepared_drop(request->prepared); /* release candidate's internal metadata ref */
@@ -832,7 +874,7 @@ static void request_dispose(void *context)
         solaris_prepared_config_release(request->prepared);
     solaris_snapshot_ref_release(&request->base);
     solaris_config_module_set_release(request->set);
-    solaris_dns_resolver_view_release(request->dns_view);
+    services_release(SOLARIS_SERVICE_RELEASE_REQUEST, request, NULL);
     solaris_network_snapshot_release(request->network);
     solaris_config_release(request->image);
     if (request->trust) {
@@ -853,10 +895,7 @@ static solaris_status_t manager_stop(void *context, int destroy)
         manager->lifecycle = MANAGER_DESTROYING;
     else if (manager->lifecycle == MANAGER_RUNNING)
         manager->lifecycle = MANAGER_STOPPING;
-    solaris_config_dns_schedule_close(manager);
-#if SOLARIS_HAS_GROUP_HEALTH
-    solaris_config_health_stop(manager, destroy);
-#endif
+    (void)services_stop(destroy ? SOLARIS_SERVICE_CLOSE : SOLARIS_SERVICE_STOP, manager);
     solaris_snapshot_ref_t old = {0};
     uv_mutex_lock(&manager->policy_mutex);
     solaris_status_t rc = solaris_publication_acquire(manager->publication, &old);
@@ -888,27 +927,23 @@ static int manager_drained(void *context)
     solaris_config_manager_t *manager = context;
     solaris_config_manager_progress(manager);
     uv_mutex_lock(&manager->mutex);
-    int queued = manager->wake_pending || manager->dns_close_pending;
+    int queued = manager->wake_pending || !services_stop(SOLARIS_SERVICE_DRAINED, manager);
     uv_mutex_unlock(&manager->mutex);
-#if SOLARIS_HAS_GROUP_HEALTH
-    if (manager->health_timer_closing || manager->health_in_flight)
-        return 0;
-#endif
-    return !manager->bundles && !manager->preparing && !queued && manager->dns_state == DNS_RUNTIME_OFF &&
+    return !manager->bundles && !manager->preparing && !queued &&
            solaris_config_slots_drained(manager->slots) && solaris_tracker_drained(manager->tracker) &&
            solaris_log_service_drained(manager->log);
 }
 static void manager_destroy(void *context)
 {
     solaris_config_manager_t *manager = context;
-    assert(!manager->bundles && !manager->preparing && manager->dns_state == DNS_RUNTIME_OFF && !manager->dns_service);
+    assert(!manager->bundles && !manager->preparing);
+    (void)services_stop(SOLARIS_SERVICE_DESTROY, manager);
     uv_mutex_lock(&manager->mutex);
     manager->engine = NULL;
     manager->wake_pending = 0;
     uv_mutex_unlock(&manager->mutex);
     solaris_publication_destroy(manager->publication);
     manager->publication = NULL;
-    solaris_config_fakeip_destroy(manager);
     solaris_status_t rc = solaris_config_slots_destroy(manager->slots);
     assert(rc == SOLARIS_OK);
     (void)rc;
@@ -954,7 +989,6 @@ solaris_status_t solaris_config_manager_ensure(solaris_engine_t *engine, solaris
     manager->engine = engine;
     manager->budget = solaris_runtime_budget(engine);
     manager->wake = (solaris_control_completion_t){.run = manager_wake, .context = manager};
-    solaris_config_dns_init(manager);
     solaris_status_t rc = solaris_publication_create(manager->budget, &manager->publication);
     if (rc == SOLARIS_OK)
         rc = solaris_config_slots_create(manager->budget, solaris_config_slot_accept, solaris_config_slot_packet,

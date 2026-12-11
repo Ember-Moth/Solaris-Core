@@ -19,7 +19,10 @@ typedef struct solaris_tcp_relay_options {
      * routing; close cancels the job and discards any delayed result. */
     const solaris_route_options_t *route;
     solaris_tracker_t *tracker; /* Optional for routed admission. */
-    int bridged; /* Inbound is one side of a stream bridge. */
+    /* Optional bridge backpressure and half-close coordination. The pair
+     * applies to the inbound side of a routed relay, or side 1 of a splice. */
+    int (*bridge_want_writable)(solaris_stream_t *stream);
+    void (*bridge_drained)(solaris_stream_t *stream);
 } solaris_tcp_relay_options_t;
 /* Owner-only. On success consumes/clears plan and installs the callbacks for
  * an accepted, initially paused inbound stream. That stream must then deliver

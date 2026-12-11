@@ -4,7 +4,7 @@
 #include <string.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
-#define PREFIX "[General]\nconfig-version=1\nmode=direct\n[Proxy]\nedge = "
+#define PREFIX "[General]\nconfig-version=1\nmode=rule\n[Proxy]\nedge = "
 #define VLESS PREFIX "vless, 127.0.0.1, 443, uuid=00112233-4455-6677-8899-aabbccddeeff"
 #define ANYTLS PREFIX "anytls, 127.0.0.1, 443, password=integration-password"
 #define SOCKS PREFIX "socks5, 127.0.0.1, 443"
@@ -14,7 +14,7 @@
 static void check(const char *node, const char *params, solaris_status_t expected, const char *path, const char *message)
 {
     char text[1024];
-    int length = snprintf(text, sizeof(text), "%s%s\n", node, params);
+    int length = snprintf(text, sizeof(text), "%s%s\n[Rule]\nFINAL,edge\n", node, params);
     CHECK(length > 0 && (size_t)length < sizeof(text));
     solaris_config_t *image = NULL;
     solaris_diagnostics_t *diagnostics = NULL;

@@ -1,4 +1,5 @@
 #include <solaris/platform.h>
+#include "solaris_builtin_modules.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,7 +33,7 @@ static void options_init(solaris_network_options_t *options)
     CHECK(options->memory_limit_bytes == SOLARIS_NETWORK_DEFAULT_MEMORY_LIMIT_BYTES);
     options->revision = 11u; options->network_revision = 4u; options->resolver_revision = 7u;
     options->network_id = UINT64_C(0x1122334455667788);
-    options->ipv4_available = 1u; options->ipv6_available = 1u; options->strict_dns = 1u;
+    options->ipv4_available = 1u; options->ipv6_available = 1u; options->strict_dns = SOLARIS_HAS_DNS_SERVICE;
 }
 static void invalid(solaris_network_options_t *options, solaris_status_t expected)
 {
@@ -91,7 +92,7 @@ static void revisions_and_empty(void)
     solaris_network_snapshot_info_t info;
     CHECK(solaris_network_snapshot_get_info(second, &info) == SOLARIS_OK && info.revision == 12u && info.network_revision == 4u && info.resolver_revision == 8u);
     CHECK(!info.system_host_count && !info.system_host_address_count && !info.dns_server_count && !info.network_id);
-    CHECK(!info.ipv4_available && !info.ipv6_available && info.strict_dns);
+    CHECK(!info.ipv4_available && !info.ipv6_available && info.strict_dns == SOLARIS_HAS_DNS_SERVICE);
     solaris_network_host_info_t host; CHECK(solaris_network_snapshot_get_host(second, 0u, &host) == SOLARIS_EINVAL);
     CHECK(solaris_network_snapshot_get_info(first, &info) == SOLARIS_OK && info.revision == 11u && info.resolver_revision == 7u);
     solaris_network_snapshot_release(first); solaris_network_snapshot_release(second);
@@ -131,12 +132,28 @@ static void bounds_and_diagnostics(void)
     options_init(&options); options.memory_limit_bytes = SOLARIS_NETWORK_MAX_MEMORY_LIMIT_BYTES + 1u; invalid(&options, SOLARIS_EOVERFLOW);
     options_init(&options); options.memory_limit_bytes = 1u; invalid(&options, SOLARIS_ENOMEM);
 }
+static void dns_trimmed(void)
+{
+    solaris_network_options_t options; options_init(&options);
+    options.strict_dns = 1;
+    invalid(&options, SOLARIS_ENOTSUP); /* No silent fallback to the system resolver. */
+    options.strict_dns = 0;
+    const solaris_network_server_input_t server = {"127.0.0.53", 53u};
+    options.dns_servers = &server; options.dns_server_count = 1;
+    invalid(&options, SOLARIS_ENOTSUP);
+    const char *addresses[] = {"127.0.0.1"};
+    const solaris_network_host_input_t host = {"trim.test", addresses, 1u};
+    options.dns_server_count = 0; options.system_hosts = &host; options.system_host_count = 1;
+    invalid(&options, SOLARIS_ENOTSUP);
+}
 static void policy_lifetime(void)
 {
     solaris_platform_capabilities_t capabilities; memset(&capabilities, 0xa5, sizeof(capabilities));
     CHECK(solaris_platform_get_capabilities(&capabilities) == SOLARIS_OK);
-    CHECK(capabilities.dns_server_limit == 16u && capabilities.system_host_limit == 4096u &&
-        capabilities.addresses_per_host_limit == 16u && capabilities.total_host_address_limit == 16384u);
+    CHECK(capabilities.dns_server_limit == (SOLARIS_HAS_DNS_SERVICE ? 16u : 0u) &&
+          capabilities.system_host_limit == (SOLARIS_HAS_DNS_SERVICE ? 4096u : 0u) &&
+          capabilities.addresses_per_host_limit == (SOLARIS_HAS_DNS_SERVICE ? 16u : 0u) &&
+          capabilities.total_host_address_limit == (SOLARIS_HAS_DNS_SERVICE ? 16384u : 0u));
 #ifdef _WIN32
     CHECK(capabilities.async_socket_policy_status == SOLARIS_ENOTSUP);
 #else
@@ -201,10 +218,14 @@ static void concurrent_readers(void)
 #endif
 int main(void)
 {
-    copied_inputs(); revisions_and_empty(); bounds_and_diagnostics(); policy_lifetime();
+    revisions_and_empty(); policy_lifetime();
+    if (SOLARIS_HAS_DNS_SERVICE) {
+        copied_inputs(); bounds_and_diagnostics();
 #ifdef __cplusplus
-    concurrent_readers();
+        concurrent_readers();
 #endif
+    } else
+        dns_trimmed();
     solaris_network_snapshot_info_t info; solaris_network_endpoint_info_t endpoint; solaris_network_host_info_t host;
     CHECK(solaris_network_snapshot_get_info(NULL, &info) == SOLARIS_EINVAL);
     CHECK(solaris_network_snapshot_get_dns_server(NULL, 0u, &endpoint) == SOLARIS_EINVAL);

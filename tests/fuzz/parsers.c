@@ -66,6 +66,7 @@ static void address_fuzz(const uint8_t *data, size_t size, int vmess)
     rc = vmess ? solaris_vmess_address_read(wire, written, &decoded, &again) : solaris_socks_address_read(wire, written, &decoded, &again);
     assert(rc == SOLARIS_OK && again == written && solaris_address_equal(&address, &decoded));
 }
+#if SOLARIS_HAS_UOT || SOLARIS_HAS_XUDP
 static void datagram_fuzz(solaris_budget_t *budget, const solaris_datagram_codec_ops_t *ops, const uint8_t *data, size_t size, unsigned int mode)
 {
     void *state = NULL; if (ops->create(NULL, budget, &state) != SOLARIS_OK) { if (state != NULL) ops->destroy(state); return; }
@@ -86,6 +87,7 @@ static void datagram_fuzz(solaris_budget_t *budget, const solaris_datagram_codec
     }
     (void)ops->finish(state); ops->destroy(state);
 }
+#endif
 #if SOLARIS_HAS_VLESS || SOLARIS_HAS_SHADOWSOCKS
 static void stream_fuzz(solaris_budget_t *budget, const solaris_stream_codec_ops_t *ops, const void *parameters,
     const uint8_t *data, size_t size, unsigned int mode)
@@ -391,6 +393,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         solaris_http_upgrade_response_destroy(response); break;
     }
 #endif
+#if SOLARIS_HAS_IP_PACKET
     case 20: {
         solaris_ip_packet_t packet;
         if (solaris_ip_parse(data, size, mode & 1u, &packet) == SOLARIS_OK) {
@@ -406,10 +409,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         }
         break;
     }
+#endif
     case 0: address_fuzz(data, size, 0); break;
     case 1: address_fuzz(data, size, 1); break;
+#if SOLARIS_HAS_UOT
     case 2: datagram_fuzz(budget, &solaris_uot_v2_codec, data, size, mode); break;
+#endif
+#if SOLARIS_HAS_XUDP
     case 3: datagram_fuzz(budget, &solaris_xudp_codec, data, size, mode); break;
+#endif
 #if SOLARIS_HAS_VLESS
     case 4: {
         solaris_vless_vision_parameters_t parameters = vision_parameters(); parameters.request.vision = 0u;
@@ -432,12 +440,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     case 9: { solaris_anytls_policy_t policy; (void)solaris_anytls_policy_parse(data, size, &policy); break; }
     case 10: anytls_fuzz(budget, data, size, mode); break;
 #endif
+#if SOLARIS_HAS_HTTP_PROBE
     case 14: {
         char url[2049]; if (size >= sizeof(url)) size = sizeof(url) - 1u; memcpy(url, data, size); url[size] = '\0';
         solaris_http_probe_target_t target; solaris_buffer_t *request = NULL;
         (void)solaris_http_probe_request(budget, url, &target, &request); solaris_buffer_release(request); break;
     }
     case 15: { uint16_t status; (void)solaris_http_probe_response(data, size, &status); break; }
+#endif
     case 16: config_fuzz(budget, data, size, mode); break;
     case 23: rule_fuzz(budget, data, size, mode); break;
     case 24:

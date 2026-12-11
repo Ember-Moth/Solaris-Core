@@ -3,7 +3,6 @@
 #include "codec/address/socks.h"
 #include "contracts/io/plugin.h"
 #include "transport/datagram/uot.h"
-#include "solaris_builtin_modules.h"
 #include <openssl/crypto.h>
 #include <string.h>
 
@@ -113,7 +112,9 @@ static solaris_status_t create(const void *compiled, const solaris_module_servic
 {
     (void)error; const ss_config_t *config = compiled;
     if (!config->key.modern && !solaris_replay_is_persistent(services->replay)) return SOLARIS_EINVAL;
-    if ((requirements(config) & SOLARIS_MODULE_REQUIRES_TRUST) && !services->trust) return SOLARIS_EINVAL;
+    uint32_t needs_trust = requirements(config) & SOLARIS_MODULE_REQUIRES_TRUST;
+    if (needs_trust && !solaris_tls_backend) return SOLARIS_ENOTSUP;
+    if (needs_trust && !services->trust) return SOLARIS_EINVAL;
     ss_outbound_t *ss = solaris_memory_allocate(solaris_executor_budget(services->owner), sizeof(*ss));
     if (ss == NULL) return SOLARIS_ENOMEM;
     memset(ss, 0, sizeof(*ss)); *state = ss;
@@ -121,21 +122,17 @@ static solaris_status_t create(const void *compiled, const solaris_module_servic
     if (rc != SOLARIS_OK) return rc;
     ss->parameters.key = config->key; ss->parameters.replay = services->replay; ss->parameters.source = services->crypto;
     ss->uot = config->uot; ss->plugin = config->plugin;
-#if SOLARIS_HAS_TLS
-    if (requirements(config) & SOLARIS_MODULE_REQUIRES_TRUST) {
+    if (needs_trust) {
         ss->trust = services->trust;
-        solaris_tls_context_retain(ss->trust);
+        solaris_tls_backend->retain_context(ss->trust);
     }
-#endif
     solaris_replay_retain(ss->parameters.replay);
     ss->outbound = (solaris_outbound_t){&ops, ss, services->owner}; *out = &ss->outbound; return SOLARIS_OK;
 }
 static void destroy(void *state)
 {
     ss_outbound_t *ss = state; solaris_proxy_transport_clear(&ss->transport); solaris_replay_release(ss->parameters.replay);
-#if SOLARIS_HAS_TLS
-    solaris_tls_context_release(ss->trust);
-#endif
+    if (ss->trust) solaris_tls_backend->release_context(ss->trust);
     OPENSSL_cleanse(&ss->parameters.key, sizeof(ss->parameters.key)); solaris_memory_free(ss);
 }
 const solaris_outbound_module_t solaris_shadowsocks_module = {

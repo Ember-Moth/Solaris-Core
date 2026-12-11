@@ -1,6 +1,10 @@
 #include <solaris/core.h>
 #include "contracts/module/module.h"
+#include "contracts/inbound/tun_stack.h"
+#include "transport/tls/tls.h"
 #include "runtime/engine/internal.h"
+#include "runtime/config/service.h"
+#include "runtime/config/control.h"
 #include "solaris_builtin_modules.h"
 #include "support/runtime/event.h"
 #include "support/outbound/view.h"
@@ -370,6 +374,23 @@ static void builtin_registration(solaris_budget_t *budget)
     CHECK(strstr(error.message, "unknown-field at 2:1") != NULL && !strstr(error.message, "read-chunk-size"));
 #endif
     solaris_registry_destroy(registry);
+
+    int dns = 0, health = 0;
+    for (size_t i = 0; solaris_engine_service_at(i); ++i) {
+        const solaris_engine_service_t *service = solaris_engine_service_at(i);
+        CHECK(service->prepare && service->commit && service->stop && service->release);
+        dns += !strcmp(service->name, "dns");
+        health += !strcmp(service->name, "group-health");
+    }
+    CHECK(dns == SOLARIS_HAS_DNS_SERVICE && health == SOLARIS_HAS_GROUP_HEALTH);
+    CHECK((solaris_health_control != NULL) == SOLARIS_HAS_GROUP_HEALTH);
+    CHECK((solaris_tun_backend_find(SOLARIS_TUN_STACK_LWIP) != NULL) == SOLARIS_HAS_TUN_LWIP);
+    CHECK((solaris_tun_backend_find(SOLARIS_TUN_STACK_SYSTEM) != NULL) == SOLARIS_HAS_TUN_SYSTEM);
+    CHECK(!solaris_tun_backend_find(0));
+    CHECK((solaris_tls_backend != NULL) == SOLARIS_HAS_TLS);
+    if (solaris_tls_backend)
+        CHECK(solaris_tls_backend->create_context && solaris_tls_backend->retain_context &&
+              solaris_tls_backend->release_context && solaris_tls_backend->open && solaris_tls_backend->selected_alpn);
 }
 
 typedef struct allocation_fault {

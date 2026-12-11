@@ -76,8 +76,15 @@ typedef struct cfg_sink {
 solaris_config_sink_t cfg_sink(cfg_context_t *c, cfg_sink_t *state, const char *path, uint32_t line, uint32_t column);
 cfg_node_t *cfg_conf_parse(cfg_context_t *c, const void *bytes, size_t length);
 void cfg_image_compile(cfg_context_t *c, cfg_node_t *root);
-void cfg_dns_compile(cfg_context_t *c, cfg_node_t *root);
-void cfg_dns_validate_fakeip(cfg_context_t *c, cfg_node_t *root);
+typedef struct solaris_dns_config_module {
+    void (*compile)(cfg_context_t *c, cfg_node_t *root);
+    void (*validate)(cfg_context_t *c, cfg_node_t *root);
+    void (*release)(solaris_config_dns_t *dns);
+} solaris_dns_config_module_t;
+extern const solaris_dns_config_module_t *const solaris_dns_config_module;
+uint64_t cfg_target(cfg_context_t *c, const char *name);
+/* Only for unresolved references; non-built-in names return NULL. */
+const char *cfg_trimmed_outbound(const char *name);
 cfg_node_t *cfg_field(cfg_node_t *map, const char *name);
 int cfg_is_null(const cfg_node_t *node);
 const char *cfg_text(cfg_context_t *c, cfg_node_t *map, const char *key, const char *path, int required, size_t limit,

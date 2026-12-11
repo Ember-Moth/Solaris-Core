@@ -178,9 +178,10 @@ static solaris_status_t prepare(fixture_t *f, const char *text, size_t length, i
         options.packet_source_count = 1;
     }
     uint64_t op;
-    rc = solaris_engine_prepare_config(f->engine, image, &options, prepared, f, &op, &f->error);
+    solaris_error_t submit_error = {0};
+    rc = solaris_engine_prepare_config(f->engine, image, &options, prepared, f, &op, &submit_error);
     solaris_config_release(image);
-    if (rc != SOLARIS_OK) return rc;
+    if (rc != SOLARIS_OK) { f->error = submit_error; return rc; }
 #ifndef _WIN32
     /* Acceptance must already own a duplicate, even before the callback. */
     if (supply_device && f->fd >= 0) {
@@ -202,9 +203,11 @@ static solaris_status_t commit(fixture_t *f, solaris_prepared_config_t *candidat
     solaris_config_listener_info_t plan, bound;
     uint64_t op;
     CHECK(solaris_prepared_config_get_listener(candidate, 0, &plan) == SOLARIS_OK && plan.source_generation);
-    solaris_status_t rc = solaris_engine_commit_config(f->engine, candidate, committed, f, &op, &f->error);
+    /* The callback can set f->error before submission returns. */
+    solaris_error_t submit_error = {0};
+    solaris_status_t rc = solaris_engine_commit_config(f->engine, candidate, committed, f, &op, &submit_error);
     solaris_prepared_config_release(candidate);
-    if (rc != SOLARIS_OK) return rc;
+    if (rc != SOLARIS_OK) { f->error = submit_error; return rc; }
     CHECK(solaris_engine_flush(f->engine, 5000, NULL) == SOLARIS_OK);
     if (f->status != SOLARIS_OK) return f->status;
     CHECK(solaris_engine_get_bound_listener(f->engine, f->revision, 0, &bound, NULL) == SOLARIS_OK);

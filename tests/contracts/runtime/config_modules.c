@@ -5,6 +5,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Built-in DIRECT/REJECT nodes exist only when compiled in (REJECT) or
+ * referenced (DIRECT), so tests locate nodes by name, not position. */
+static inline const solaris_config_node_t *node_named(const solaris_config_node_t *nodes, size_t count,
+                                                      const char *name)
+{
+    for (size_t i = 0; i < count; ++i)
+        if (strcmp(nodes[i].name, name) == 0) return &nodes[i];
+    return NULL;
+}
 #define CHECK(x)                                                                                                       \
     do {                                                                                                               \
         if (!(x)) {                                                                                                    \
@@ -511,9 +521,14 @@ static void tls_sets(solaris_budget_t *budget, allocations_t *a)
     size_t one = atomic_load(&a->calls);
     size_t count;
     const solaris_config_node_t *nodes = solaris_config_nodes(image, &count);
-    /* Prepare reuses the image's compiled configurations; it never recompiles. */
-    CHECK(count == 3 && (nodes[2].requirements & SOLARIS_MODULE_REQUIRES_TRUST) && !nodes[0].requirements);
-    CHECK(solaris_config_module_set_count(set) == 3 && solaris_config_module_set_trust(set));
+    /* Prepare reuses the image's compiled configurations; it never recompiles.
+     * Built-in DIRECT is referenced; REJECT is present only when compiled in. */
+    const size_t expected = 2u + (SOLARIS_HAS_BLOCK ? 1u : 0u);
+    const solaris_config_node_t *secured = node_named(nodes, count, "secured");
+    const solaris_config_node_t *direct = node_named(nodes, count, "DIRECT");
+    CHECK(count == expected && secured && (secured->requirements & SOLARIS_MODULE_REQUIRES_TRUST) &&
+          direct && !direct->requirements);
+    CHECK(solaris_config_module_set_count(set) == expected && solaris_config_module_set_trust(set));
     for (size_t i = 0; i < count; ++i)
         CHECK(solaris_config_module_set_at(set, i) == nodes[i].module);
     solaris_config_release(image);
@@ -533,7 +548,9 @@ static void tls_sets(solaris_budget_t *budget, allocations_t *a)
     CHECK(atomic_load(&a->calls) == one && solaris_config_module_set_trust(set));
 #if SOLARIS_HAS_VLESS
     nodes = solaris_config_nodes(image, &count);
-    CHECK(count == 6 && (nodes[4].requirements & SOLARIS_MODULE_REQUIRES_TRUST) && !nodes[5].requirements);
+    const solaris_config_node_t *with_tls = node_named(nodes, count, "c"), *plain = node_named(nodes, count, "d");
+    CHECK(count == 5u + (SOLARIS_HAS_BLOCK ? 1u : 0u) && with_tls && plain &&
+          (with_tls->requirements & SOLARIS_MODULE_REQUIRES_TRUST) && !plain->requirements);
 #endif
     solaris_config_module_set_release(set);
     solaris_config_release(image);

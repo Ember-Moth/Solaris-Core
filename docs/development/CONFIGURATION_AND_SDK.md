@@ -64,7 +64,9 @@ Edge = trojan, proxy.example.com, 443, password="example-password", tls-server-n
 协议词之后、第一个 `参数=值` 之前不含引号外 `=` 的项是位置参数；协议是否接受地址与端口由该协议决定，多给或少给都在编译时报错。
 未知协议与本次构建裁掉的协议报同一条 ENOTSUP（unknown or disabled in this build）。其余均为不重复的 `参数=值`。公共参数 `udp-relay` 控制配置的实际 UDP 能力：direct/reject 缺省 true，其他协议缺省 false。
 远程协议可填 `network=tcp`，缺省或空字符串均使用 TCP；其他 carrier 返回不支持。direct/reject 只接受 udp-relay。
-内置 `DIRECT`、`REJECT` 以及自动生成的 `GLOBAL` 是保留名称；节点与组共用名称空间。
+内置 `DIRECT`、`REJECT` 以及自动生成的 `GLOBAL` 是保留名称，即使裁剪对应模块也不能重新定义；节点与组共用名称空间。
+关闭 `SOLARIS_ENABLE_DIRECT` 或 `SOLARIS_ENABLE_BLOCK` 只会移除对应的内置出站。未引用它的配置仍可编译、运行；
+`mode=direct` 以及规则（含 `FINAL`）、组成员或 DNS `egress` 对已裁剪出站的引用会在对应字段报 `SOLARIS_ENOTSUP`。
 
 | 协议 | 字段、单位和缺省 |
 | --- | --- |
@@ -135,7 +137,8 @@ FINAL,REJECT
 ```
 
 组记录为 `名称 = 类型, 成员[, 成员...][, 参数=值...]`。至少一个成员，可引用节点或其他组（包括前向引用），拒绝无效引用、重复成员及直接/间接循环。
-内置 `GLOBAL` 是包含全部节点的手动组，初始选择 DIRECT；关闭 `SOLARIS_ENABLE_GROUP_SELECT` 时不生成 GLOBAL，`global` 模式不可用。
+内置 `GLOBAL` 是包含全部可用节点的手动组，初始选择第一个节点（启用 DIRECT 时为 DIRECT）。
+关闭 `SOLARIS_ENABLE_GROUP_SELECT` 或没有可用节点时不生成 GLOBAL，`global` 模式不可用。
 类型和字段由组模块编译；未知与裁掉的类型返回 ENOTSUP。
 
 | 类型 | 选择行为及字段 |
@@ -231,6 +234,8 @@ api.example = 127.0.0.2, ::1
 alias.example = api.example
 ```
 
+`SOLARIS_ENABLE_DNS=OFF` 整体裁剪 DNS 服务、各上游传输、`dns` 监听、TUN DNS 劫持及 Fake-IP。此时 `[DNS]`、`[DNS Policy]`、`[Host]`、`dns-hijack` 和 Fake-IP checkpoint 导出返回 `SOLARIS_ENOTSUP`；不使用这些能力的配置（包括普通 TUN）仍可运行。宿主网络快照若要求 strict DNS 或提供系统 DNS 上游、hosts，也会返回 `SOLARIS_ENOTSUP`，不会静默回退。
+
 启用时必须显式设置 upstream，不内置公网 DNS，也不在该模式下回退系统查询。
 `enabled=false` 且宿主未要求 strict DNS 时，运行时可以使用系统 resolver；strict DNS 要求宿主提供网络快照、保护回调与有效上游。
 启用 DNS 且保留 `use-system-hosts=true` 时，prepare 要求显式宿主网络快照；没有该快照可设置 `use-system-hosts=false`。
@@ -264,7 +269,8 @@ DNS 服务跟随已提交的宿主网络快照：commit 不同 `network_revision
 | `https://` | 443 | 路径（缺省 `/dns-query`，可打印 ASCII，最多 1024 字节）、`server-name`、`method`（`post` 缺省或 `get`）、`egress` |
 
 参数写成 `键=值`，以 `&` 分隔，键不能重复，未知或不适用于该 scheme 的键返回 ENOTSUP。不接受 userinfo、片段 `#`、百分号编码和路径（`https://` 除外）。
-`egress` 缺省为 DIRECT，即使用宿主网络策略保护的物理 socket；也可以填写 `[Proxy]` 节点或 `[Proxy Group]`/GLOBAL 组名，此时 DNS 连接经该出站建立。
+省略 `egress` 时，DNS transport 使用宿主网络策略保护的物理 socket，不依赖内置 DIRECT 出站。
+显式填写 `egress=DIRECT` 也走物理 socket，但要求启用内置 DIRECT；填写 `[Proxy]` 节点或 `[Proxy Group]`/GLOBAL 组名时，DNS 连接经该出站建立。
 名称必须已定义，不能是 REJECT，不能含 `&`。经组出口时，按当前控制视图递归选到叶节点；FLOW 组以上游地址和端口为目的 key。
 多个上游按顺序尝试。传输失败（含连接、出口、协议校验错误）和 `failover-rcodes` 列出的 RCODE 进入下一个上游；NOERROR、NXDOMAIN 与 NODATA 是最终答复。
 全部失败时，若收到过 DNS 答复则返回最后一个，否则返回最后的传输错误。单个上游超时会耗尽同一请求的总期限（缺省 5 秒），不会再尝试后续上游。

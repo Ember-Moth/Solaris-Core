@@ -6,6 +6,7 @@
 #include "runtime/executor/executor.h"
 
 typedef struct solaris_tun_stack solaris_tun_stack_t;
+enum { SOLARIS_TUN_STACK_LWIP = 1, SOLARIS_TUN_STACK_SYSTEM = 2 };
 /* All methods and callbacks are owner-only. Packets are bare IP, borrowed
  * until return. emit must copy before returning if it queues a packet.
  * EAGAIN is bounded output congestion; TCP retransmission remains in stack. */
@@ -52,6 +53,12 @@ struct solaris_tun_stack { const solaris_tun_stack_ops_t *ops; void *state; };
 /* Constructors perform explicit activation on owner. Rejection sets *out=NULL
  * and has no on_close. Successful close and executor cancellation close all
  * child streams before stack on_close. Handles expire at their close callback. */
+typedef struct solaris_tun_backend {
+    uint32_t kind;
+    solaris_status_t (*create)(const solaris_tun_stack_options_t *options, solaris_tun_stack_t **out);
+} solaris_tun_backend_t;
+const solaris_tun_backend_t *solaris_tun_backend_find(uint32_t kind);
+
 solaris_status_t solaris_tun_system_create(const solaris_tun_stack_options_t *options,
                                           solaris_tun_stack_t **out);
 solaris_status_t solaris_tun_lwip_create(const solaris_tun_stack_options_t *options,

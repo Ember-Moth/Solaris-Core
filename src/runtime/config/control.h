@@ -20,6 +20,16 @@ typedef struct solaris_health_snapshot {
     atomic_size_t references;
     solaris_group_health_t members[];
 } solaris_health_snapshot_t;
+struct solaris_config_bundle;
+typedef struct solaris_health_control {
+    solaris_status_t (*refresh)(struct solaris_config_bundle *bundle, solaris_control_view_t *next,
+                                 solaris_health_snapshot_t **out);
+    solaris_status_t (*check_now)(solaris_engine_t *engine, uint64_t expected, uint64_t target,
+                                   solaris_health_check_callback_t callback, void *context, uint64_t *id,
+                                   solaris_error_t *error);
+} solaris_health_control_t;
+extern const solaris_health_control_t *const solaris_health_control;
+
 void solaris_health_snapshot_retain(solaris_health_snapshot_t *snapshot);
 void solaris_health_snapshot_release(solaris_health_snapshot_t *snapshot);
 static inline uint8_t *solaris_control_alive(solaris_control_view_t *view, size_t group)

@@ -1,7 +1,7 @@
 #include "contracts/inbound/tun.h"
 #include "api/common/error.h"
 #include "contracts/policy/sniff.h"
-#include "solaris_builtin_modules.h"
+#include "contracts/dns/module.h"
 #include <string.h>
 
 typedef struct tun_config {
@@ -104,6 +104,8 @@ static solaris_status_t parse_targets(const solaris_config_view_t *view, const s
     char text[SOLARIS_TUN_DNS_MAX_TARGETS * 64];
     solaris_status_t rc = solaris_config_string(view, "dns-hijack", 0, text, sizeof(text), diag);
     if (rc != SOLARIS_OK || !*text) return rc;
+    if (!solaris_dns_runtime)
+        return invalid(view, "dns-hijack", SOLARIS_ENOTSUP, "DNS service is disabled in this build", diag);
     if (!context->client_upstream_count)
         return invalid(view, "dns-hijack", SOLARIS_EINVAL, "DNS hijack requires enabled DNS with a client upstream", diag);
     char *item = text;
@@ -163,7 +165,10 @@ static solaris_status_t compile(const solaris_config_view_t *view, const solaris
     static const char *const fields[] = {"stack", "inet4", "inet6", "peer4", "peer6", "dns-hijack", "mtu",
         "tcp-flow-limit", "udp-association-limit", "udp-mapping-limit", "pending-byte-limit", "pending-packet-limit",
         "idle-timeout-ms", "open-timeout-ms"};
-    solaris_status_t rc = solaris_sniff_check_fields(view, fields, sizeof(fields) / sizeof(*fields), diag);
+    const solaris_sniff_stage_t *sniff = solaris_sniff_stage;
+    size_t field_count = sizeof(fields) / sizeof(*fields);
+    solaris_status_t rc = sniff ? sniff->check_fields(view, fields, field_count, diag)
+                               : solaris_config_check_fields(view, fields, field_count, diag);
     if (rc != SOLARIS_OK) return rc;
     tun_config_t config = {0};
     solaris_tun_options_init(&config.options);
@@ -174,8 +179,7 @@ static solaris_status_t compile(const solaris_config_view_t *view, const solaris
     if (!strcmp(stack, "system")) options->stack = SOLARIS_TUN_STACK_SYSTEM;
     else if (*stack && strcmp(stack, "lwip"))
         return invalid(view, "stack", SOLARIS_EINVAL, "expected lwip or system", diag);
-    if ((options->stack == SOLARIS_TUN_STACK_LWIP && !SOLARIS_HAS_TUN_LWIP) ||
-        (options->stack == SOLARIS_TUN_STACK_SYSTEM && !SOLARIS_HAS_TUN_SYSTEM))
+    if (!solaris_tun_backend_find(options->stack))
         return invalid(view, "stack", SOLARIS_ENOTSUP, "TUN stack disabled in this build", diag);
     rc = parse_family(view, diag, options, 0, &config.prefix[0]);
     if (rc == SOLARIS_OK) rc = parse_family(view, diag, options, 1, &config.prefix[1]);
@@ -204,8 +208,10 @@ static solaris_status_t compile(const solaris_config_view_t *view, const solaris
     tun_config_t *owned = solaris_memory_allocate(budget, sizeof(*owned));
     if (!owned) return SOLARIS_ENOMEM;
     *owned = config;
-    rc = solaris_sniff_compile(view, budget, &owned->sniff, diag);
-    if (rc != SOLARIS_OK) { solaris_memory_free(owned); return rc; }
+    if (sniff) {
+        rc = sniff->compile(view, budget, &owned->sniff, diag);
+        if (rc != SOLARIS_OK) { solaris_memory_free(owned); return rc; }
+    }
     info->sniff = owned->sniff;
     info->udp_relay = 1;
     info->source_equal = source_equal;
@@ -307,7 +313,7 @@ static void free_config(void *context)
 {
     tun_config_t *config = context;
     if (!config) return;
-    solaris_sniff_free(config->sniff);
+    solaris_memory_free(config->sniff);
     solaris_memory_free(config);
 }
 

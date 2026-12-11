@@ -4,7 +4,7 @@
 #include <string.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
-#define SS "[General]\nconfig-version=1\nmode=direct\n[Proxy]\n" \
+#define SS "[General]\nconfig-version=1\nmode=rule\n[Proxy]\n" \
            "edge = ss, 127.0.0.1, 443, encrypt-method=2022-blake3-aes-128-gcm, password=SUlJSUlJSUlJSUlJSUlJSQ=="
 #define PASSWORD ", shadow-tls-password=integration-key"
 #define SNI ", shadow-tls-sni=www.example.com"
@@ -14,7 +14,10 @@ static void check(const char *text, solaris_status_t expected, const char *path,
     solaris_config_t *image = NULL;
     solaris_diagnostics_t *diagnostics = NULL;
     solaris_error_t error;
-    solaris_status_t rc = solaris_config_compile_bytes(text, strlen(text), NULL, &image, &diagnostics, &error);
+    char conf[1024];
+    int length = snprintf(conf, sizeof(conf), "%s[Rule]\nFINAL,edge\n", text);
+    CHECK(length > 0 && (size_t)length < sizeof(conf));
+    solaris_status_t rc = solaris_config_compile_bytes(conf, (size_t)length, NULL, &image, &diagnostics, &error);
     if (rc != expected) fprintf(stderr, "expected %d, got %d: %s\n", expected, rc, error.message);
     CHECK(rc == expected);
     if (path) {

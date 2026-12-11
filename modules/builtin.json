@@ -4,6 +4,7 @@
       "name": "sdk",
       "sources": [
         "src/api/engine/engine.c",
+        "src/api/engine/fakeip.c",
         "src/api/common/error.c",
         "src/api/common/version.c",
         "src/api/observe/probe.c",
@@ -31,9 +32,6 @@
         "src/runtime/config/manager.c",
         "src/runtime/config/listeners.c",
         "src/runtime/config/sources.c",
-        "src/runtime/config/dns_service.c",
-        "src/runtime/config/fakeip.c",
-        "src/runtime/config/fakeip_checkpoint.c",
         "src/runtime/config/route.c",
         "src/runtime/config/control.c",
         "src/runtime/config/control_ops.c",
@@ -63,6 +61,7 @@
     },
     {
       "name": "stream_bridge",
+      "prune_without": true,
       "sources": [
         "src/transport/stream/bridge.c"
       ],
@@ -74,6 +73,7 @@
     },
     {
       "name": "dns_wire",
+      "prune_without": true,
       "sources": [
         "src/codec/dns/name.c",
         "src/codec/dns/wire.c",
@@ -86,6 +86,7 @@
     },
     {
       "name": "dns_hosts",
+      "prune_without": true,
       "sources": [
         "src/dns/hosts/snapshot.c"
       ],
@@ -97,6 +98,7 @@
     },
     {
       "name": "dns_cache",
+      "prune_without": true,
       "sources": [
         "src/dns/cache/cache.c"
       ],
@@ -108,6 +110,7 @@
     },
     {
       "name": "dns_exchange",
+      "prune_without": true,
       "sources": [
         "src/dns/exchange/exchange.c",
         "src/dns/transport/plain.c"
@@ -122,6 +125,7 @@
     {
       "name": "dns_udp",
       "option": "SOLARIS_ENABLE_DNS_UDP",
+      "prune_without": ["dns_service"],
       "dns_transport": "solaris_dns_udp_transport",
       "sources": [
         "src/dns/transport/udp.c"
@@ -134,6 +138,7 @@
     {
       "name": "dns_tcp",
       "option": "SOLARIS_ENABLE_DNS_TCP",
+      "prune_without": ["dns_service"],
       "dns_transport": "solaris_dns_tcp_transport",
       "sources": [
         "src/dns/transport/tcp.c"
@@ -145,7 +150,13 @@
     },
     {
       "name": "dns_service",
+      "option": "SOLARIS_ENABLE_DNS",
+      "engine_service": "solaris_dns_engine_service",
+      "dns_config": "solaris_builtin_dns_config",
+      "dns_runtime": "solaris_builtin_dns_runtime",
       "sources": [
+        "src/config/image/dns.c",
+        "src/runtime/config/dns_service.c",
         "src/dns/service/view.c",
         "src/dns/service/service.c",
         "src/dns/service/lookup.c",
@@ -153,8 +164,11 @@
       ],
       "dependencies": [],
       "requires": [
+        "conf_config",
         "dns_cache",
         "dns_hosts",
+        "dns_exchange",
+        "fakeip",
         "runtime",
         "domain_match"
       ]
@@ -162,6 +176,7 @@
     {
       "name": "dns_listener",
       "option": "SOLARIS_ENABLE_DNS_LISTENER",
+      "prune_without": ["dns_service"],
       "inbound_descriptors": ["solaris_inbound_dns"],
       "sources": ["src/dns/listener/module.c"],
       "dependencies": [],
@@ -169,7 +184,10 @@
     },
     {
       "name": "fakeip",
+      "prune_without": true,
       "sources": [
+        "src/runtime/config/fakeip.c",
+        "src/runtime/config/fakeip_checkpoint.c",
         "src/dns/fakeip/pool.c"
       ],
       "dependencies": [],
@@ -181,6 +199,7 @@
     {
       "name": "tls",
       "option": "SOLARIS_ENABLE_TLS",
+      "tls_backend": "solaris_builtin_tls_backend",
       "sources": [
         "src/transport/tls/tls.c"
       ],
@@ -208,11 +227,12 @@
       "sources": ["src/transport/plugins/shadow_tls.c"],
       "dependencies": [],
       "requires": ["tls", "stream_filter"],
-      "prune_without": ["tls"]
+      "prune_without": ["tls", "shadowsocks"]
     },
     {
       "name": "dns_dot",
       "option": "SOLARIS_ENABLE_DNS_DOT",
+      "prune_without": ["dns_service", "tls"],
       "dns_transport": "solaris_dns_tls_transport",
       "sources": [
         "src/dns/dot/client.c",
@@ -230,6 +250,7 @@
     {
       "name": "dns_doh",
       "option": "SOLARIS_ENABLE_DNS_DOH",
+      "prune_without": ["dns_service", "tls"],
       "dns_transport": "solaris_dns_https_transport",
       "sources": [
         "src/dns/doh/parse.c",
@@ -250,6 +271,7 @@
     },
     {
       "name": "stream_filter",
+      "prune_without": true,
       "sources": [
         "src/transport/stream/filter.c"
       ],
@@ -261,6 +283,7 @@
     },
     {
       "name": "datagram_stream",
+      "prune_without": true,
       "sources": [
         "src/transport/datagram/stream.c"
       ],
@@ -272,6 +295,7 @@
     },
     {
       "name": "uot",
+      "prune_without": true,
       "sources": [
         "src/codec/uot/codec.c",
         "src/transport/datagram/uot.c"
@@ -284,7 +308,7 @@
     {
       "name": "proxy_transport",
       "option": "SOLARIS_ENABLE_PROXY_TRANSPORT",
-      "prune_without": ["tls"],
+      "prune_without": true,
       "sources": [
         "src/config/outbound/proxy.c"
       ],
@@ -293,7 +317,7 @@
     },
     {
       "name": "trojan",
-      "prune_without": ["tls"],
+      "prune_without": ["tls", "proxy_transport"],
       "option": "SOLARIS_ENABLE_TROJAN",
       "descriptor": "solaris_trojan_module",
       "sources": [
@@ -305,9 +329,8 @@
     },
     {
       "name": "vless",
-      "prune_without": ["tls"],
       "option": "SOLARIS_ENABLE_VLESS",
-      "prune_without": ["proxy_transport"],
+      "prune_without": ["tls", "proxy_transport"],
       "descriptor": "solaris_vless_module",
       "sources": [
         "src/adapters/outbound/vless/module.c",
@@ -325,6 +348,7 @@
       ],
       "requires": [
         "registry",
+        "tls",
         "stream_filter",
         "proxy_transport",
         "xudp"
@@ -364,8 +388,7 @@
       "requires": [
         "runtime",
         "io",
-        "route_policy",
-        "sniff_stage"
+        "route_policy"
       ]
     },
     {
@@ -407,6 +430,7 @@
     },
     {
       "name": "session",
+      "prune_without": true,
       "sources": [
         "src/transport/session/pool.c"
       ],
@@ -418,9 +442,8 @@
     },
     {
       "name": "anytls",
-      "prune_without": ["tls"],
       "option": "SOLARIS_ENABLE_ANYTLS",
-      "prune_without": ["proxy_transport"],
+      "prune_without": ["tls", "proxy_transport"],
       "descriptor": "solaris_anytls_module",
       "sources": [
         "src/adapters/outbound/anytls/module.c",
@@ -432,6 +455,7 @@
       ],
       "requires": [
         "registry",
+        "tls",
         "proxy_transport",
         "session",
         "uot"
@@ -439,6 +463,7 @@
     },
     {
       "name": "xudp",
+      "prune_without": true,
       "sources": [
         "src/codec/xudp/codec.c"
       ],
@@ -461,6 +486,8 @@
     {
       "name": "group_health",
       "option": "SOLARIS_ENABLE_GROUP_HEALTH",
+      "engine_service": "solaris_health_engine_service",
+      "health_control": "solaris_group_health_control",
       "sources": ["src/policy/group/health_config.c", "src/runtime/config/health.c"],
       "dependencies": [],
       "requires": ["http_probe"]
@@ -513,7 +540,16 @@
       ]
     },
     {
+      "name": "probe",
+      "option": "SOLARIS_ENABLE_PROBE",
+      "probe_submit": "solaris_sdk_probe_submit",
+      "sources": ["src/observe/probe/sdk.c"],
+      "dependencies": [],
+      "requires": ["http_probe", "runtime"]
+    },
+    {
       "name": "http_probe",
+      "prune_without": true,
       "sources": [
         "src/observe/probe/http.c",
         "src/observe/probe/http_codec.c"
@@ -542,6 +578,7 @@
     },
     {
       "name": "ip_packet",
+      "prune_without": true,
       "sources": [
         "src/codec/ip/packet.c"
       ],
@@ -560,9 +597,7 @@
         "io",
         "runtime",
         "route_policy",
-        "connection_observation",
-        "stream_bridge",
-        "sniff_stage"
+        "connection_observation"
       ]
     },
     {
@@ -587,13 +622,14 @@
         "ip_packet",
         "tcp_relay",
         "stream_bridge",
-        "udp_association",
-        "dns_service"
+        "udp_association"
       ]
     },
     {
       "name": "tun_lwip",
       "option": "SOLARIS_ENABLE_TUN_LWIP",
+      "prune_without": ["tun"],
+      "tun_backend": "solaris_tun_lwip_backend",
       "sources": [
         "src/stack/tun/lwip/stack.c"
       ],
@@ -610,6 +646,8 @@
     {
       "name": "tun_system",
       "option": "SOLARIS_ENABLE_TUN_SYSTEM",
+      "prune_without": ["tun"],
+      "tun_backend": "solaris_tun_system_backend",
       "sources": [
         "src/stack/tun/system/stack.c"
       ],
@@ -654,12 +692,15 @@
     },
     {
       "name": "sniff_stage",
+      "prune_without": true,
+      "sniff_stage": "solaris_builtin_sniff_stage",
       "sources": ["src/policy/sniff/stage.c"],
       "dependencies": [],
       "requires": ["registry", "runtime", "io", "domain_match"]
     },
     {
       "name": "sniff_client_hello",
+      "prune_without": true,
       "sources": ["src/policy/sniff/client_hello.c"],
       "dependencies": []
     },
@@ -784,14 +825,12 @@
         "src/config/conf/parser.c",
         "src/config/image/api.c",
         "src/config/image/memory.c",
-        "src/config/image/compile.c",
-        "src/config/image/dns.c"
+        "src/config/image/compile.c"
       ],
       "dependencies": [],
       "requires": [
         "route_policy",
-        "registry",
-        "dns_hosts"
+        "registry"
       ]
     }
   ],

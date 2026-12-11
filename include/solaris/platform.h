@@ -97,6 +97,7 @@ typedef struct solaris_platform_capabilities {
     /* OK means this build implements real socket duplication for async policy;
      * ENOTSUP currently applies to Windows. This is not a VPN/device claim. */
     solaris_status_t async_socket_policy_status;
+    /* All zero when the optional DNS service is not built. */
     size_t dns_server_limit, system_host_limit, addresses_per_host_limit, total_host_address_limit;
 } solaris_platform_capabilities_t;
 

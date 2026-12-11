@@ -4,18 +4,18 @@
 
 enum { MODULE_LIMIT = 32, PORT_LIMIT = 16, SKIP_LIMIT = 16 };
 typedef struct port_set { size_t count; uint16_t value[PORT_LIMIT]; } port_set_t;
-struct solaris_sniff_config {
-    uint64_t timeout_ms;
-    size_t prefix_limit, skip_count;
+typedef struct sniff_config {
+    solaris_sniff_config_t config;
+    size_t skip_count;
     int override;
     char skip[SKIP_LIMIT][256];
     uint32_t suffix;
     port_set_t ports[];
-};
+} sniff_config_t;
 static const char *const fields[] = {"sniff", "sniff-timeout-ms", "sniff-prefix-limit", "sniff-override-destination",
     "sniff-skip"};
 
-solaris_status_t solaris_sniff_check_fields(const solaris_config_view_t *view, const char *const *other,
+static solaris_status_t check_fields(const solaris_config_view_t *view, const char *const *other,
     size_t count, const solaris_config_sink_t *diag)
 {
     const char *allowed[MODULE_LIMIT + 32];
@@ -72,7 +72,7 @@ static solaris_status_t parse_ports(const solaris_config_view_t *view, const sol
     return solaris_config_fail(diag, value, module->ports_field, SOLARIS_EINVAL, "expected up to 16 ports or *");
 }
 
-static solaris_status_t parse_skip(const solaris_config_view_t *view, solaris_sniff_config_t *c,
+static solaris_status_t parse_skip(const solaris_config_view_t *view, sniff_config_t *c,
     const solaris_config_sink_t *diag)
 {
     const solaris_config_view_t *value = solaris_config_get(view, "sniff-skip");
@@ -92,7 +92,11 @@ static solaris_status_t parse_skip(const solaris_config_view_t *view, solaris_sn
     return solaris_config_fail(diag, value, "sniff-skip", SOLARIS_EINVAL, "expected up to 16 domains or +.suffixes");
 }
 
-solaris_status_t solaris_sniff_compile(const solaris_config_view_t *view, solaris_budget_t *budget,
+static uint32_t candidates(const solaris_route_options_t *route);
+static solaris_sniff_result_t apply(solaris_route_options_t *route, uint32_t *remaining,
+    const uint8_t *data, size_t length);
+
+static solaris_status_t compile(const solaris_config_view_t *view, solaris_budget_t *budget,
     solaris_sniff_config_t **out, const solaris_config_sink_t *diag)
 {
     *out = NULL;
@@ -105,36 +109,31 @@ solaris_status_t solaris_sniff_compile(const solaris_config_view_t *view, solari
     if (rc != SOLARIS_OK) return rc;
     size_t count = 0;
     while (count < MODULE_LIMIT && solaris_sniff_module_at(count)) ++count;
-    if (enabled && !count)
-        return solaris_config_fail(diag, view, "sniff", SOLARIS_ENOTSUP, "no sniff module in this build");
     int configured = enabled;
     for (size_t i = 1; i < sizeof(fields) / sizeof(*fields); ++i)
         if (solaris_config_get(view, fields[i])) configured = 1;
     for (size_t i = 0; i < count; ++i)
         if (solaris_config_get(view, solaris_sniff_module_at(i)->ports_field)) configured = 1;
     if (!configured) return SOLARIS_OK;
-    size_t bytes = sizeof(solaris_sniff_config_t) + count * sizeof(port_set_t);
-    solaris_sniff_config_t *compiled = solaris_memory_allocate(budget, bytes);
+    size_t bytes = sizeof(sniff_config_t) + count * sizeof(port_set_t);
+    sniff_config_t *compiled = solaris_memory_allocate(budget, bytes);
     if (!compiled) return SOLARIS_ENOMEM;
     memset(compiled, 0, bytes);
-    compiled->timeout_ms = timeout; compiled->prefix_limit = (size_t)limit; compiled->override = override;
+    compiled->config = (solaris_sniff_config_t){timeout, (size_t)limit, candidates, apply};
+    compiled->override = override;
     rc = parse_skip(view, compiled, diag);
     for (size_t i = 0; i < count && rc == SOLARIS_OK; ++i)
         rc = parse_ports(view, solaris_sniff_module_at(i), &compiled->ports[i], diag);
     if (rc != SOLARIS_OK || !enabled) solaris_memory_free(compiled);
-    else *out = compiled;
+    else *out = &compiled->config;
     return rc;
 }
 
-void solaris_sniff_free(solaris_sniff_config_t *config) { solaris_memory_free(config); }
-uint64_t solaris_sniff_timeout(const solaris_sniff_config_t *config) { return config->timeout_ms; }
-size_t solaris_sniff_prefix_limit(const solaris_sniff_config_t *config) { return config->prefix_limit; }
-
-uint32_t solaris_sniff_candidates(const solaris_route_options_t *route)
+static uint32_t candidates(const solaris_route_options_t *route)
 {
-    const solaris_sniff_config_t *config = route->sniff;
+    const sniff_config_t *config = (const sniff_config_t *)route->sniff;
     const solaris_address_t *target = &route->metadata.destination;
-    if (!config || (target->family != SOLARIS_ADDRESS_IPV4 && target->family != SOLARIS_ADDRESS_IPV6) ||
+    if ((target->family != SOLARIS_ADDRESS_IPV4 && target->family != SOLARIS_ADDRESS_IPV6) ||
         (route->synthetic && route->synthetic(route->context, target))) return 0;
     uint32_t result = 0;
     for (size_t i = 0; i < MODULE_LIMIT; ++i) {
@@ -149,18 +148,18 @@ uint32_t solaris_sniff_candidates(const solaris_route_options_t *route)
     return result;
 }
 
-solaris_sniff_result_t solaris_sniff_apply(solaris_route_options_t *route, uint32_t *candidates,
+static solaris_sniff_result_t apply(solaris_route_options_t *route, uint32_t *remaining,
     const uint8_t *data, size_t length)
 {
-    const solaris_sniff_config_t *config = route->sniff;
-    for (size_t i = 0; *candidates && i < MODULE_LIMIT; ++i) {
+    const sniff_config_t *config = (const sniff_config_t *)route->sniff;
+    for (size_t i = 0; *remaining && i < MODULE_LIMIT; ++i) {
         uint32_t bit = UINT32_C(1) << i;
-        if (!(*candidates & bit)) continue;
+        if (!(*remaining & bit)) continue;
         const solaris_sniff_module_t *module = solaris_sniff_module_at(i);
         char name[256] = {0};
         solaris_sniff_result_t status = module->parse(data, length, solaris_executor_budget(route->owner), name);
         if (status == SOLARIS_SNIFF_MORE) continue;
-        *candidates &= ~bit;
+        *remaining &= ~bit;
         if (status != SOLARIS_SNIFF_DOMAIN) continue;
         const char *end = memchr(name, 0, sizeof(name));
         char normalized[256];
@@ -176,5 +175,7 @@ solaris_sniff_result_t solaris_sniff_apply(solaris_route_options_t *route, uint3
         route->sniff_override_destination = config->override;
         return SOLARIS_SNIFF_DOMAIN;
     }
-    return *candidates ? SOLARIS_SNIFF_MORE : SOLARIS_SNIFF_NO;
+    return *remaining ? SOLARIS_SNIFF_MORE : SOLARIS_SNIFF_NO;
 }
+
+const solaris_sniff_stage_t solaris_builtin_sniff_stage = {.check_fields = check_fields, .compile = compile};

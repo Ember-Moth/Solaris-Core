@@ -414,3 +414,6 @@ solaris_status_t solaris_tun_system_create_with_services(const solaris_tun_stack
 
 solaris_status_t solaris_tun_system_create(const solaris_tun_stack_options_t *options, solaris_tun_stack_t **out)
 { return solaris_tun_system_create_with_services(options, NULL, out); }
+
+const solaris_tun_backend_t solaris_tun_system_backend = {
+    .kind = SOLARIS_TUN_STACK_SYSTEM, .create = solaris_tun_system_create};

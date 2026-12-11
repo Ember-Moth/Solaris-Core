@@ -1,4 +1,5 @@
 #include "runtime/config/manager_internal.h"
+#include "contracts/dns/module.h"
 #include <string.h>
 
 void solaris_config_admission_retain(solaris_config_admission_t *admission)
@@ -160,7 +161,7 @@ static solaris_status_t admission_resolve(void *context, solaris_executor_t *own
     solaris_config_admission_t *admission = context;
     solaris_config_bundle_t *bundle = admission->bundle;
     *request = NULL;
-    if (!bundle->dns_binding)
+    if (!bundle->dns_lookup.start)
         return SOLARIS_ENOTSUP;
     uint64_t now = solaris_executor_now_ns(owner);
     if (!timeout_ms)
@@ -171,14 +172,14 @@ static solaris_status_t admission_resolve(void *context, solaris_executor_t *own
     view.role = SOLARIS_DNS_ROUTE_TARGET;
     view.config_revision = bundle->revision;
     view.selection_revision = admission->control->revision;
-    solaris_dns_lookup_t lookup = solaris_dns_binding_lookup(bundle->dns_binding);
+    solaris_dns_lookup_t lookup = bundle->dns_lookup;
     return lookup.start(lookup.context, owner, &view, target, now + timeout_ms * UINT64_C(1000000), callback, user,
                         request);
 }
 static void admission_cancel_resolve(void *context, void *request)
 {
     solaris_config_admission_t *admission = context;
-    solaris_dns_lookup_t lookup = solaris_dns_binding_lookup(admission->bundle->dns_binding);
+    solaris_dns_lookup_t lookup = admission->bundle->dns_lookup;
     lookup.cancel(lookup.context, request);
 }
 static solaris_status_t recapture_udp_admission(solaris_config_admission_t *captured, solaris_config_admission_t **out)
@@ -228,11 +229,12 @@ solaris_status_t solaris_config_route(void *context, solaris_executor_t *owner,
     out->timeout_ms = 10000;
     out->metadata.config_revision = bundle->revision;
     out->metadata.selection_revision = admission->control->revision;
-    solaris_config_fakeip_wire_route(bundle->manager, out);
-    if (bundle->dns_binding) {
+    if (solaris_dns_runtime)
+        solaris_dns_runtime->restore_routes(bundle->manager, out);
+    if (bundle->dns_lookup.start) {
         out->resolve = admission_resolve;
         out->cancel_resolve = admission_cancel_resolve;
-        out->dial_lookup = solaris_dns_binding_lookup(bundle->dns_binding);
+        out->dial_lookup = bundle->dns_lookup;
         out->dial_lookup_view = bundle->dns_lookup_view;
         out->dial_lookup_view.role = SOLARIS_DNS_DIRECT_TARGET;
         out->dial_lookup_view.config_revision = bundle->revision;

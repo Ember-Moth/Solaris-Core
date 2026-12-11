@@ -293,7 +293,9 @@ solaris_status_t solaris_route_start(const solaris_route_options_t *options, sol
     *out = NULL;
     if (!options || !options->owner || !options->acquire || !options->done ||
         options->mode < SOLARIS_MODE_RULE || options->mode > SOLARIS_MODE_DIRECT ||
-        !options->direct_target ||
+        (!options->direct_target && (options->mode == SOLARIS_MODE_DIRECT ||
+            (options->mode == SOLARIS_MODE_RULE &&
+             (!options->table || options->table->final_index >= options->table->rule_count)))) ||
         (options->mode == SOLARIS_MODE_GLOBAL && !options->global_target) || !options->timeout_ms ||
         options->timeout_ms > UINT64_MAX / UINT64_C(1000000) ||
         ((options->retain == NULL) != (options->release == NULL)) ||

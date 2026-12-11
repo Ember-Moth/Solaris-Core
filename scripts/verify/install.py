@@ -71,11 +71,11 @@ def main():
     parser.add_argument("--vless-control")
     parser.add_argument("--encryption-control")
     args = parser.parse_args()
-    if (args.runtime_protocols or args.runtime_advanced) and (
-            not args.runtime_proxy or not args.peer or not args.peer_version):
-        parser.error("protocol acceptance requires the runtime host and fixed peer/version")
+    if (args.runtime_protocols or args.runtime_advanced) and (not args.peer or not args.peer_version):
+        parser.error("protocol acceptance requires the fixed peer/version")
     if args.runtime_advanced and (not args.xray or not args.xray_version or not args.vless_control or not args.encryption_control):
         parser.error("advanced protocol acceptance requires the fixed Xray peer/version and same-peer control")
+    needs_runtime_host = args.runtime_proxy or args.dns_listener or args.runtime_protocols or args.runtime_advanced
     build = Path(args.build).resolve()
     manifest = json.loads((Path(__file__).resolve().parents[2] / "modules/builtin.json").read_text())
     with tempfile.TemporaryDirectory(prefix="solaris-sdk-consumer-", dir=build) as directory:
@@ -98,7 +98,7 @@ def main():
                 raise SystemExit(f"missing installed dependency notice: {relative}")
         source = work / "consumer"
         shutil.copytree(args.source, source)
-        if args.runtime_proxy or args.dns_listener:
+        if needs_runtime_host:
             shutil.copy2(Path(args.source).resolve().parent / "sdk/runtime_proxy.c", source / "runtime_proxy.c")
         consumer_build = work / "consumer-build"
         command = [args.cmake, "-S", str(source), "-B", str(consumer_build),
@@ -110,7 +110,7 @@ def main():
         cxx = paired_cxx_compiler(args.compiler)
         if cxx is not None:
             command.append(f"-DCMAKE_CXX_COMPILER={cxx}")
-        if args.runtime_proxy or args.dns_listener:
+        if needs_runtime_host:
             command.append("-DSOLARIS_CONSUMER_RUNTIME_PROXY=ON")
         run(command)
         run([args.cmake, "--build", str(consumer_build), "--config", args.config])
@@ -119,7 +119,7 @@ def main():
         ctest = str(Path(args.cmake).with_name("ctest.exe" if os.name == "nt" else "ctest"))
         run([ctest, "--test-dir", str(consumer_build), "--build-config", args.config,
              "--output-on-failure"], env=environment)
-        if args.runtime_proxy or args.dns_listener:
+        if needs_runtime_host:
             executable = executable_path(consumer_build, args.config, "runtime_proxy")
         if args.dns_listener:
             run([sys.executable, str(Path(args.source).resolve().parent / "support/config/dns_listener.py"),
@@ -129,7 +129,7 @@ def main():
             if modules.get("RULE_CIDR"):
                 run([sys.executable, str(Path(args.source).resolve().parent / "support/config/runtime_proxy.py"),
                      str(executable)], env=environment)
-            if modules.get("GROUP_SELECT"):
+            if modules.get("GROUP_SELECT") and modules.get("PROBE"):
                 run([sys.executable, str(Path(args.source).resolve().parent / "support/config/runtime_control.py"),
                      str(executable)], env=environment)
             if all(modules.get(module) for module in
@@ -147,15 +147,15 @@ def main():
                     modules.get("RULE_CIDR") and modules.get("RULE_PORT")):
                 run([sys.executable, str(Path(args.source).resolve().parent / "support/config/ruleset_acceptance.py"),
                      str(executable)], env=environment)
-            if args.runtime_protocols:
-                run([sys.executable, str(Path(args.source).resolve().parent / "support/config/runtime_protocol.py"),
-                     str(executable), "--peer", args.peer, "--version", args.peer_version], env=environment)
-            if args.runtime_advanced:
-                run([sys.executable, str(Path(args.source).resolve().parent / "support/config/runtime_advanced.py"),
-                     str(executable), "--peer", args.peer, "--version", args.peer_version,
-                     "--xray", args.xray, "--xray-version", args.xray_version,
-                     "--control", args.vless_control,
-                     "--encryption-control", args.encryption_control], env=environment)
+        if args.runtime_protocols:
+            run([sys.executable, str(Path(args.source).resolve().parent / "support/config/runtime_protocol.py"),
+                 str(executable), "--peer", args.peer, "--version", args.peer_version], env=environment)
+        if args.runtime_advanced:
+            run([sys.executable, str(Path(args.source).resolve().parent / "support/config/runtime_advanced.py"),
+                 str(executable), "--peer", args.peer, "--version", args.peer_version,
+                 "--xray", args.xray, "--xray-version", args.xray_version,
+                 "--control", args.vless_control,
+                 "--encryption-control", args.encryption_control], env=environment)
         # Build the shipped example from the relocated installation, without a
         # repository source fallback or an internal-header include directory.
         installed_example = relocated / "share/Solaris/examples/config-host"
@@ -173,21 +173,21 @@ def main():
         if args.runtime_proxy:
             modules = configured_modules(build)
             if modules.get("RULE_DOMAIN"):
-                if modules.get("GROUP_SELECT"):
+                if modules.get("GROUP_SELECT") and modules.get("PROBE"):
                     run([sys.executable, str(Path(args.source).resolve().parent / "support/config/config_host.py"),
                          str(executable_path(example_build, args.config, "solaris_config_host")),
                          str(example_source / "config_host.conf"),
                          str(example_source / "config_host_reload.conf")], env=environment)
-                if modules.get("RULE_CIDR"):
+                if all(modules.get(module) for module in ("RULE_CIDR", "DNS_UDP", "DNS_TCP")):
                     dns_roles = [sys.executable, str(Path(args.source).resolve().parent / "support/config/dns_roles.py"),
                                  str(executable_path(example_build, args.config, "solaris_config_host"))]
                     if modules["SOCKS5"]:
                         dns_roles.append("--socks5-outbound")
                     run(dns_roles, env=environment)
-                if modules.get("DNS_LISTENER"):
+                if modules.get("DNS_LISTENER") and modules.get("DNS_UDP"):
                     run([sys.executable, str(Path(args.source).resolve().parent / "support/config/dns_fakeip.py"),
                          str(executable_path(example_build, args.config, "solaris_config_host"))], env=environment)
-                if modules.get("DNS_DOT") and modules.get("SOCKS5"):
+                if all(modules.get(module) for module in ("DNS_DOT", "DNS_TCP", "SOCKS5")):
                     encrypted = [sys.executable, str(Path(args.source).resolve().parent / "support/config/dns_encrypted.py"),
                                  str(executable_path(example_build, args.config, "solaris_config_host"))]
                     doh_peer = build / "reference-tools" / ("doh-peer" + (".exe" if os.name == "nt" else ""))

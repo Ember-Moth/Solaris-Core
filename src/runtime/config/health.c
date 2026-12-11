@@ -1,4 +1,6 @@
 #include "runtime/config/manager_internal.h"
+#include "runtime/config/health.h"
+#include "api/common/error.h"
 #include <assert.h>
 #include <string.h>
 
@@ -8,6 +10,24 @@
 enum { CHECK_LIMIT = 4096, CHECK_SLOTS = 8192, IN_FLIGHT_LIMIT = 8, RETRY_MS = 250 };
 #define NS_PER_MS UINT64_C(1000000)
 
+struct solaris_health_runtime {
+    uv_timer_t timer;
+    solaris_config_bundle_t *active;
+    solaris_health_probe_backend_t backend;
+    uint64_t serial;
+    size_t in_flight;
+    int timer_initialized, timer_closing;
+};
+typedef struct health_request {
+    struct health_request *next;
+    solaris_health_plan_t *plan;
+    solaris_runtime_operation_t *operation;
+    solaris_health_check_result_t result;
+    solaris_health_check_callback_t callback;
+    void *context;
+    uint8_t *pending;
+    size_t remaining;
+} health_request_t;
 typedef struct health_job health_job_t;
 typedef struct health_check {
     const char *url;
@@ -21,7 +41,7 @@ struct solaris_health_plan {
     size_t *stack;
     uint64_t *leaves; /* current leaf, or zero when the path reaches a FLOW group */
     uint8_t *seen;
-    solaris_health_request_t *requests;
+    health_request_t *requests;
     int dirty;
     uint16_t slots[CHECK_SLOTS]; /* check index + 1 */
 };
@@ -95,7 +115,7 @@ static void push_group(solaris_health_plan_t *plan, size_t *depth, size_t index)
         plan->stack[(*depth)++] = index;
     }
 }
-void solaris_config_health_plan_destroy(solaris_health_plan_t *plan)
+static void plan_destroy(solaris_health_plan_t *plan)
 {
     if (!plan)
         return;
@@ -126,12 +146,35 @@ static solaris_status_t snapshot_create(solaris_budget_t *budget, size_t count, 
     *out = snapshot;
     return SOLARIS_OK;
 }
-static void timer_fire(uv_timer_t *timer);
-solaris_status_t solaris_config_health_prepare(solaris_config_bundle_t *bundle, solaris_config_t *image)
+static solaris_status_t ensure_health(solaris_config_manager_t *manager)
 {
-    if (!bundle->control->health_count)
+    if (!manager->health) {
+        manager->health = solaris_memory_allocate(manager->budget, sizeof(*manager->health));
+        if (!manager->health)
+            return SOLARIS_ENOMEM;
+        memset(manager->health, 0, sizeof(*manager->health));
+    }
+    return SOLARIS_OK;
+}
+solaris_status_t solaris_config_health_set_backend(solaris_config_manager_t *manager,
+                                                     solaris_health_probe_backend_t backend)
+{
+    solaris_status_t rc = ensure_health(manager);
+    if (rc == SOLARIS_OK)
+        manager->health->backend = backend;
+    return rc;
+}
+static void timer_fire(uv_timer_t *timer);
+static solaris_status_t plan_prepare(solaris_service_prepare_t phase, solaris_config_request_t *request,
+                                      solaris_config_bundle_t *bundle)
+{
+    if (phase != SOLARIS_SERVICE_PREPARE_BUNDLE || !bundle->control->health_count)
         return SOLARIS_OK;
     solaris_config_manager_t *manager = bundle->manager;
+    solaris_status_t rc = ensure_health(manager);
+    if (rc != SOLARIS_OK)
+        return rc;
+    solaris_health_runtime_t *health = manager->health;
     solaris_budget_t *budget = manager->budget;
     solaris_health_plan_t *plan = solaris_memory_allocate(budget, sizeof(*plan));
     if (!plan)
@@ -139,7 +182,7 @@ solaris_status_t solaris_config_health_prepare(solaris_config_bundle_t *bundle, 
     memset(plan, 0, sizeof(*plan));
     bundle->health = plan;
     size_t count;
-    const solaris_config_group_t *groups = solaris_config_groups(image, &count);
+    const solaris_config_group_t *groups = solaris_config_groups(request->image, &count);
     plan->stack = solaris_memory_allocate(budget, count * sizeof(*plan->stack));
     plan->seen = solaris_memory_allocate(budget, count);
     plan->leaves = solaris_memory_allocate(budget, count * sizeof(*plan->leaves));
@@ -159,7 +202,7 @@ solaris_status_t solaris_config_health_prepare(solaris_config_bundle_t *bundle, 
                     push_group(plan, &depth, child);
                     continue;
                 }
-                solaris_status_t rc = add_check(plan, budget, group->members[j], groups[i].config);
+                rc = add_check(plan, budget, group->members[j], groups[i].config);
                 if (rc != SOLARIS_OK)
                     return rc;
             }
@@ -167,14 +210,14 @@ solaris_status_t solaris_config_health_prepare(solaris_config_bundle_t *bundle, 
     }
     /* The commit fence must not allocate, even when carrying measurements
      * into a differently shaped candidate. */
-    solaris_status_t rc = snapshot_create(budget, bundle->control->health_count, &bundle->health_snapshot);
+    rc = snapshot_create(budget, bundle->control->health_count, &bundle->health_snapshot);
     if (rc != SOLARIS_OK)
         return rc;
-    if (!manager->health_timer_initialized) {
-        if (uv_timer_init(solaris_runtime_control_loop(manager->engine), &manager->health_timer))
+    if (!health->timer_initialized) {
+        if (uv_timer_init(solaris_runtime_control_loop(manager->engine), &health->timer))
             return SOLARIS_EIO;
-        manager->health_timer.data = manager;
-        manager->health_timer_initialized = 1;
+        health->timer.data = manager;
+        health->timer_initialized = 1;
     }
     return SOLARIS_OK;
 }
@@ -293,7 +336,7 @@ static void fill_health(solaris_config_bundle_t *bundle, solaris_control_view_t 
         }
     }
 }
-solaris_status_t solaris_config_health_compute(solaris_config_bundle_t *bundle, solaris_control_view_t *next,
+static solaris_status_t compute(solaris_config_bundle_t *bundle, solaris_control_view_t *next,
                                                solaris_health_snapshot_t **out, int *changed)
 {
     *out = NULL;
@@ -304,7 +347,7 @@ solaris_status_t solaris_config_health_compute(solaris_config_bundle_t *bundle, 
         fill_health(bundle, next, *out, changed);
     return rc;
 }
-void solaris_config_health_rebase(solaris_config_bundle_t *bundle, const solaris_config_bundle_t *old)
+static void rebase(solaris_config_bundle_t *bundle, const solaris_config_bundle_t *old)
 {
     /* A new network starts with the prepared UNKNOWN view and every check
      * due immediately. Never import an old-network result in that case. */
@@ -354,7 +397,7 @@ static solaris_status_t publish_health(solaris_config_bundle_t *bundle)
     solaris_status_t rc = solaris_control_view_clone(manager->budget, current, &next);
     int changed = 0;
     if (rc == SOLARIS_OK)
-        rc = solaris_config_health_compute(bundle, next, &health, &changed);
+        rc = compute(bundle, next, &health, &changed);
     if (!changed) {
         solaris_control_view_release(next);
         next = NULL;
@@ -389,49 +432,45 @@ static void release_job(health_job_t *job)
     }
 }
 static void pump(solaris_config_manager_t *manager);
-static void finish_request(solaris_health_request_t *request, solaris_status_t status)
+static void finish_request(health_request_t *request, solaris_status_t status)
 {
-    solaris_health_request_t **cursor = &request->plan->requests;
+    health_request_t **cursor = &request->plan->requests;
     while (*cursor != request)
         cursor = &(*cursor)->next;
     *cursor = request->next;
     request->plan = NULL;
     solaris_runtime_operation_complete(request->operation, status, 0);
 }
-void solaris_config_health_cancel(solaris_health_request_t *request)
-{
-    if (request->plan)
-        finish_request(request, SOLARIS_ECANCELLED);
-}
 static void consume(void *context)
 {
     health_job_t *job = context;
     solaris_config_bundle_t *bundle = job->bundle;
     solaris_config_manager_t *manager = bundle->manager;
+    solaris_health_runtime_t *health = manager->health;
     health_check_t *check = job->check;
-    assert(check->job == job && manager->health_in_flight);
+    assert(check->job == job && health->in_flight);
     check->job = NULL;
-    --manager->health_in_flight;
-    if (manager->health_active == bundle && !atomic_load_explicit(&job->cancelled, memory_order_acquire)) {
+    --health->in_flight;
+    if (health->active == bundle && !atomic_load_explicit(&job->cancelled, memory_order_acquire)) {
         uint64_t now = solaris_executor_now_ns(bundle->owners[0].owner);
         if (job->status != SOLARIS_ECANCELLED && job->status != SOLARIS_ECLOSED &&
             job->status != SOLARIS_ENOMEM && job->status != SOLARIS_EAGAIN && job->status != SOLARIS_EBUSY) {
-            if (manager->health_serial != UINT64_MAX)
-                ++manager->health_serial;
+            if (health->serial != UINT64_MAX)
+                ++health->serial;
             check->result = (solaris_group_health_t){.state = job->status == SOLARIS_OK ? SOLARIS_HEALTH_PASS
                                                                                       : SOLARIS_HEALTH_FAIL,
-                                                     .check_revision = manager->health_serial,
+                                                     .check_revision = health->serial,
                                                      .latency_ns = job->status == SOLARIS_OK ? job->latency : 0};
             bundle->health->dirty = 1;
             uint64_t spread = check->interval_ms / 10u;
-            uint64_t jitter = ((check->key ^ manager->health_serial) * UINT64_C(0x9e3779b97f4a7c15)) >> 32u;
+            uint64_t jitter = ((check->key ^ health->serial) * UINT64_C(0x9e3779b97f4a7c15)) >> 32u;
             check->due = plus_ms(now, check->interval_ms - spread + jitter % (spread * 2u + 1u));
         } else {
             check->due = plus_ms(now, RETRY_MS);
         }
         solaris_health_plan_t *plan = bundle->health;
         size_t index = (size_t)(check - plan->checks);
-        for (solaris_health_request_t *request = plan->requests; request; request = request->next) {
+        for (health_request_t *request = plan->requests; request; request = request->next) {
             if (!request->pending[index])
                 continue;
             request->pending[index] = 0;
@@ -465,7 +504,7 @@ static void start_job(void *context, solaris_status_t status)
     health_job_t *job = context;
     solaris_config_bundle_t *bundle = job->bundle;
     solaris_config_owner_t *worker = &bundle->owners[0];
-    solaris_health_probe_backend_t *backend = &bundle->manager->health_probe;
+    const solaris_health_probe_backend_t *backend = &bundle->manager->health->backend;
     if (atomic_load_explicit(&job->cancelled, memory_order_acquire))
         status = SOLARIS_ECANCELLED;
     if (status == SOLARIS_OK && !worker->worker)
@@ -491,7 +530,7 @@ static void start_job(void *context, solaris_status_t status)
 static void cancel_owner(void *context)
 {
     health_job_t *job = context;
-    solaris_health_probe_backend_t *backend = &job->bundle->manager->health_probe;
+    const solaris_health_probe_backend_t *backend = &job->bundle->manager->health->backend;
     if (job->probe) {
         if (backend->cancel)
             backend->cancel(backend->context, job->probe);
@@ -525,7 +564,7 @@ static void dispatch(solaris_config_bundle_t *bundle, health_check_t *check, uin
         solaris_config_bundle_retain(bundle);
         if (solaris_executor_post(bundle->owners[0].owner, start_job, job) == SOLARIS_OK) {
             check->job = job;
-            ++manager->health_in_flight;
+            ++manager->health->in_flight;
             return;
         }
         release_job(job);
@@ -534,21 +573,22 @@ static void dispatch(solaris_config_bundle_t *bundle, health_check_t *check, uin
 }
 static void pump(solaris_config_manager_t *manager)
 {
-    solaris_config_bundle_t *bundle = manager->health_active;
+    solaris_health_runtime_t *health = manager->health;
+    solaris_config_bundle_t *bundle = health->active;
     if (!bundle)
         return;
     solaris_health_plan_t *plan = bundle->health;
-    uv_timer_stop(&manager->health_timer);
+    uv_timer_stop(&health->timer);
     if (plan->dirty) {
         solaris_status_t status = publish_health(bundle);
         if (status == SOLARIS_ENOMEM) {
-            (void)uv_timer_start(&manager->health_timer, timer_fire, RETRY_MS, 0);
+            (void)uv_timer_start(&health->timer, timer_fire, RETRY_MS, 0);
             return;
         }
         plan->dirty = 0;
     }
-    for (solaris_health_request_t *request = plan->requests; request;) {
-        solaris_health_request_t *next = request->next;
+    for (health_request_t *request = plan->requests; request;) {
+        health_request_t *next = request->next;
         if (!request->remaining)
             finish_request(request, SOLARIS_OK);
         request = next;
@@ -558,7 +598,7 @@ static void pump(solaris_config_manager_t *manager)
     /* Resume after the last dispatch. Starting from zero every time could
      * starve later checks when an earlier batch becomes due again while all
      * slots are occupied by slower probes. */
-    for (size_t n = 0; n < plan->count && manager->health_in_flight < IN_FLIGHT_LIMIT; ++n) {
+    for (size_t n = 0; n < plan->count && health->in_flight < IN_FLIGHT_LIMIT; ++n) {
         health_check_t *check = &plan->checks[index];
         index = index + 1u == plan->count ? 0 : index + 1u;
         if (!check->job && check->due <= now) {
@@ -568,18 +608,21 @@ static void pump(solaris_config_manager_t *manager)
         if (!check->job && check->due < due)
             due = check->due;
     }
-    if (due != UINT64_MAX && manager->health_in_flight < IN_FLIGHT_LIMIT) {
+    if (due != UINT64_MAX && health->in_flight < IN_FLIGHT_LIMIT) {
         uint64_t remaining = due > now ? due - now : 0;
-        (void)uv_timer_start(&manager->health_timer, timer_fire,
+        (void)uv_timer_start(&health->timer, timer_fire,
                              remaining / NS_PER_MS + (remaining % NS_PER_MS != 0), 0);
     }
 }
 static void timer_fire(uv_timer_t *timer) { pump(timer->data); }
-void solaris_config_health_activate(solaris_config_manager_t *manager, solaris_config_bundle_t *bundle)
+static void activate(solaris_config_manager_t *manager, solaris_config_bundle_t *bundle)
 {
-    solaris_config_bundle_t *old = manager->health_active;
-    manager->health_active = bundle && bundle->health ? bundle : NULL;
-    if (manager->health_active)
+    solaris_health_runtime_t *health = manager->health;
+    if (!health)
+        return;
+    solaris_config_bundle_t *old = health->active;
+    health->active = bundle && bundle->health ? bundle : NULL;
+    if (health->active)
         solaris_config_bundle_retain(bundle);
     if (old) {
         solaris_status_t status = !bundle ? SOLARIS_ECANCELLED
@@ -587,7 +630,7 @@ void solaris_config_health_activate(solaris_config_manager_t *manager, solaris_c
                                                                                       : SOLARIS_EAGAIN;
         while (old->health->requests)
             finish_request(old->health->requests, status);
-        uv_timer_stop(&manager->health_timer);
+        uv_timer_stop(&health->timer);
         for (size_t i = 0; i < old->health->count; ++i)
             cancel_job(old->health->checks[i].job);
         solaris_config_bundle_release(old);
@@ -597,18 +640,30 @@ void solaris_config_health_activate(solaris_config_manager_t *manager, solaris_c
 static void timer_closed(uv_handle_t *timer)
 {
     solaris_config_manager_t *manager = timer->data;
-    manager->health_timer_initialized = manager->health_timer_closing = 0;
+    manager->health->timer_initialized = manager->health->timer_closing = 0;
     solaris_config_manager_schedule(manager);
 }
-void solaris_config_health_stop(solaris_config_manager_t *manager, int destroy)
+static int health_stop(solaris_service_stop_t phase, solaris_config_manager_t *manager)
 {
-    solaris_config_health_activate(manager, NULL);
-    if (destroy && manager->health_timer_initialized && !manager->health_timer_closing) {
-        manager->health_timer_closing = 1;
-        uv_close((uv_handle_t *)&manager->health_timer, timer_closed);
+    solaris_health_runtime_t *health = manager->health;
+    if (!health)
+        return 1;
+    if (phase == SOLARIS_SERVICE_DRAINED)
+        return !health->timer_closing && !health->in_flight;
+    if (phase == SOLARIS_SERVICE_DESTROY) {
+        assert(!health->timer_initialized && !health->in_flight && !health->active);
+        manager->health = NULL;
+        solaris_memory_free(health);
+    } else {
+        activate(manager, NULL);
+        if (phase == SOLARIS_SERVICE_CLOSE && health->timer_initialized && !health->timer_closing) {
+            health->timer_closing = 1;
+            uv_close((uv_handle_t *)&health->timer, timer_closed);
+        }
     }
+    return 1;
 }
-static void mark_request(solaris_health_plan_t *plan, solaris_health_request_t *request, uint64_t node, const char *url)
+static void mark_request(solaris_health_plan_t *plan, health_request_t *request, uint64_t node, const char *url)
 {
     if (url) {
         size_t slot = check_slot(plan, node, url, check_key(node, url));
@@ -620,7 +675,7 @@ static void mark_request(solaris_health_plan_t *plan, solaris_health_request_t *
                 request->pending[i] = 1;
     }
 }
-solaris_status_t solaris_config_health_request(solaris_config_manager_t *manager, solaris_health_request_t *request)
+static solaris_status_t check_request(solaris_config_manager_t *manager, health_request_t *request)
 {
     solaris_config_admission_t *admission = NULL;
     solaris_status_t rc = solaris_config_capture_current(manager, request->result.config_revision, &admission);
@@ -628,7 +683,7 @@ solaris_status_t solaris_config_health_request(solaris_config_manager_t *manager
         return rc;
     solaris_config_bundle_t *bundle = admission->bundle;
     solaris_health_plan_t *plan = bundle->health;
-    if (!plan || manager->health_active != bundle) {
+    if (!plan || manager->health->active != bundle) {
         solaris_config_admission_release(admission);
         return SOLARIS_ENOTSUP;
     }
@@ -685,3 +740,70 @@ solaris_status_t solaris_config_health_request(solaris_config_manager_t *manager
     pump(manager);
     return SOLARIS_OK;
 }
+
+static solaris_status_t check_start(void *context, solaris_engine_t *engine, solaris_runtime_operation_t *operation)
+{
+    health_request_t *request = context;
+    request->operation = operation;
+    solaris_config_manager_t *manager = solaris_config_manager_find(engine);
+    return manager ? check_request(manager, request) : SOLARIS_ECLOSED;
+}
+static void check_cancel(void *context)
+{
+    health_request_t *request = context;
+    if (request->plan)
+        finish_request(request, SOLARIS_ECANCELLED);
+}
+static void check_complete(void *context, solaris_status_t status, uint64_t revision)
+{
+    health_request_t *request = context;
+    (void)revision;
+    if (request->callback)
+        request->callback(request->context, status, status == SOLARIS_OK ? &request->result : NULL);
+}
+static void check_dispose(void *context)
+{
+    health_request_t *request = context;
+    solaris_memory_free(request->pending);
+    solaris_memory_free(request);
+}
+static solaris_status_t check_now(solaris_engine_t *engine, uint64_t expected, uint64_t target,
+                                   solaris_health_check_callback_t callback, void *context, uint64_t *id,
+                                   solaris_error_t *error)
+{
+    health_request_t *request = solaris_memory_allocate(solaris_runtime_budget(engine), sizeof(*request));
+    if (!request)
+        return solaris_error_set(error, SOLARIS_ENOMEM, 0, NULL);
+    *request = (health_request_t){.result = {.config_revision = expected, .target_id = target},
+                                   .callback = callback, .context = context};
+    solaris_runtime_request_t descriptor = {.operation = SOLARIS_OPERATION_CHECK_NOW, .requires_running = 1,
+                                            .context = request, .start = check_start, .cancel = check_cancel,
+                                            .complete = check_complete, .dispose = check_dispose};
+    solaris_status_t status = solaris_runtime_request_submit(engine, &descriptor, id, error);
+    if (status != SOLARIS_OK)
+        check_dispose(request);
+    return status;
+}
+static solaris_status_t refresh(solaris_config_bundle_t *bundle, solaris_control_view_t *next,
+                                 solaris_health_snapshot_t **out)
+{
+    int changed = 0;
+    return compute(bundle, next, out, &changed);
+}
+static void health_commit(solaris_service_commit_t phase, solaris_config_request_t *request)
+{
+    if (phase == SOLARIS_SERVICE_BEFORE_PUBLISH)
+        rebase(request->bundle, request->base.context);
+    else if (phase == SOLARIS_SERVICE_ACTIVATE)
+        activate(request->manager, request->bundle);
+}
+static void health_release(solaris_service_release_t phase, solaris_config_request_t *request,
+                            solaris_config_bundle_t *bundle)
+{
+    (void)request;
+    if (phase == SOLARIS_SERVICE_RELEASE_BUNDLE)
+        plan_destroy(bundle->health);
+}
+const solaris_engine_service_t solaris_health_engine_service = {.name = "group-health", .prepare = plan_prepare,
+    .commit = health_commit, .stop = health_stop, .release = health_release};
+const solaris_health_control_t solaris_group_health_control = {.refresh = refresh, .check_now = check_now};

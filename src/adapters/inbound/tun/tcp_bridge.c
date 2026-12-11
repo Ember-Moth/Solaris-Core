@@ -59,7 +59,8 @@ static void attach_flow(void *context, solaris_status_t status)
         options.route = &split->route;
         options.context = split;
         options.on_close = flow_done;
-        options.bridged = 1;
+        options.bridge_want_writable = solaris_stream_bridge_want_writable;
+        options.bridge_drained = solaris_stream_bridge_drained;
         status = solaris_tcp_relay_prepare(&options, NULL, &callbacks, &user, &relay);
         if (status == SOLARIS_OK) {
             solaris_stream_t *stream;
@@ -93,7 +94,8 @@ solaris_status_t solaris_tun_tcp_bridge_prepare(const solaris_tcp_relay_options_
     solaris_status_t rc = solaris_stream_bridge_create(&bounds, &split->bridge);
     if (rc != SOLARIS_OK) { solaris_memory_free(split); return rc; }
     solaris_tcp_relay_options_t splice_options = {.owner = options->owner,
-        .pending_byte_limit = options->pending_byte_limit, .context = split, .on_close = stack_done};
+        .pending_byte_limit = options->pending_byte_limit, .context = split, .on_close = stack_done,
+        .bridge_want_writable = solaris_stream_bridge_want_writable, .bridge_drained = solaris_stream_bridge_drained};
     solaris_stream_callbacks_t splice_callbacks[2];
     void *contexts[2];
     solaris_tcp_relay_t *splice;

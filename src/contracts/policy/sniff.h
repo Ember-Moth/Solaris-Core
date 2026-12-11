@@ -18,20 +18,30 @@ typedef struct solaris_sniff_module {
 } solaris_sniff_module_t;
 const solaris_sniff_module_t *solaris_sniff_module_at(size_t index);
 
-typedef struct solaris_sniff_config solaris_sniff_config_t;
-/* Owns decoding/validation of all sniff parameters (including port lists
- * named by the descriptors). Other keys belong to the embedding module. */
-solaris_status_t solaris_sniff_check_fields(const solaris_config_view_t *view, const char *const *other,
-    size_t count, const solaris_config_sink_t *diag);
-solaris_status_t solaris_sniff_compile(const solaris_config_view_t *view, solaris_budget_t *budget,
-    solaris_sniff_config_t **out, const solaris_config_sink_t *diag);
-void solaris_sniff_free(solaris_sniff_config_t *config);
-uint64_t solaris_sniff_timeout(const solaris_sniff_config_t *config);
-size_t solaris_sniff_prefix_limit(const solaris_sniff_config_t *config);
-/* Select only numeric, non-synthetic destinations and matching ports. */
-uint32_t solaris_sniff_candidates(const solaris_route_options_t *route);
-/* Removes rejected candidates; MORE requests a longer prefix. On DOMAIN,
- * copies the parsed name into route metadata separately from the target. */
-solaris_sniff_result_t solaris_sniff_apply(solaris_route_options_t *route, uint32_t *candidates,
-    const uint8_t *data, size_t length);
+/* A borrowed, immutable stage for a route. No stage is represented by NULL;
+ * the flow code can run without linking any sniffing implementation. */
+typedef struct solaris_sniff_config {
+    uint64_t timeout_ms;
+    size_t prefix_limit;
+    /* Select numeric, non-synthetic destinations and matching ports. */
+    uint32_t (*candidates)(const solaris_route_options_t *route);
+    /* Removes rejected candidates; MORE requests a longer prefix. DOMAIN
+     * puts the parsed name in the route metadata, separately from the target. */
+    solaris_sniff_result_t (*apply)(solaris_route_options_t *route, uint32_t *candidates,
+        const uint8_t *data, size_t length);
+} solaris_sniff_config_t;
+/* Shared config compiler, present only with at least one sniffer. The result
+ * is one budget allocation, freed by the inbound that owns it. */
+typedef struct solaris_sniff_stage {
+    solaris_status_t (*check_fields)(const solaris_config_view_t *view, const char *const *other,
+        size_t count, const solaris_config_sink_t *diag);
+    solaris_status_t (*compile)(const solaris_config_view_t *view, solaris_budget_t *budget,
+        solaris_sniff_config_t **out, const solaris_config_sink_t *diag);
+} solaris_sniff_stage_t;
+extern const solaris_sniff_stage_t *const solaris_sniff_stage;
+
+static inline uint32_t solaris_sniff_candidates(const solaris_route_options_t *route)
+{
+    return route->sniff ? route->sniff->candidates(route) : 0;
+}
 #endif

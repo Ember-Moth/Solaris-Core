@@ -1,4 +1,4 @@
-#include "runtime/config/manager_internal.h"
+#include "runtime/config/fakeip.h"
 #include "api/common/error.h"
 #include <assert.h>
 #include <stdio.h>

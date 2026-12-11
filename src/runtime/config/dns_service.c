@@ -1,4 +1,7 @@
-#include "runtime/config/manager_internal.h"
+#include "runtime/config/fakeip.h"
+#include "contracts/dns/module.h"
+#include "dns/listener/listener.h"
+#include "api/engine/fakeip.h"
 #include "transport/tls/tls.h"
 #include "api/common/error.h"
 #include <assert.h>
@@ -154,27 +157,13 @@ static solaris_status_t dns_egress_acquire(void *context, solaris_executor_t *ow
     solaris_config_bundle_release(bundle);
     return rc;
 }
-void solaris_config_dns_egress_bind(solaris_config_bundle_t *bundle)
+static void dns_egress_bind(solaris_config_bundle_t *bundle)
 {
     if (!bundle->dns_egress)
         return;
     uv_mutex_lock(&bundle->manager->policy_mutex);
     bundle->dns_egress->bundle = bundle;
     uv_mutex_unlock(&bundle->manager->policy_mutex);
-}
-/* The final bundle reference may only be dropped by the manager; detach the
- * egress weak pointer atomically with that observation. */
-int solaris_config_dns_egress_detach(solaris_config_bundle_t *bundle)
-{
-    if (!bundle->dns_egress)
-        return 1;
-    solaris_config_manager_t *manager = bundle->manager;
-    uv_mutex_lock(&manager->policy_mutex);
-    int idle = atomic_load_explicit(&bundle->references, memory_order_acquire) == 1;
-    if (idle)
-        bundle->dns_egress->bundle = NULL;
-    uv_mutex_unlock(&manager->policy_mutex);
-    return idle;
 }
 static solaris_status_t dns_build_hosts(solaris_config_request_t *request, const solaris_config_dns_t *config,
                                         const solaris_network_snapshot_info_t *network, solaris_hosts_t **hosts)
@@ -219,18 +208,16 @@ static solaris_status_t dns_create_trust(solaris_config_request_t *request, sola
     *out = NULL;
     /* One shared, immutable trust object per prepare; its identity separates
      * encrypted connection pools across trust changes. */
-#if SOLARIS_HAS_TLS
+    if (!solaris_tls_backend)
+        return solaris_error_set(&request->error, SOLARIS_ENOTSUP, 0, "encrypted DNS is disabled in this build");
     if (!request->trust_length)
         return solaris_error_set(&request->error, SOLARIS_EINVAL, 0,
                                  "encrypted DNS upstreams require a host TLS trust bundle");
     solaris_status_t rc =
-        solaris_tls_context_create(request->manager->budget, request->trust, request->trust_length, out);
+        solaris_tls_backend->create_context(request->manager->budget, request->trust, request->trust_length, out);
     if (rc != SOLARIS_OK)
         return solaris_error_set(&request->error, rc, 0, "invalid host TLS trust bundle for DNS upstreams");
     return SOLARIS_OK;
-#else
-    return solaris_error_set(&request->error, SOLARIS_ENOTSUP, 0, "encrypted DNS is disabled in this build");
-#endif
 }
 static solaris_status_t dns_create_egress(solaris_config_request_t *request, solaris_dns_egress_t *out)
 {
@@ -301,7 +288,7 @@ static solaris_status_t dns_collect_system_upstreams(const solaris_network_snaps
         out[i] = (solaris_dns_upstream_t){.id = i + 1u, .address = servers[i], .transport = udp};
     return SOLARIS_OK;
 }
-solaris_status_t solaris_config_dns_prepare_view(solaris_config_request_t *request)
+static solaris_status_t dns_prepare_view(solaris_config_request_t *request)
 {
     const solaris_config_dns_t *config = solaris_config_dns(request->image);
     solaris_network_snapshot_info_t network = {0};
@@ -340,11 +327,7 @@ solaris_status_t solaris_config_dns_prepare_view(solaris_config_request_t *reque
         rc = dns_configure_roles(config, &network, system_upstreams, server_count, &options);
     if (rc == SOLARIS_OK)
         rc = solaris_dns_resolver_view_create(request->manager->budget, &options, &request->dns_view);
-#if SOLARIS_HAS_TLS
-    solaris_tls_context_release(trust); /* The view retained its own reference. */
-#else
-    (void)trust;
-#endif
+    if (trust) solaris_tls_backend->release_context(trust); /* The view retained its own reference. */
     if (request->dns_egress && !request->dns_view) {
         /* The view never retained the provider; drop the creation hold. */
         dns_egress_retain(request->dns_egress);
@@ -360,28 +343,28 @@ solaris_status_t solaris_config_dns_prepare_view(solaris_config_request_t *reque
                                                            .network_revision = options.network_revision};
     return SOLARIS_OK;
 }
+static solaris_status_t dns_bind_view(solaris_config_bundle_t *bundle)
+{
+    solaris_status_t rc = solaris_dns_binding_create(bundle->manager->dns_service, bundle->dns_view, &bundle->dns_binding);
+    if (rc == SOLARIS_OK)
+        bundle->dns_lookup = solaris_dns_binding_lookup(bundle->dns_binding);
+    return rc;
+}
 static void dns_finish_waiter(solaris_config_manager_t *manager, solaris_status_t status)
 {
     solaris_config_request_t *request = manager->preparing;
     solaris_config_bundle_t *bundle = request ? request->bundle : NULL;
-    if (!bundle || !bundle->dns_pending)
+    if (!bundle || !bundle->prepare_pending)
         return;
-    bundle->dns_pending = 0;
     if (request->cancelled || manager->lifecycle != MANAGER_RUNNING || bundle->state != BUNDLE_PREPARING)
         status = SOLARIS_ECANCELLED;
     if (status == SOLARIS_OK)
-        status = solaris_dns_binding_create(manager->dns_service, bundle->dns_view, &bundle->dns_binding);
-    if (status == SOLARIS_OK)
-        solaris_config_bundle_post_owners(bundle);
-    else
-        for (size_t i = 0; i < bundle->owner_count; ++i) {
-            solaris_config_owner_t *owner = &bundle->owners[i];
-            owner->ready = owner->drained = 1;
-            owner->status = status;
-            solaris_error_set(&owner->error, status, 0, "DNS runtime preparation failed");
-        }
-    solaris_config_manager_progress(manager);
+        status = dns_bind_view(bundle);
+    if (status != SOLARIS_OK)
+        solaris_error_set(&request->error, status, 0, "DNS runtime preparation failed");
+    solaris_config_bundle_resume_owners(bundle, status);
 }
+static void dns_schedule_close(solaris_config_manager_t *manager);
 static void dns_ready_control(void *context)
 {
     solaris_config_manager_t *manager = context;
@@ -395,7 +378,7 @@ static void dns_ready_control(void *context)
     manager->dns_state = manager->lifecycle != MANAGER_RUNNING ? DNS_RUNTIME_CLOSING : DNS_RUNTIME_READY;
     dns_finish_waiter(manager, SOLARIS_OK);
     if (manager->lifecycle != MANAGER_RUNNING)
-        solaris_config_dns_schedule_close(manager);
+        dns_schedule_close(manager);
 }
 static void dns_done_control(void *context)
 {
@@ -491,13 +474,7 @@ static void dns_close_owner(void *context)
     solaris_config_manager_schedule(manager);
     solaris_config_manager_release(manager);
 }
-void solaris_config_dns_init(solaris_config_manager_t *manager)
-{
-    manager->dns_ready = (solaris_control_completion_t){.run = dns_ready_control, .context = manager};
-    manager->dns_done = (solaris_control_completion_t){.run = dns_done_control, .context = manager};
-    manager->dns_close = (solaris_deferred_t){.run = dns_close_owner, .context = manager};
-}
-void solaris_config_dns_schedule_close(solaris_config_manager_t *manager)
+static void dns_schedule_close(solaris_config_manager_t *manager)
 {
     if (manager->dns_state == DNS_RUNTIME_OFF)
         return;
@@ -513,18 +490,21 @@ void solaris_config_dns_schedule_close(solaris_config_manager_t *manager)
     uv_mutex_unlock(&manager->mutex);
 }
 /* A candidate on another host network binds to the running service as is;
- * only its publication switches the service (solaris_config_dns_follow). */
-void solaris_config_dns_prepare_bundle(solaris_config_bundle_t *bundle)
+ * only its publication switches the service. */
+static solaris_status_t dns_prepare_owners(solaris_config_bundle_t *bundle)
 {
     solaris_config_manager_t *manager = bundle->manager;
-    bundle->dns_pending = 1;
-    if (manager->dns_state == DNS_RUNTIME_READY) {
-        dns_finish_waiter(manager, SOLARIS_OK);
-        return;
-    }
-    if (manager->dns_state != DNS_RUNTIME_OFF) {
-        dns_finish_waiter(manager, SOLARIS_ECLOSED);
-        return;
+    dns_egress_bind(bundle);
+    if (!bundle->dns_view)
+        return SOLARIS_OK;
+    if (manager->dns_state == DNS_RUNTIME_READY)
+        return dns_bind_view(bundle);
+    if (manager->dns_state != DNS_RUNTIME_OFF)
+        return SOLARIS_ECLOSED;
+    if (!manager->dns_ready.run) {
+        manager->dns_ready = (solaris_control_completion_t){.run = dns_ready_control, .context = manager};
+        manager->dns_done = (solaris_control_completion_t){.run = dns_done_control, .context = manager};
+        manager->dns_close = (solaris_deferred_t){.run = dns_close_owner, .context = manager};
     }
     manager->dns_state = DNS_RUNTIME_STARTING;
     manager->dns_owner = bundle->owners[0].owner;
@@ -537,18 +517,22 @@ void solaris_config_dns_prepare_bundle(solaris_config_bundle_t *bundle)
         solaris_network_snapshot_release(manager->dns_network);
         manager->dns_network = NULL;
         manager->dns_state = DNS_RUNTIME_OFF;
-        dns_finish_waiter(manager, rc);
         solaris_config_manager_release(manager);
-    }
+    } else
+        bundle->prepare_pending = 1;
+    return rc;
 }
 /* Control owner, inside the commit's publication critical section (policy
  * mutex, after a successful publish). Admission sees the new bundle only after
  * this returns, so its flows never meet the old network, while the superseded
  * generation's DNS requests end with ENETWORK_CHANGED. A commit that fails
  * before publishing leaves the service and the active view untouched. */
-void solaris_config_dns_follow(solaris_config_request_t *request)
+static void dns_commit(solaris_service_commit_t phase, solaris_config_request_t *request)
 {
+    if (phase != SOLARIS_SERVICE_PUBLISHED)
+        return;
     solaris_config_bundle_t *bundle = request->bundle;
+    solaris_config_fakeip_publish(bundle);
     solaris_config_manager_t *manager = bundle->manager;
     uint64_t revision = bundle->dns_lookup_view.network_revision;
     if (!bundle->dns_binding || manager->dns_state != DNS_RUNTIME_READY || revision == manager->dns_network_revision)
@@ -566,3 +550,70 @@ void solaris_config_dns_follow(solaris_config_request_t *request)
     request->network = manager->dns_network;
     manager->dns_network = bundle->network;
 }
+
+static solaris_status_t dns_prepare(solaris_service_prepare_t phase, solaris_config_request_t *request,
+                                    solaris_config_bundle_t *bundle)
+{
+    if (phase == SOLARIS_SERVICE_PREPARE_WORK)
+        return dns_prepare_view(request);
+    if (phase == SOLARIS_SERVICE_PREPARE_BUNDLE) {
+        bundle->dns_view = request->dns_view;
+        request->dns_view = NULL;
+        bundle->dns_egress = request->dns_egress;
+        request->dns_egress = NULL;
+        bundle->dns_lookup_view = request->dns_lookup_view;
+        return SOLARIS_OK;
+    }
+    if (phase == SOLARIS_SERVICE_PREPARE_OWNER_ZERO)
+        return solaris_config_fakeip_prepare(bundle, bundle->owners[0].owner, &bundle->owners[0].error);
+    solaris_status_t rc = dns_prepare_owners(bundle);
+    if (rc != SOLARIS_OK)
+        solaris_error_set(&request->error, rc, 0, "DNS runtime preparation failed");
+    return rc;
+}
+static int dns_stop(solaris_service_stop_t phase, solaris_config_manager_t *manager)
+{
+    if (phase == SOLARIS_SERVICE_DRAINED)
+        return !manager->dns_close_pending && manager->dns_state == DNS_RUNTIME_OFF;
+    if (phase == SOLARIS_SERVICE_DESTROY) {
+        assert(manager->dns_state == DNS_RUNTIME_OFF && !manager->dns_service);
+        solaris_config_fakeip_destroy(manager);
+    } else
+        dns_schedule_close(manager);
+    return 1;
+}
+static void dns_release(solaris_service_release_t phase, solaris_config_request_t *request,
+                         solaris_config_bundle_t *bundle)
+{
+    if (phase == SOLARIS_SERVICE_RELEASE_REQUEST)
+        solaris_dns_resolver_view_release(request->dns_view);
+    else if (phase == SOLARIS_SERVICE_RELEASE_BUNDLE) {
+        solaris_dns_binding_release(bundle->dns_binding);
+        solaris_dns_resolver_view_release(bundle->dns_view);
+    } else if (phase == SOLARIS_SERVICE_RELEASE_OWNER_ZERO)
+        solaris_config_fakeip_discard(bundle);
+    else if (bundle->dns_egress)
+        bundle->dns_egress->bundle = NULL;
+}
+const solaris_engine_service_t solaris_dns_engine_service = {.name = "dns", .prepare = dns_prepare,
+    .commit = dns_commit, .stop = dns_stop, .release = dns_release};
+
+static solaris_status_t validate_system_hosts(solaris_budget_t *budget, const solaris_hosts_entry_t *entries,
+                                              size_t count, solaris_error_t *error)
+{
+    solaris_hosts_options_t limits;
+    solaris_hosts_options_init(&limits);
+    limits.entries = SOLARIS_NETWORK_MAX_SYSTEM_HOSTS + 1u;
+    limits.address_total = SOLARIS_NETWORK_MAX_TOTAL_HOST_ADDRESSES + 1u;
+    solaris_hosts_t *validated = NULL;
+    solaris_hosts_diagnostic_t diagnostic;
+    solaris_status_t rc = solaris_hosts_build(budget, NULL, 0u, entries, count, &limits, &validated, &diagnostic);
+    if (rc != SOLARIS_OK)
+        return solaris_error_set(error, rc, 0, diagnostic.message);
+    /* Its default config localhost is validation-only, never system data. */
+    solaris_hosts_release(validated);
+    return SOLARIS_OK;
+}
+const solaris_dns_runtime_t solaris_builtin_dns_runtime = {.client_listener = solaris_dns_client_listener_create,
+    .restore_routes = solaris_config_fakeip_wire_route, .export_checkpoint = solaris_config_fakeip_export,
+    .validate_system_hosts = validate_system_hosts};

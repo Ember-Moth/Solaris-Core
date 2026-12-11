@@ -1,6 +1,6 @@
 #include "policy/group/health_config.h"
 #include "observe/probe/http_codec.h"
-#include "solaris_builtin_modules.h"
+#include "transport/tls/tls.h"
 
 solaris_status_t solaris_group_health_compile(const solaris_config_view_t *view, solaris_budget_t *budget,
                                               solaris_group_options_t *options, const solaris_config_sink_t *diag)
@@ -17,7 +17,7 @@ solaris_status_t solaris_group_health_compile(const solaris_config_view_t *view,
         url = solaris_http_probe_request(budget, options->url, &target, &request);
         solaris_buffer_release(request);
         options->tls = target.tls;
-        if (url == SOLARIS_OK && options->tls && !SOLARIS_HAS_TLS)
+        if (url == SOLARIS_OK && options->tls && !solaris_tls_backend)
             url = SOLARIS_ENOTSUP;
         if (url != SOLARIS_OK)
             solaris_config_fail(diag, solaris_config_get(view, "url"), "url", url, "invalid or unsupported probe URL");

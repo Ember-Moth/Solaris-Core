@@ -1,4 +1,5 @@
 #include "contracts/runtime/network.h"
+#include "contracts/dns/module.h"
 #include "api/common/error.h"
 #include <stdatomic.h>
 #include <stdio.h>
@@ -24,10 +25,12 @@ solaris_status_t solaris_platform_get_capabilities(solaris_platform_capabilities
 #else
     out->async_socket_policy_status = SOLARIS_OK;
 #endif
-    out->dns_server_limit = SOLARIS_NETWORK_MAX_DNS_SERVERS;
-    out->system_host_limit = SOLARIS_NETWORK_MAX_SYSTEM_HOSTS;
-    out->addresses_per_host_limit = SOLARIS_NETWORK_MAX_HOST_ADDRESSES;
-    out->total_host_address_limit = SOLARIS_NETWORK_MAX_TOTAL_HOST_ADDRESSES;
+    if (solaris_dns_runtime) {
+        out->dns_server_limit = SOLARIS_NETWORK_MAX_DNS_SERVERS;
+        out->system_host_limit = SOLARIS_NETWORK_MAX_SYSTEM_HOSTS;
+        out->addresses_per_host_limit = SOLARIS_NETWORK_MAX_HOST_ADDRESSES;
+        out->total_host_address_limit = SOLARIS_NETWORK_MAX_TOTAL_HOST_ADDRESSES;
+    }
     return SOLARIS_OK;
 }
 void solaris_network_options_init(solaris_network_options_t *options)
@@ -99,6 +102,8 @@ solaris_status_t solaris_network_snapshot_create(const solaris_network_options_t
     if (options->dns_server_count > SOLARIS_NETWORK_MAX_DNS_SERVERS || options->system_host_count > SOLARIS_NETWORK_MAX_SYSTEM_HOSTS ||
         options->memory_limit_bytes > SOLARIS_NETWORK_MAX_MEMORY_LIMIT_BYTES)
         return solaris_error_set(error, SOLARIS_EOVERFLOW, 0, "network snapshot limit exceeded");
+    if (!solaris_dns_runtime && (options->strict_dns || options->dns_server_count || options->system_host_count))
+        return solaris_error_set(error, SOLARIS_ENOTSUP, 0, "DNS network options require the DNS service module");
     const solaris_socket_policy_t *policy = &options->socket_policy;
     int has_policy = policy->context || policy->start || policy->cancel || policy->retain || policy->release;
     if (has_policy && (!policy->start || !policy->cancel || ((policy->retain == NULL) != (policy->release == NULL)) ||
@@ -158,17 +163,10 @@ solaris_status_t solaris_network_snapshot_create(const solaris_network_options_t
                 }
             offset += host->address_count;
         }
-        solaris_hosts_options_t limits; solaris_hosts_options_init(&limits);
-        limits.entries = SOLARIS_NETWORK_MAX_SYSTEM_HOSTS + 1u;
-        limits.address_total = SOLARIS_NETWORK_MAX_TOTAL_HOST_ADDRESSES + 1u;
-        solaris_hosts_t *validated = NULL; solaris_hosts_diagnostic_t diagnostic;
-        rc = solaris_hosts_build(budget, NULL, 0u, snapshot->hosts, options->system_host_count, &limits, &validated, &diagnostic);
+        rc = solaris_dns_runtime->validate_system_hosts(budget, snapshot->hosts, options->system_host_count, error);
         if (rc != SOLARIS_OK) {
-            solaris_error_set(error, rc, 0, diagnostic.message);
             solaris_network_snapshot_release(snapshot); solaris_budget_release(budget); return rc;
         }
-        /* Its default config localhost is validation-only, never system data. */
-        solaris_hosts_release(validated);
     }
     if (has_policy && policy->retain) { policy->retain(policy->context); snapshot->policy_retained = 1; }
     solaris_budget_release(budget); *out = snapshot;

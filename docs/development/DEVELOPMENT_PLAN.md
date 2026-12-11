@@ -1,6 +1,6 @@
 # Solaris Core 开发计划
 
-更新日期：2026-12-10。本文件是实现进度与阶段状态的唯一维护位置。
+更新日期：2026-12-11。本文件是实现进度与阶段状态的唯一维护位置。
 
 
 2026-11-13 方向调整：**Solaris Core 是面向应用嵌入的独立网络内核，原生配置采用 Surge 风格的 Solaris Conf `.conf`。**
@@ -180,6 +180,26 @@ M3 可在该模型上继续集成；加密 DNS URI、Fake-IP 答复、TUN/设备
 | 源码审计 | `src/config`、`src/runtime/config`、`src/api` 不含入站类型词或旧监听枚举；`listeners.c` 442 → 335 行，`compile.c` 的监听/认证编译段 185 → 128 行 |
 
 未验证：远端 CI、MSVC、Linux 运行与 TSan。
+
+### 模块裁剪与引擎服务收尾（2026-12-11）
+
+- 未引用内置 DIRECT/REJECT 的配置不再要求它们存在；被裁剪的引用在对应字段报错。单出站配置通过 prepare/commit 后分别验证真实 TCP 回显或明确拒绝。
+- `prune_without` 声明可选模块前置条件或仅按依赖拉入的内部组件。没有消费者的 XUDP、session、UoT、IP packet、bridge、HTTP probe 及嗅探组件不进入库。关闭 DNS 时 DNS 服务栈、传输和 Fake-IP 一起移除，不影响普通 TUN 或非 strict 的系统解析路径。
+- DNS 与健康调度通过 `engine_service` 表接入现有事务，保留 owner、预算、发布围栏及排空顺序。可选 TLS 与 TUN stack 走能力查找，不以构建宏穿入共享代码；TLS 裁剪不影响普通 Shadowsocks，且不允许 HTTPS/DNS TLS 静默降级。
+
+本机验证（macOS arm64，AppleClang 21，固定依赖与测试对端）：
+
+| 构建/检查 | 结果 |
+| --- | --- |
+| Debug 共享 / 静态 / ASan+UBSan | 各 140/140；含配置事务、DNS 网络切换、健康、TUN、协议互通、安装消费 |
+| Release 共享 | 全目标构建通过；选跑 SDK、配置、模块与 TUN 契约共 28/28 |
+| 原六项静态 CI 裁剪：DIRECT 关 / REJECT 关 / 两者关 / 代理入站关 / DNS 监听关 / 两类入站关 | 48/48、61/61、47/47、63/63、74/74、61/61 |
+| 新增静态 CI 裁剪：DNS、TLS 关而 Shadowsocks 打开 | 68/68；静态只构建 crypto，不构建 SSL；SS 原生 UDP 与 UoT 互通、HTTPS 拒绝和安装消费通过 |
+| 其他静态裁剪 | 仅关 TLS：97/97；关闭 TLS/代理模块/TUN/嗅探/健康与 SDK probe：57/57；保留 TUN、关闭嗅探和健康：74/74；关闭 system 后端：74/74 |
+| 默认协议集下单独关 DIRECT / REJECT | 针对性的配置、代理互通及安装消费分别 11/11、10/10 |
+| 源码与符号 | `git diff --check` 无误；`rg SOLARIS_HAS_ src` 无匹配；`module_symbols` / `module_linked_symbols` 核对注册项与裁剪后的实现符号 |
+
+复现使用 README 的 Debug 配置与 `ctest --test-dir build --output-on-failure`；静态、Sanitizer、Release 分别追加 `-DBUILD_SHARED_LIBS=OFF`、`-DSOLARIS_SANITIZER=address`、`-DCMAKE_BUILD_TYPE=Release`。裁剪开关见 `.github/workflows/build.yml`。未运行本批远端 CI、MSVC 或 Linux；未新增 TSan 或真实设备结论。
 
 ### 2.2 独立行为契约与验收来源
 

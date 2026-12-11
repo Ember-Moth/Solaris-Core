@@ -79,15 +79,19 @@ static void prepare(fixture_t *f, const char *range, uint32_t flags, const solar
     const solaris_config_prepare_options_t options = {.bindings = &binding, .binding_count = 1,
         .fakeip_flags = flags, .fakeip_checkpoint = input};
     uint64_t op;
-    f->error = (solaris_error_t){0};
-    solaris_status_t rc = solaris_engine_prepare_config(f->engine, image, &options, prepared, f, &op, &f->error);
+    /* Submission and completion may write concurrently; give them separate outputs. */
+    solaris_error_t submit_error = {0};
+    solaris_status_t rc = solaris_engine_prepare_config(f->engine, image, &options, prepared, f, &op, &submit_error);
     solaris_config_release(image);
     if (rc == SOLARIS_OK) {
-        CHECK(op);
+        CHECK(op && submit_error.code == SOLARIS_OK);
         if (poison) memset(poison, 0, input->length);
         flush(f);
         rc = f->status;
-    } else CHECK(!op);
+    } else {
+        CHECK(!op);
+        f->error = submit_error;
+    }
     if (rc != expected) fprintf(stderr, "prepare %d vs %d: %s\n", rc, expected, f->error.message);
     CHECK(rc == expected && f->error.code == rc);
     if (rc != SOLARIS_OK) { CHECK(!f->prepared && f->error.message[0]); return; }

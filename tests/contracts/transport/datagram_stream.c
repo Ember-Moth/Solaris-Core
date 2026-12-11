@@ -3,6 +3,7 @@
 #include "codec/uot/codec.h"
 #include "codec/xudp/codec.h"
 #include "support/runtime/event.h"
+#include "solaris_builtin_modules.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,7 +11,8 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
 enum { NORMAL, PARTIAL_EOF, BAD_TYPE, READ_MEMORY, CANCEL_BEFORE, LATE_OPEN, CANCEL_WRITE, STOP_WRITE, REJECT, LATE_SUCCESS, ALLOCATE, TERMINAL };
-static const solaris_datagram_codec_ops_t *codec = &solaris_uot_v2_codec;
+static const solaris_datagram_codec_ops_t *codec;
+static int xudp;
 typedef struct environment environment_t;
 typedef struct mock_stream {
     environment_t *env;
@@ -225,7 +227,7 @@ static void run(const char *directory, int mode, int failure)
     env.input_size = load(directory, 3u, env.input, sizeof(env.input));
     if (mode == NORMAL) env.input_size += load(directory, 0u, env.input + env.input_size, sizeof(env.input) - env.input_size);
     else if (mode == PARTIAL_EOF) env.input_size = 2u;
-    else if (mode == BAD_TYPE) { env.input[0] = 255u; env.input_size = codec == &solaris_xudp_codec ? 2u : 1u; }
+    else if (mode == BAD_TYPE) { env.input[0] = 255u; env.input_size = xudp ? 2u : 1u; }
     if (mode == TERMINAL) {
         static const uint8_t end[] = {0,4,0,0,3,1,0,0};
         memcpy(env.input, end, sizeof(end)); env.input_size = sizeof(end);
@@ -262,7 +264,18 @@ static void run(const char *directory, int mode, int failure)
 int main(int argc, char **argv)
 {
     CHECK(argc == 2 || argc == 3);
-    if (argc == 3) { CHECK(strcmp(argv[2], "xudp") == 0); codec = &solaris_xudp_codec; }
+    if (argc == 3) {
+        CHECK(strcmp(argv[2], "xudp") == 0);
+        xudp = 1;
+#if SOLARIS_HAS_XUDP
+        codec = &solaris_xudp_codec;
+#endif
+    } else {
+#if SOLARIS_HAS_UOT
+        codec = &solaris_uot_v2_codec;
+#endif
+    }
+    CHECK(codec);
     for (int mode = NORMAL; mode < ALLOCATE; ++mode) run(argv[1], mode, 0);
     for (int allocation = 1; allocation <= 6; ++allocation) run(argv[1], ALLOCATE, allocation);
     if (argc == 3) run(argv[1], TERMINAL, 0);
