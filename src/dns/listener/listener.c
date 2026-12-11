@@ -185,29 +185,6 @@ static solaris_status_t start_sweep(solaris_dns_listener_t *listener)
     return rc;
 }
 
-static const solaris_inbound_ops_t ops;
-solaris_status_t solaris_dns_client_listener_create(solaris_scope_t *parent, solaris_inbound_instance_t *instance)
-{
-    if (!parent || !parent->owner || !instance) return SOLARIS_EINVAL;
-    if (!solaris_executor_is_owner(parent->owner)) return SOLARIS_ETHREAD;
-    if (parent->cancelled || parent->finishing) return SOLARIS_ECLOSED;
-    solaris_budget_t *budget = solaris_executor_budget(parent->owner);
-    solaris_dns_listener_t *listener = solaris_memory_allocate(budget, sizeof(*listener));
-    if (!listener) return SOLARIS_ENOMEM;
-    memset(listener, 0, sizeof(*listener));
-    solaris_status_t rc = solaris_scope_init(&listener->scope, parent->owner, listener_cancel, listener_done, listener);
-    if (rc != SOLARIS_OK) {
-        solaris_memory_free(listener);
-        return rc;
-    }
-    listener->parent = parent;
-    solaris_scope_retain(parent);
-    listener->budget = budget;
-    listener->instance = instance;
-    *instance = (solaris_inbound_instance_t){&ops, listener};
-    return SOLARIS_OK;
-}
-
 static void listener_retire(void *state)
 {
     solaris_dns_listener_t *listener = state;
@@ -650,3 +627,25 @@ static solaris_status_t listener_accept(void *state, const solaris_address_t *pe
 static const solaris_inbound_ops_t ops = {
     .accept = listener_accept, .packet = listener_packet, .retire = listener_retire, .close = listener_close
 };
+
+solaris_status_t solaris_dns_client_listener_create(solaris_scope_t *parent, solaris_inbound_instance_t *instance)
+{
+    if (!parent || !parent->owner || !instance) return SOLARIS_EINVAL;
+    if (!solaris_executor_is_owner(parent->owner)) return SOLARIS_ETHREAD;
+    if (parent->cancelled || parent->finishing) return SOLARIS_ECLOSED;
+    solaris_budget_t *budget = solaris_executor_budget(parent->owner);
+    solaris_dns_listener_t *listener = solaris_memory_allocate(budget, sizeof(*listener));
+    if (!listener) return SOLARIS_ENOMEM;
+    memset(listener, 0, sizeof(*listener));
+    solaris_status_t rc = solaris_scope_init(&listener->scope, parent->owner, listener_cancel, listener_done, listener);
+    if (rc != SOLARIS_OK) {
+        solaris_memory_free(listener);
+        return rc;
+    }
+    listener->parent = parent;
+    solaris_scope_retain(parent);
+    listener->budget = budget;
+    listener->instance = instance;
+    *instance = (solaris_inbound_instance_t){&ops, listener};
+    return SOLARIS_OK;
+}
