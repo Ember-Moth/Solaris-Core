@@ -6,15 +6,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if SOLARIS_HAS_ANYTLS
 /* Built-in DIRECT/REJECT nodes exist only when compiled in (REJECT) or
- * referenced (DIRECT), so tests locate nodes by name, not position. */
-static inline const solaris_config_node_t *node_named(const solaris_config_node_t *nodes, size_t count,
-                                                      const char *name)
+ * referenced (DIRECT), so tests locate nodes by name, not position. Only the
+ * AnyTLS cases use it; Clang rejects an unused static function. */
+static const solaris_config_node_t *node_named(const solaris_config_node_t *nodes, size_t count, const char *name)
 {
     for (size_t i = 0; i < count; ++i)
         if (strcmp(nodes[i].name, name) == 0) return &nodes[i];
     return NULL;
 }
+#endif
 #define CHECK(x)                                                                                                       \
     do {                                                                                                               \
         if (!(x)) {                                                                                                    \
