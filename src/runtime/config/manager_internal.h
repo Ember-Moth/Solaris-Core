@@ -265,7 +265,8 @@ solaris_status_t solaris_config_validate_unique_slots(const solaris_config_bundl
 solaris_status_t solaris_config_owner_bind_listeners(solaris_config_owner_t *owner);
 void solaris_config_owner_detach_listeners(solaris_config_owner_t *owner, int force);
 void solaris_config_slot_packet(void *context, solaris_config_slot_t *slot, solaris_executor_t *owner,
-                                const solaris_address_t *peer, const solaris_buffer_t *packet);
+                                const solaris_address_t *peer, const solaris_address_t *local,
+                                const solaris_buffer_t *packet);
 solaris_status_t solaris_config_slot_accept(void *context, solaris_config_slot_t *slot, solaris_executor_t *owner,
                                             const solaris_address_t *peer, const solaris_address_t *local,
                                             solaris_stream_t *stream, solaris_stream_callbacks_t *callbacks,

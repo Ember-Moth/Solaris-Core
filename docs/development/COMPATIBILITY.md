@@ -34,6 +34,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | 最小系统域名解析 | TCP 与 UDP association 使用 getaddrinfo；底层 Direct UDP send 仍只接收数值地址 | M1-04/M1-05 |
 | DNS policy/DoH/DoT/Fake-IP | DNS/hosts/cache、UDP/TCP 服务、原生域名策略、RCODE 失败转移、经节点/组的 TCP 上游出口与静态/运行时依赖环检查已接入并经 `.conf` → SDK 验证；Fake-IP 答复与代理入站恢复已接入；`tls://` DoT 与 `https://` DoH（仅 HTTP/2）连接池已接入；DoH HTTP/1.1 未完成 | M3-01–M3-03 / G-UDP |
 | 双栈 TUN 入站 | `[Listener]` 的 `tun` 类型和 C SDK 的 FD/packet I/O，lwIP/system、跨 owner TCP/UDP bridge、异步路由、UDP/TCP DNS 劫持及 Fake-IP 恢复；Apple 提供 NetworkExtension utun FD 查找；native/Wintun 为内部接口。[限制与用法](TUN.md) | M3-T01/T02/T03/C01，实际 Extension/驱动待验收 |
+| Linux TPROXY 入站 | `tproxy` 数字地址监听，双栈 TCP/UDP、Fake-IP 与共用嗅探；宿主配置防火墙、策略路由和 socket mark。`SOLARIS_ENABLE_TPROXY=OFF` 裁剪；非 Linux 编译监听返回 ENOTSUP。[用法](CONFIGURATION_AND_SDK.md#linux-tproxy) | G-MODULE/G-DEVICE，真实转发由 Linux root opt-in 验收 |
 | TUN 嗅探 | HTTP/1 Host、TLS SNI、QUIC v1/v2 client Initial；Fake-IP 优先，UDP 只看首包，不解析 ECH 内层 SNI | M3-T04，公开 SDK 合成包测试与 RFC 向量 |
 | Android/Apple 系统 VPN 与薄绑定 | 尚未实现/真机未验证 | M3-05–M3-06 / G-DEVICE |
 | Provider、Geo/进程/逻辑规则、持久化 | 尚未实现（`RULE-SET` 宿主命名资源已随 CFG-06 交付，不含自动下载/Geo `.dat`/逻辑组合） | M4 / G-CONFIG/G-RELOAD |

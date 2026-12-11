@@ -28,7 +28,7 @@ Solaris Conf v1 是当前字节/文件入口的原生格式。下面第 1–2 �
 | `[Proxy]` | 命名出站记录 | direct、reject、socks5、ss、vless、anytls、trojan、naive；受构建裁剪约束 |
 | `[Proxy Group]` | 命名策略组 | `select`、`url-test`、`fallback`、`load-balance`，支持无环嵌套及独立裁剪 |
 | `[Rule]` | 有序规则行 | 基础 matcher 与唯一且末尾的 FINAL |
-| `[Listener]` | 命名入站模块实例 | http、socks5、mixed、dns、tun；受构建裁剪约束 |
+| `[Listener]` | 命名入站模块实例 | http、socks5、mixed、dns、tun、tproxy；受构建裁剪约束 |
 | `[Authentication]` | 命名用户密码集合 | 可被 General 和支持认证的入站模块引用 |
 | `[DNS]` | 内部 DNS 服务配置 | 数值上游 URI、解析角色、出口、失败转移、hosts/cache；详见 1.7 |
 | `[DNS Policy]` | 有序域名策略 | 按域名/后缀选择有序上游列表；详见 1.7 |
@@ -208,6 +208,7 @@ Tun0 = tun, stack=lwip, inet4=198.19.0.1/16, inet6=fd00::1/64, mtu=1500, dns-hij
 | `socks5`、`mixed` | TCP；可选 `authentication` 和 `udp-relay`，后者缺省 true（每条 SOCKS5 UDP 控制连接自有 UDP socket） |
 | `dns` | TCP/UDP 同端口；不接受监听参数，使用第 1.7 节的 `[DNS]` resolver 配置（必须启用） |
 | `tun` | 不分配 socket slot；按 listener ID 接受宿主提供的 FD 或 packet I/O。`sniff=true` 可启用嗅探，端口、timeout、prefix、排除与 override 字段由嗅探组件编译；见 [TUN](TUN.md#嗅探) |
+| `tproxy` | Linux 透明 TCP；`udp-relay=true` 启用同端口透明 UDP（缺省 false）；支持与 TUN 相同的 `sniff*` 参数，无认证 |
 
 HTTP/SOCKS5/mixed 的 `authentication` 缺省继承 General；显式 `""` 禁用认证；非空 profile 替换继承集合。
 `SOLARIS_ENABLE_PROXY_INBOUND` 一起裁剪 `http`、`socks5`、`mixed`；`SOLARIS_ENABLE_DNS_LISTENER` 独立裁剪 `dns`，不影响内部解析、TUN DNS 劫持或 DNS 上游传输。`SOLARIS_ENABLE_TUN=OFF` 裁剪 `tun` 与两种栈。
@@ -215,6 +216,41 @@ HTTP/SOCKS5/mixed 的 `authentication` 缺省继承 General；显式 `""` 禁用
 Authentication 每个 profile 是逗号分隔的 `用户名=密码` 列表，至少一个用户；用户名与密码各为 1–255 字节。
 同一集合内的重复用户名拒绝。用户名中的等号、逗号可以整体引用；冒号是普通字符，不用于切分凭据。
 即使 profile 暂未被监听引用，其内容也进行完整校验。
+
+#### Linux TPROXY
+
+```ini
+[Listener]
+Tp4 = tproxy, 0.0.0.0, 7893, udp-relay=true
+Tp6 = tproxy, ::, 7893, udp-relay=true
+```
+
+地址必须为数字且不带 scope，IPv6 不加方括号。IPv6 socket 为 `V6ONLY`；双栈须分别声明 IPv4/IPv6 监听，可以共用端口。`SOLARIS_ENABLE_TPROXY=OFF` 裁剪整个模块；非 Linux（含 Android）保留描述符，但编译该监听时返回 `SOLARIS_ENOTSUP`。修改 `udp-relay` 会改变物理传输组合，同端口的不兼容切换须先停止旧监听再启动。
+
+TCP 使用已接纳 socket 的本地端点，UDP 从 `recvmsg` 控制消息取得原始目的地址和端口。两者共用异步路由、Fake-IP 恢复及 [TUN 嗅探参数](TUN.md#嗅探)（缺省关闭；UDP 只嗅探 association 首包）。同一入站实例及同一客户端源 IP/端口的 UDP 报文共用出站 plan，支持多个目的。只转发能归到原请求的 UDP 回复；源使用客户端原先访问的 IP 和端口，包括合成 Fake-IP。每实例最多 512 条 TCP 流、512 个 UDP association，每 association 最多 64 个目的映射，UDP 空闲超时 60 秒；透明回复 socket 按客户端和原始目的缓存，每实例最多 256 个，LRU 淘汰，association 结束时回收。
+
+**宿主职责。** Linux 须支持 TPROXY（下例使用 `nft_tproxy`）和两族策略路由。Solaris 不修改 nftables/iptables、策略路由、转发、DNS 或进程权限。宿主需为进程提供设 `IP_TRANSPARENT`/`IPV6_TRANSPARENT` 的 `CAP_NET_ADMIN` 或 `CAP_NET_RAW`；配置 nftables 与策略路由需要宿主侧 `CAP_NET_ADMIN`。监听端口是保留的重定向端口，不接纳目的端口等于该监听端口的流量。仅捕获可信客户端入口，防火墙应阻止其他来源直接访问监听端口；不应拦截宿主管理流量。启用 Fake-IP 时客户端须使用该 engine 的 DNS 服务，并把合成地址送进同一捕获路径。
+
+下面使用 Linux 网关的 `lan0`、监听端口 `7893`、捕获 mark `0x1`、绕过 mark `0x2`；表 `100`、规则优先级及 marks 须按宿主既有规则选择，不可冲突。仅 TCP 时把协议集合改为 `tcp`。
+
+```sh
+ip -4 route add local 0.0.0.0/0 dev lo table 100
+ip -6 route add local ::/0 dev lo table 100
+ip -4 rule add pref 100 fwmark 0x1 lookup 100
+ip -6 rule add pref 100 fwmark 0x1 lookup 100
+nft -f - <<'NFT'
+table inet solaris_tp {
+    chain prerouting {
+        type filter hook prerouting priority mangle; policy accept;
+        meta mark 0x2 return
+        fib daddr type local return
+        iifname "lan0" meta l4proto { tcp, udp } th dport != 7893 tproxy to :7893 meta mark set 0x1 accept
+    }
+}
+NFT
+```
+
+该例仅捕获 LAN 入口，不自动捕获本机发起的连接。若宿主也在 OUTPUT 中标记流量回送 `lo`，须让 `0x2` 在任何捕获/重标记之前绕过，并排除发回客户端的报文。通过 `solaris_network_snapshot_t` 的 `solaris_socket_policy_t.start` 在 TCP connect 或 UDP 首次发送前，对借用的 core-owned dup fd 执行 `setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark))`（`mark` 为 `uint32_t`，值为 `0x2`）；成功时 `solaris_socket_policy_complete(token, SOLARIS_OK)` 后返回 `SOLARIS_OK`，失败直接返回错误（例如 `SOLARIS_EACCESS`），不要关闭 fd。按 SDK 合约提供配对的 `cancel`；同步完成的实现没有待取消的宿主工作。`SO_MARK` 需要 `CAP_NET_ADMIN`（Linux 5.17 起也可用 `CAP_NET_RAW`）。停止/卸载监听时由宿主移除本例的 nft 表、两条 `ip rule` 及表 `100` 的对应路由。
 
 ### 1.7 DNS、DNS Policy 与 Host
 
@@ -286,7 +322,7 @@ Host 命中、`fake-ip-filter` 命中及其他类型（含 HTTPS/SVCB）照常�
 地址池耗尽返回 SERVFAIL。合成答复不设 AA/AD、不进入 DNS 缓存，每次答复都把该地址的可见期延长到本次 TTL 结束。
 地址池范围不得与配置中的 DNS 上游、监听、Host 地址或数字节点服务器地址重叠，编译时报 EINVAL。
 
-TUN 或 HTTP/SOCKS5/mixed 入站连接或发送到地址池内的数字地址时，路由前先在 worker 0 的地址池按地址恢复域名：
+TUN、TPROXY 或 HTTP/SOCKS5/mixed 入站连接或发送到地址池内的数字地址时，路由前先在 worker 0 的地址池按地址恢复域名：
 规则按该域名匹配（IP 规则仍可触发一次真实解析），出站拨号使用域名而非合成地址。TCP 流在整个生命周期持有该映射的租约；
 UDP association 的每个目的映射各自持有租约，回复报文的来源报告为客户端发送时使用的合成地址与端口。
 地址落在池内但没有映射，或已过最后一次可见 TTL 且没有任何租约时，以 EACCESS 拒绝（即使地址仍处于复用隔离期）；不会把合成地址当作真实目的拨出。

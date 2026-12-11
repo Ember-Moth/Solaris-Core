@@ -29,8 +29,9 @@ def main():
                 with lock:
                     observed.setdefault(data, []).append(address[1])
                 sock.sendto(data, address)
-                if data == b"A" and alternate is not None:
-                    sock.sendto(b"", address)
+                if alternate is not None and data in (b"A", b"ENG"):
+                    if data == b"A":
+                        sock.sendto(b"", address)
                     alternate.sendto(b"ALT", address)
             except socket.timeout:
                 continue
@@ -56,7 +57,7 @@ def main():
             assert observed.get(b"") == [report["ipv6_port"]], observed
             assert observed.get(b"NEW") == [report["new_port"]], observed
             assert len({report["first_port"], report["second_port"], report["engine_port"], report["new_port"]}) == 4
-        print("Independent UDP peers verified A/B/A, namespaces, worker pinning, DNS, IPv6 and alternate sources")
+        print("Independent UDP peers verified A/B/A, namespaces, worker pinning, DNS, IPv6, and allow/drop behavior for alternate sources")
     finally:
         stop.set()
         for sock in sockets:

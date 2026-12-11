@@ -439,13 +439,25 @@ static void lane_packet(void *context, solaris_datagram_t *channel, const solari
      * translation: the lane's own mapping, or the unique shared-lane mapping
      * whose numeric endpoint sent this datagram (isolation keeps it unique). */
     mapping_t *owner = lane->mapping;
+    int original_only = entry->dispatcher->options.original_peer_only;
     if (owner == NULL)
         for (mapping_t *m = entry->mappings; m != NULL && owner == NULL; m = m->next)
-            if (!m->isolated && m->restored && m->collision_checked && solaris_address_equal(&m->actual, &canonical))
+            if (!m->isolated && (m->restored || original_only) && m->collision_checked &&
+                solaris_address_equal(&m->actual, &canonical))
                 owner = m;
     const solaris_address_t *source = &canonical;
     solaris_address_t restored;
-    if (owner != NULL && owner->restored) {
+    if (original_only) {
+        if (owner && (solaris_address_equal(&owner->actual, &canonical) ||
+            (owner->restored && owner->actual.family == SOLARIS_ADDRESS_DOMAIN &&
+                canonical.family != SOLARIS_ADDRESS_DOMAIN && owner->actual.port == canonical.port))) {
+            source = &owner->original;
+        } else {
+            solaris_scope_retain(&entry->scope);
+            reply_done(entry, SOLARIS_EACCESS);
+            return;
+        }
+    } else if (owner != NULL && owner->restored) {
         solaris_address_t identity = canonical;
         identity.port = owner->actual.port;
         /* A proxy may echo the translated domain with a different origin

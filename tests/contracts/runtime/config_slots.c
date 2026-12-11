@@ -69,12 +69,14 @@ static solaris_status_t accept_stream(void *context, solaris_config_slot_t *slot
     return SOLARIS_EACCESS;
 }
 static void unexpected_packet(void *context, solaris_config_slot_t *slot, solaris_executor_t *owner,
-                              const solaris_address_t *peer, const solaris_buffer_t *packet)
+                              const solaris_address_t *peer, const solaris_address_t *local,
+                              const solaris_buffer_t *packet)
 {
     (void)context;
     (void)slot;
     (void)owner;
     (void)peer;
+    (void)local;
     (void)packet;
     CHECK(0); /* The only packet in this test targets a partially acquired pair. */
 }
@@ -103,6 +105,11 @@ static void run(void *context, solaris_status_t status)
         solaris_config_slot_key_t fixed = {.address = f->a_bound, .transports = SOLARIS_INBOUND_STREAM};
         CHECK(solaris_config_slot_acquire(f->slots, owner, NULL, &fixed, &f->copy, &bound) == SOLARIS_OK);
         CHECK(f->copy == f->a);
+        /* Selected socket options cannot be applied to a live shared slot. */
+        static const solaris_inbound_socket_profile_t different = {.prepare_tcp = NULL};
+        fixed.profile = &different;
+        CHECK(solaris_config_slot_acquire(f->slots, owner, NULL, &fixed, &unexpected, &bound) == SOLARIS_ENOTSUP);
+        CHECK(!unexpected);
     }
     else if (f->command == 1)
     {

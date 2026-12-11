@@ -89,6 +89,9 @@ jobs:
             block: "ON"
             dns: "OFF"
             shadowsocks: "ON"
+          - direct: "ON"
+            block: "ON"
+            tproxy: "OFF"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
@@ -103,6 +106,7 @@ jobs:
           -DSOLARIS_ENABLE_PROXY_INBOUND=${{ matrix.proxy_inbound || 'ON' }}
           -DSOLARIS_ENABLE_DNS_LISTENER=${{ matrix.dns_listener || 'ON' }}
           -DSOLARIS_ENABLE_DNS=${{ matrix.dns || 'ON' }}
+          -DSOLARIS_ENABLE_TPROXY=${{ matrix.tproxy || 'ON' }}
           -DSOLARIS_ENABLE_VLESS=OFF -DSOLARIS_ENABLE_SHADOWSOCKS=${{ matrix.shadowsocks || 'OFF' }}
           -DSOLARIS_ENABLE_ANYTLS=OFF -DSOLARIS_ENABLE_SOCKS5=OFF
           -DSOLARIS_ENABLE_PROXY_TRANSPORT=${{ matrix.shadowsocks || 'OFF' }} -DSOLARIS_ENABLE_TLS=OFF

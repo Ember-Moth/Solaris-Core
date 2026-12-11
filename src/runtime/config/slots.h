@@ -11,13 +11,15 @@ typedef struct solaris_config_slot_key
      * logical listener ID, preserving a bound port across compatible reloads. */
     uint64_t ephemeral_id;
     unsigned transports; /* SOLARIS_INBOUND_STREAM, DATAGRAM, or PAIRED. */
+    const solaris_inbound_socket_profile_t *profile;
 } solaris_config_slot_key_t;
 typedef solaris_status_t (*solaris_config_slot_accept_fn)(
     void *context, solaris_config_slot_t *slot, solaris_executor_t *owner, const solaris_address_t *peer,
     const solaris_address_t *local, solaris_stream_t *stream, solaris_stream_callbacks_t *callbacks,
     void **stream_context);
 typedef void (*solaris_config_slot_packet_fn)(void *context, solaris_config_slot_t *slot,
-    solaris_executor_t *owner, const solaris_address_t *peer, const solaris_buffer_t *packet);
+    solaris_executor_t *owner, const solaris_address_t *peer, const solaris_address_t *local,
+    const solaris_buffer_t *packet);
 /* The registry owns no published dispatch. The callback acquires the one
  * active publication and resolves this physical slot to an immutable inbound.
  * All prepares are serialized by the transaction coordinator. */

@@ -26,6 +26,7 @@ Solaris Conf v1 与 M3 基础组件已合入 main。M3-01 当前验证安装宿�
 | CFG-06 模块化索引路由与 RULE-SET | 已实现并完成本机验收，记录见 2.1 之后的 CFG-06 小节 | 5 成员规则模块描述符 + 核心合并索引（域名哈希表、目的/源前缀 trie、剪枝 residual）+ 5 个可裁剪规则模块 + 宿主命名资源 `RULE-SET` |
 | CFG-07 入站模块化 | 已实现，验收记录见 CFG-07 小节 | `[Listener]` 静态模块登记、窄编译与实例契约、通用监听绑定、SDK 类型字符串 |
 | M3 | 双栈 TUN 接入、TCP/UDP DNS 劫持、跨 owner 与嗅探、Fake-IP 恢复/封装隔离/SDK 检查点均已接线；两种栈的第一阶段数据面已有 Linux VM 证据 | 原生配置与宿主验收见 6.11；第二阶段真实 TUN SNI、strict TUN 与各平台验收仍待验证 |
+| Linux TPROXY | 接入 `[Listener]` 的可裁剪双栈 TCP/UDP 透明代理；复用 route job、UDP association、嗅探与 Fake-IP | 配置/控制消息/回复缓存契约；Linux root netns 测试 `SOLARIS_TEST_REAL_TPROXY=1`，参见 [Linux TPROXY](CONFIGURATION_AND_SDK.md#linux-tproxy) |
 | M4–M6 | M4-02 策略组与主动健康检查、M5-02 严格 ShadowTLS v3 与共享 TLS REALITY 子项已实现；其余按需求排期 | 策略/资源管理、协议/平台、性能；不以补齐第三方功能清单为目标 |
 | 新 SDK/生命周期/安装消费验收 | macOS arm64 原生配置验收通过 | 本次共享 99 项、静态安装/配置 6 项、裁剪 47 项、相关 ASan/UBSan 21 项；更早记录保留在对应阶段 |
 | 远端 CI | `f359e71` 起 Ubuntu 共享/静态 SDK、三种裁剪与 parser fuzz 通过；Windows MSVC 与 Linux ASan/TSan 的剩余失败随后修复 | CFG-05/06 与 DNS 合入后首轮远端矩阵暴露的 GCC/MSVC 诊断、Release 断言参数与 TCP 关闭原因丢失均已修复，后续以 [Actions](https://github.com/Ember-Moth/Solaris-Core/actions) 最新运行为准；本机验证只用 clang 与 MinGW GCC，MSVC 只能由 CI 确认 |

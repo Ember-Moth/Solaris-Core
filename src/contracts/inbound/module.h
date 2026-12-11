@@ -40,12 +40,32 @@ typedef struct solaris_inbound_compile_context {
     size_t client_upstream_count;
 } solaris_inbound_compile_context_t;
 
+/* Optional physical socket backend; its static address is part of slot
+ * compatibility. A custom packet receiver provides the per-packet local
+ * endpoint and the module owns replies. Successful open promises one closed
+ * notification; failure promises none. The parent fences all native cleanup.
+ * The requested and bound address arguments may alias. */
+typedef void (*solaris_inbound_packet_fn)(void *context, const solaris_address_t *peer,
+    const solaris_address_t *local, const solaris_buffer_t *packet);
+typedef struct solaris_inbound_packet_listener {
+    void *state;
+    void (*close)(void *state);
+} solaris_inbound_packet_listener_t;
+typedef struct solaris_inbound_socket_profile {
+    solaris_status_t (*prepare_tcp)(void *context, uintptr_t handle, uint32_t family, uint32_t kind);
+    solaris_status_t (*open_packet)(solaris_scope_t *parent, const solaris_address_t *local,
+        solaris_inbound_packet_fn packet, void (*closed)(void *context), void *context,
+        solaris_inbound_packet_listener_t *out, solaris_address_t *bound);
+} solaris_inbound_socket_profile_t;
+
 typedef struct solaris_inbound_config_info {
     const solaris_inbound_auth_t *auth;
     const struct solaris_sniff_config *sniff; /* Optional and image-owned. */
     int udp_relay; /* May admit routed UDP associations, independent of listening sockets. */
     /* Optional structural equality for a module-owned packet source. */
     int (*source_equal)(const void *a, const void *b);
+    const solaris_inbound_socket_profile_t *socket_profile;
+    unsigned transports; /* Nonzero overrides the descriptor's default. */
 } solaris_inbound_config_info_t;
 
 typedef struct solaris_tracker solaris_tracker_t;
@@ -76,7 +96,7 @@ typedef struct solaris_inbound_sender {
     void *context;
     solaris_status_t (*send)(void *context, const solaris_address_t *local, const solaris_address_t *peer,
                              const solaris_slice_t *data, solaris_io_done_fn done, void *user);
-    solaris_address_t local; /* Client-visible source of replies for this datagram. */
+    solaris_address_t local; /* Client-visible source; custom receivers set this and leave send NULL. */
 } solaris_inbound_sender_t;
 
 /* Owner-only. On accept success the module owns the stream and supplies its

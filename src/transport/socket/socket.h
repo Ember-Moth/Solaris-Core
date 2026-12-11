@@ -9,9 +9,9 @@
 
 enum { SOLARIS_SOCKET_TCP = 1, SOLARIS_SOCKET_UDP = 2 };
 
-/* Nonblocking synchronous socket preparation, called before TCP connect or
- * the first UDP send. Used for protect/interface binding; rejection prevents
- * network traffic. async_policy below is an optional second stage. */
+/* Nonblocking synchronous socket preparation, called before TCP connect,
+ * the first UDP send, or TCP listener bind. Rejection prevents network
+ * traffic. async_policy below is an optional second stage for outbound I/O. */
 typedef solaris_status_t (*solaris_socket_prepare_fn)(void *context, uintptr_t handle,
                                                      uint32_t family, uint32_t kind);
 

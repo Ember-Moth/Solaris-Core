@@ -3,6 +3,10 @@
 #include <stdio.h>
 #include <string.h>
 
+static unsigned transports(const solaris_config_listener_t *listener)
+{
+    return listener->info.transports ? listener->info.transports : listener->module->transports;
+}
 static solaris_status_t address_text(const solaris_address_t *address, char out[256])
 {
     int family = address->family == SOLARIS_ADDRESS_IPV4   ? AF_INET
@@ -30,7 +34,7 @@ solaris_status_t solaris_config_get_listener(const solaris_config_t *config, siz
     memcpy(out->configured_address, out->address, sizeof(out->address));
     memcpy(out->requested_address, out->address, sizeof(out->address));
     out->port = out->configured_port = out->requested_port = source->listen.port;
-    out->udp_enabled = source->info.udp_relay || (source->module->transports & SOLARIS_INBOUND_DATAGRAM);
+    out->udp_enabled = source->info.udp_relay || (transports(source) & SOLARIS_INBOUND_DATAGRAM);
     out->authentication_required = source->info.auth != NULL;
     out->worker_id = UINT32_MAX;
     return SOLARIS_OK;
@@ -182,7 +186,8 @@ solaris_status_t solaris_config_plan_bindings(solaris_config_bundle_t *bundle, s
         solaris_config_binding_t *binding = &bundle->bindings[i];
         binding->definition = &listeners[i];
         binding->key.address = listeners[i].listen;
-        binding->key.transports = listeners[i].module->transports;
+        binding->key.transports = transports(&listeners[i]);
+        binding->key.profile = listeners[i].info.socket_profile;
         (void)solaris_config_get_listener(request->image, i, &bundle->infos[i]);
         apply_binding_override(binding, &bundle->infos[i], request);
         for (size_t j = 0; j < i; ++j)
@@ -320,16 +325,22 @@ solaris_inbound_admission_t solaris_config_admission_view(solaris_config_admissi
         .dns_binding = admission->bundle->dns_binding, .dns_view = &admission->bundle->dns_lookup_view};
 }
 void solaris_config_slot_packet(void *context, solaris_config_slot_t *slot, solaris_executor_t *owner,
-                                const solaris_address_t *peer, const solaris_buffer_t *packet)
+                                const solaris_address_t *peer, const solaris_address_t *local,
+                                const solaris_buffer_t *packet)
 {
     solaris_config_admission_t *admission;
     if (capture_slot(context, slot, owner, &admission) != SOLARIS_OK)
         return;
     solaris_inbound_instance_t *instance = &admission->binding->instance;
     if (instance->state && instance->ops->packet) {
-        solaris_config_slot_retain(slot);
-        admission->udp_reply_slot = slot;
-        const solaris_inbound_sender_t sender = {.context = slot, .send = send_reply};
+        solaris_inbound_sender_t sender = {0};
+        if (local) sender.local = *local;
+        else {
+            solaris_config_slot_retain(slot);
+            admission->udp_reply_slot = slot;
+            sender.context = slot;
+            sender.send = send_reply;
+        }
         const solaris_inbound_admission_t capture = solaris_config_admission_view(admission);
         (void)instance->ops->packet(instance->state, &sender, peer, packet, &capture);
     }

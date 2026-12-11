@@ -112,7 +112,7 @@ static void association_closed(void *context, const solaris_udp_key_t *key,
     slot->final = *snapshot; slot->close_status = status; slot->closes++;
     solaris_test_event_signal(&slot->closed);
 }
-static void fixture_start(fixture_t *fixture, const uint16_t *ports)
+static void fixture_start(fixture_t *fixture, const uint16_t *ports, int original_peer_only)
 {
     memset(fixture, 0, sizeof(*fixture));
     solaris_engine_options_t options; solaris_engine_options_init(&options); options.io_workers = 2u;
@@ -128,7 +128,8 @@ static void fixture_start(fixture_t *fixture, const uint16_t *ports)
     solaris_udp_dispatcher_options_t dispatcher = {
         .workers = fixture->workers, .worker_count = 2u, .budget = solaris_executor_budget(fixture->workers[0]),
         .association_limit = 8u, .mapping_limit = 4u, .pending_packet_limit = 3u, .pending_byte_limit = 131072u,
-        .context = fixture, .select = select_plan, .on_close = association_closed
+        .context = fixture, .select = select_plan, .on_close = association_closed,
+        .original_peer_only = original_peer_only
     };
     CHECK(solaris_udp_dispatcher_create(&dispatcher, &fixture->dispatcher) == SOLARIS_OK);
     for (size_t i = 0; i < 3u; ++i) {
@@ -195,7 +196,7 @@ int main(int argc, char **argv)
     CHECK(argc == 5);
     uint16_t ports[4];
     for (size_t i = 0; i < 4u; ++i) { long port = strtol(argv[i + 1u], NULL, 10); CHECK(port > 0 && port <= 65535); ports[i] = (uint16_t)port; }
-    fixture_t first, second; fixture_start(&first, ports); fixture_start(&second, ports);
+    fixture_t first, second; fixture_start(&first, ports, 0); fixture_start(&second, ports, 1);
     gate_t gates[2];
     for (size_t i = 0; i < 2u; ++i) {
         CHECK(solaris_test_event_init(&gates[i].entered, 0) == 0 && solaris_test_event_init(&gates[i].release, 0) == 0);
@@ -262,7 +263,15 @@ int main(int argc, char **argv)
     CHECK(solaris_udp_association_snapshot(first.dispatcher, &b->key, &b_stats) == SOLARIS_OK);
     CHECK(after.queue_rejections == 1u && b_stats.queue_rejections == 5u);
     CHECK(solaris_udp_association_snapshot(first.dispatcher, &fresh->key, &new_stats) == SOLARIS_OK);
-    CHECK(solaris_udp_association_snapshot(second.dispatcher, &engine->key, &engine_stats) == SOLARIS_OK);
+    /* A secondary peer also sent to this lane. Unlike the default mode
+     * above, a transparent reply endpoint must drop that unknown source. */
+    for (unsigned i = 0; ; ++i) {
+        CHECK(solaris_udp_association_snapshot(second.dispatcher, &engine->key, &engine_stats) == SOLARIS_OK);
+        if (engine_stats.reply_dropped) break;
+        CHECK(i < 2000u);
+        uv_sleep(1u);
+    }
+    CHECK(engine_stats.received == 1u && engine_stats.reply_dropped == 1u);
     ticket_t full = {a, SOLARIS_EAGAIN}; solaris_address_t fifth;
     CHECK(solaris_address_parse("127.0.0.2", ports[0], &fifth) == SOLARIS_OK);
     CHECK(submit(a, &fifth, "no mapping", &full, NULL) == SOLARIS_OK);

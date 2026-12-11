@@ -621,6 +621,18 @@
       ]
     },
     {
+      "name": "tproxy",
+      "option": "SOLARIS_ENABLE_TPROXY",
+      "inbound_descriptors": ["solaris_inbound_tproxy"],
+      "sources": [
+        "src/adapters/inbound/tproxy/module.c",
+        "src/adapters/inbound/tproxy/socket.c",
+        "src/adapters/inbound/tproxy/cache.c"
+      ],
+      "dependencies": [],
+      "requires": ["conf_config", "tcp_relay", "udp_association"]
+    },
+    {
       "name": "tun",
       "option": "SOLARIS_ENABLE_TUN",
       "inbound_descriptors": ["solaris_inbound_tun"],

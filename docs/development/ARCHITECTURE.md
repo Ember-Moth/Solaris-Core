@@ -68,6 +68,7 @@ flowchart TD
 | `datagram` | 完整消息与地址、零长度报文、多目的能力、有效长度限制、可选批量发送 |
 | `outbound` | 查询有效能力，异步打开 stream/datagram，关闭实例 |
 | `inbound` | 管理入口，向 dispatcher 交付连接/报文与 metadata |
+| `inbound socket profile` | 可选的 TCP bind 前准备与逐包本地端点接收器；Linux TPROXY 用于接收原始目的端点 |
 | `dialer` | 物理网络或经其他 outbound 拨号，统一 DNS、protect、网络绑定和 deadline |
 | `transport` | 提供模块允许的 TCP/TLS/WS/gRPC/XHTTP 等载体 |
 | `stream plugin` | 包装上游 stream factory，离线编译插件专属字段，不改变出站协议或原生 UDP |
@@ -98,11 +99,12 @@ DNS upstream 传输（udp/tcp/tls/https）与 outbound 一样以清单描述符�
 - 核心根据 `transports` 管理物理 TCP、UDP 或同端口 TCP+UDP 的 slot、owner、绑定覆盖、通配冲突、端口复用及失败回滚。`create` 在 owner 上接收窄 services（scope、路由、认证、观测与 resolver 等），不接收 manager，也不创建这些物理监听 socket。
 - 实例 ops 仅处理已接纳 stream、datagram、`retire` 和 `close`。核心从当前 publication 捕获 admission lease（UDP 同时保活物理回复端点）；模块可保留 lease 供旧流排空。`retire` 禁止新接纳、保留已有工作，`close` 取消并排空，owner scope 是最终析构屏障。
 - `transports = 0` 的入站（如 TUN）持有独立的 owner scope，不分配 socket slot。prepare 按 listener ID 注入宿主 packet attachment；模块从当前 publication 捕获不可变的 admission，和 socket 入站共用异步 route job。物理包源与配置代际分离，规则或控制视图变化不会替换相同的包源。DNS wire handler 接受两类入站的 TCP stream/UDP 请求，并使用其 admission 持有的 DNS binding 与 view。
+- Linux TPROXY 用静态 socket profile 扩展通用 slot：TCP 在 bind 前设置透明选项，UDP 接收器在同一 owner 用 `uv_poll`/`recvmsg` 提供每包原始目的端点。profile 身份与有效传输组合参与 slot 复用判定；发布门控、默认 socket 路径和失败回滚不识别具体协议。
 - TUN 以 `tun_backend` 登记可选的 lwIP 和 system 工厂，编译与实例化共享同一张静态表。TUN 的 stack owner 持有真实栈与 packet I/O；flow owner 按 TCP 四元组或 UDP 源端点固定，双方只经有界队列传递 owned buffer 和 admission。TCP bridge 对每个方向预留读 credit，半关闭等待两侧 DATA/FIN 排空；UDP stack owner 编码回包，流侧在 ACK 前保留 association 与租约。scope 分属各自 owner，停机通过预留完成节点交换 ACK，不跨线程 retain/release scope。
 
 ### 嗅探模块契约
 
-`src/contracts/policy/sniff.h` 定义静态 `sniff_descriptor`：传输、端口字段及缺省端口、返回“不匹配/需更多/得到域名”的无 I/O parser。`sniff_stage` 统一编译 TUN 监听参数与跳过列表，按注册表、传输和端口选择 parser，不依赖具体协议名。TCP 有界 prefix 在 flow owner 的路由前读取，最终原样转交；UDP 不等待后续数据报。QUIC parser 仅用公开 Initial 密钥处理首个数据报内已认证的 CRYPTO，不进入 TLS 会话或 QUIC 出站。Fake-IP/显式名称优先，原始目标、逻辑选路、嗅探名称和拨号目标分开保存。
+`src/contracts/policy/sniff.h` 定义静态 `sniff_descriptor`：传输、端口字段及缺省端口、返回“不匹配/需更多/得到域名”的无 I/O parser。`sniff_stage` 统一编译 TUN/TPROXY 监听参数与跳过列表，按注册表、传输和端口选择 parser，不依赖具体协议名。TCP 有界 prefix 在 flow owner 的路由前读取，最终原样转交；UDP 不等待后续数据报。QUIC parser 仅用公开 Initial 密钥处理首个数据报内已认证的 CRYPTO，不进入 TLS 会话或 QUIC 出站。Fake-IP/显式名称优先，原始目标、逻辑选路、嗅探名称和拨号目标分开保存。
 
 ### 流插件模块契约
 

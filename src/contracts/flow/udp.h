@@ -70,6 +70,9 @@ typedef struct solaris_udp_dispatcher_options {
     solaris_status_t (*resolve)(void *context, solaris_executor_t *owner, const solaris_address_t *target,
                                 uint64_t timeout_ms, solaris_resolve_fn callback, void *user, void **request);
     void (*cancel_resolve)(void *context, void *request);
+    /* Only deliver replies attributable to a sent destination, presenting
+     * that original endpoint even if the route translated its address. */
+    int original_peer_only;
 } solaris_udp_dispatcher_options_t;
 
 /* One dispatcher belongs to one engine namespace. All methods below may be

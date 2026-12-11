@@ -26,6 +26,7 @@ struct solaris_config_slot
     solaris_address_t bound;
     solaris_tcp_listener_t *listener;
     solaris_datagram_t *datagram;
+    solaris_inbound_packet_listener_t packet_listener;
     uint64_t id;
     size_t references;
     int closing, bound_ready, abandoned;
@@ -64,13 +65,15 @@ static void slot_cancel(void *context)
         solaris_tcp_listener_close(slot->listener);
     if (slot->datagram)
         (void)solaris_datagram_close(slot->datagram);
+    if (slot->packet_listener.state)
+        slot->packet_listener.close(slot->packet_listener.state);
 }
 static void slot_done(void *context)
 {
     solaris_config_slot_t *slot = context;
     solaris_config_slots_t *slots = slot->registry;
     solaris_scope_t *parent = slot->parent;
-    assert(!slot->listener && !slot->datagram && !slot->references);
+    assert(!slot->listener && !slot->datagram && !slot->packet_listener.state && !slot->references);
     uv_mutex_lock(&slots->mutex);
     solaris_config_slot_t **link = &slots->head;
     while (*link && *link != slot)
@@ -95,7 +98,20 @@ static void packet_received(void *context, solaris_datagram_t *datagram, const s
 {
     solaris_config_slot_t *slot = context;
     if (slot->datagram == datagram && !slot->scope.cancelled)
-        slot->registry->packet(slot->registry->context, slot, slot->scope.owner, peer, packet);
+        slot->registry->packet(slot->registry->context, slot, slot->scope.owner, peer, NULL, packet);
+}
+static void custom_packet(void *context, const solaris_address_t *peer, const solaris_address_t *local,
+    const solaris_buffer_t *packet)
+{
+    solaris_config_slot_t *slot = context;
+    if (!slot->scope.cancelled)
+        slot->registry->packet(slot->registry->context, slot, slot->scope.owner, peer, local, packet);
+}
+static void custom_closed(void *context)
+{
+    solaris_config_slot_t *slot = context;
+    slot->packet_listener.state = NULL;
+    solaris_scope_cancel(&slot->scope);
 }
 
 static void datagram_closed(void *context, solaris_datagram_t *datagram, solaris_status_t status)
@@ -181,7 +197,8 @@ static solaris_status_t acquire_once(solaris_config_slots_t *slots, solaris_exec
     if (slot)
     {
         solaris_status_t status = slot->closing                ? SOLARIS_EAGAIN
-                                  : slot->key.transports != key->transports ? SOLARIS_ENOTSUP
+                                  : slot->key.transports != key->transports || slot->key.profile != key->profile
+                                      ? SOLARIS_ENOTSUP
                                   : slot->scope.owner != owner ? SOLARIS_ETHREAD
                                                                : SOLARIS_OK;
         if (status == SOLARIS_OK)
@@ -244,6 +261,7 @@ static solaris_status_t acquire_once(solaris_config_slots_t *slots, solaris_exec
         solaris_dialer_options_init(&options);
         options.pending_byte_limit = 262144;
         options.read_chunk_size = 8192;
+        if (key->profile) options.prepare_socket = key->profile->prepare_tcp;
         status = solaris_tcp_listener_open_scoped(owner, &slot->scope, &key->address, &options, accepted,
                                                   listener_closed, slot, &slot->listener, &actual_bound);
         if (status != SOLARIS_OK) {
@@ -252,8 +270,15 @@ static solaris_status_t acquire_once(solaris_config_slots_t *slots, solaris_exec
         }
     }
     if (key->transports & SOLARIS_INBOUND_DATAGRAM) {
-        const solaris_datagram_callbacks_t callbacks = {.on_packet = packet_received, .on_close = datagram_closed};
-        status = solaris_udp_listener_open_scoped(&slot->scope, &actual_bound, &callbacks, slot, &slot->datagram);
+        if (key->profile && key->profile->open_packet) {
+            status = key->profile->open_packet(&slot->scope, &actual_bound, custom_packet, custom_closed,
+                                                slot, &slot->packet_listener, &actual_bound);
+        } else {
+            const solaris_datagram_callbacks_t callbacks = {.on_packet = packet_received, .on_close = datagram_closed};
+            status = solaris_udp_listener_open_scoped(&slot->scope, &actual_bound, &callbacks, slot, &slot->datagram);
+            if (status == SOLARIS_OK && !actual_bound.port)
+                status = solaris_datagram_local_address(slot->datagram, &actual_bound);
+        }
         if (status != SOLARIS_OK) {
             /* TCP selected an ephemeral port which the OS can reserve for
              * another UDP socket. Retry with a fresh pair while this scoped
@@ -267,13 +292,6 @@ static solaris_status_t acquire_once(solaris_config_slots_t *slots, solaris_exec
             }
             solaris_scope_cancel(&slot->scope);
             return status;
-        }
-        if (!actual_bound.port) {
-            status = solaris_datagram_local_address(slot->datagram, &actual_bound);
-            if (status != SOLARIS_OK) {
-                solaris_scope_cancel(&slot->scope);
-                return status;
-            }
         }
     }
     slot->references = 1;

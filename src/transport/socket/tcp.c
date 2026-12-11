@@ -669,6 +669,8 @@ solaris_status_t solaris_tcp_listener_open_scoped(solaris_executor_t *owner,
         rc = bind_interface(&listener->native, bind->family, options.bound_interface);
         if (rc != SOLARIS_OK) { listener_fail(listener, rc); return rc; }
     }
+    rc = solaris_socket_prepare(&options, (uv_handle_t *)&listener->native, bind->family, SOLARIS_SOCKET_TCP);
+    if (rc != SOLARIS_OK) { listener_fail(listener, rc); return rc; }
     uv_status = uv_tcp_bind(&listener->native, (const struct sockaddr *)&local,
         bind->family == SOLARIS_ADDRESS_IPV6 ? UV_TCP_IPV6ONLY : 0u);
     if (uv_status == 0) uv_status = uv_listen((uv_stream_t *)&listener->native, 128, listener_connection);
