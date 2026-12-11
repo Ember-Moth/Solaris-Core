@@ -647,6 +647,7 @@ static solaris_status_t commit_publish(void *context, uint64_t *revision)
     solaris_status_t rc = solaris_publication_publish(manager->publication, bundle->base_revision, &next, &actual);
     if (rc == SOLARIS_OK) {
         manager->selection_serial++;
+        solaris_config_dns_follow(request);
         bundle->state = BUNDLE_ACTIVE;
         bundle->request = NULL;
         if (old)

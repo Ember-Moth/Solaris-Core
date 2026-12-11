@@ -194,6 +194,8 @@ alias.example = api.example
 启用时必须显式设置 upstream，不内置公网 DNS，也不在该模式下回退系统查询。
 `enabled=false` 且宿主未要求 strict DNS 时，运行时可以使用系统 resolver；strict DNS 要求宿主提供网络快照、保护回调与有效上游。
 启用 DNS 且保留 `use-system-hosts=true` 时，prepare 要求显式宿主网络快照；没有该快照可设置 `use-system-hosts=false`。
+DNS 服务跟随已提交的宿主网络快照：commit 不同 `network_revision` 时改用新快照的系统 DNS 服务器、hosts 与 socket 策略，清空缓存、关闭旧网络的上游连接，
+在途查询返回 ENETWORK_CHANGED 且答复不入缓存；修订号不变时保留缓存与连接，仅 prepare 不影响运行中的服务。
 
 | 字段 | 支持范围/缺省 |
 | --- | --- |

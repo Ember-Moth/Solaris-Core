@@ -1112,7 +1112,12 @@ DoH（M3-02a 的 HTTP/2 codec 与 M3-02b 的 DoH 部分）已接入原生 `https
 allocator 计入 engine 预算，只在 `dns_doh` 模块启用时下载与编译；`SOLARIS_ENABLE_DNS_DOH=OFF` 的构建不下载、不链接 nghttp2。`src/dns/doh/` 提供按池键复用的 HTTP/2 客户端，DNS 服务与 DoT 共用同一客户端登记与关闭规则。
 验收入口：`dns_doh_contract`（组件：独立 Go HTTP/2 对端约 200 个用例，含 POST/GET、ID 0、Age/负答复、状态码/media type/长度/trailer/push/重定向、GOAWAY 重试规则、RST_STREAM、PING、取消、逐点分配失败，ASan 通过）、
 `nghttp2_private_symbols`、`solaris_doh_fuzz`（Age/media type/路径/authority/base64url/Age 重写解析）、`config_dns_encrypted_contract` 与 `installed_consumer`（DNS 监听经 DoH 答复、POST/GET、Age 扣除、不跟随重定向、连接复用、经 SOCKS5 节点出口及经 DoH 解析的真实代理流量）。
-HTTP/1.1 兼容、fallback 的网络代际与宿主系统 DNS 更新仍未实现；M3-D05 的“显式 H1 互通”因此未覆盖。
+HTTP/1.1 兼容与 fallback 的网络代际仍未实现；M3-D05 的“显式 H1 互通”因此未覆盖。
+
+宿主换网（M3-L02 的 DNS 部分）已接入配置事务：prepare 选项的网络快照随 commit 生效，不再需要 stop/start。运行中的 DNS 服务在发布临界区内切换网络：
+任意线程登记新修订号，同时拒绝旧修订号的请求；服务 owner 在开始下一个请求前清空缓存、结束旧网络的在途组并关闭旧客户端，之后的上游客户端使用新快照的拨号器（socket 策略、地址族）。
+修订号按身份比较；在途组与客户端按网络 epoch 区分，切走再切回时旧答复同样不入缓存。commit 在发布前失败时不触碰 DNS 服务，原配置继续可用。
+验收入口：`config_dns_network_contract`（两个进程内 UDP 上游与两个计数的 socket 策略：新服务器与策略、同修订保留缓存、换网清空、在途查询返回 ENETWORK_CHANGED 且答复不入缓存、回到先前网络无残留）。
 
 本批 DNS 补完的本机验证（macOS arm64，Homebrew clang；最终以模块化后的 `acd555f` 为准）：DNS 上游传输已拆为 `dns_udp`/`dns_tcp`/`dns_dot`/`dns_doh` 四个清单模块，
 域名规范化与匹配由路由与 DNS 共用 `core/domain`。共享构建全量 107/107；静态构建全量 106/107（失败项为与 DNS 无关的 sing-box `shadowsocks_interop_contract`，与 ASan 构建和 fuzz 并行时失败，单独重跑 3/3 通过）；

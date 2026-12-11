@@ -214,11 +214,11 @@ struct solaris_config_manager {
     solaris_executor_t *dns_owner;
     solaris_scope_t dns_scope;
     solaris_dns_service_t *dns_service;
-    solaris_network_snapshot_t *dns_network;
+    solaris_network_snapshot_t *dns_network; /* control: network the service follows */
     solaris_deferred_t dns_close;
     solaris_control_completion_t dns_ready, dns_done;
     solaris_status_t dns_status;
-    uint64_t dns_network_revision;
+    uint64_t dns_network_revision; /* control: switched by each publication */
     solaris_dns_runtime_state_t dns_state; /* control-only */
     int dns_initialized;                   /* service owner only */
     int dns_close_pending;                 /* manager mutex */
@@ -290,6 +290,7 @@ solaris_status_t solaris_config_slot_accept(void *context, solaris_config_slot_t
 void solaris_config_dns_init(solaris_config_manager_t *manager);
 solaris_status_t solaris_config_dns_prepare_view(solaris_config_request_t *request);
 void solaris_config_dns_prepare_bundle(solaris_config_bundle_t *bundle);
+void solaris_config_dns_follow(solaris_config_request_t *request);
 void solaris_config_dns_schedule_close(solaris_config_manager_t *manager);
 void solaris_config_dns_egress_bind(solaris_config_bundle_t *bundle);
 int solaris_config_dns_egress_detach(solaris_config_bundle_t *bundle);

@@ -80,7 +80,7 @@ static void action(void *context, solaris_status_t status)
     environment_t *e = context; e->action = NULL;
     if (status != SOLARIS_OK) return;
     if (mode(e, "stop")) { solaris_test_event_signal(&e->ready); return; }
-    if (mode(e, "network")) { CHECK(solaris_dns_service_invalidate_network(e->service, 14u) == SOLARIS_OK); return; }
+    if (mode(e, "network")) { CHECK(solaris_dns_service_invalidate_network(e->service, 14u, NULL) == SOLARIS_OK); return; }
     if (mode(e, "stale_stop")) {
         CHECK(solaris_executor_post(e->owners[0], close_task, e) == SOLARIS_OK); solaris_test_event_signal(&e->finished); return;
     }
@@ -182,7 +182,7 @@ static void start_probe(void *context, solaris_status_t status)
 static void invalidate_ready(void *context, solaris_status_t status)
 {
     environment_t *e = context; CHECK(status == SOLARIS_OK);
-    CHECK(solaris_dns_service_invalidate_network(e->service, 14u) == SOLARIS_OK); solaris_test_event_signal(&e->checked);
+    CHECK(solaris_dns_service_invalidate_network(e->service, 14u, NULL) == SOLARIS_OK); solaris_test_event_signal(&e->checked);
 }
 static void schedule_network(void *context, solaris_status_t status)
 {

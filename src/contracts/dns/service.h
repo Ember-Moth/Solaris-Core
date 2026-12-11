@@ -158,10 +158,18 @@ solaris_status_t solaris_dns_service_create(const solaris_dns_service_options_t 
 void solaris_dns_service_retain(solaris_dns_service_t *service);
 void solaris_dns_service_release(solaris_dns_service_t *service);
 solaris_status_t solaris_dns_service_close(solaris_dns_service_t *service);
-/* Owner-only, strictly increasing nonzero physical-network revision. Revokes
- * old-network groups/cache/results, including success queued to another owner. */
+/* Any thread. Switches to a different nonzero physical-network revision (an
+ * identity, not an order: a previous network may return). Requests and
+ * bindings of other revisions fail with ENETWORK_CHANGED from this call on,
+ * including success queued to another owner. Before beginning any further
+ * request the owner flushes the cache, settles earlier groups (their replies
+ * are never cached) and closes earlier clients. A non-NULL dialer replaces the
+ * create-time dialer for clients created afterwards; prepare_socket and
+ * policy_context must stay the same. Like the create-time dialer, its async
+ * policy context is borrowed until a later switch or on_close; the owner
+ * retains it itself once applied. No host hook runs here. ECLOSED: closing. */
 solaris_status_t solaris_dns_service_invalidate_network(solaris_dns_service_t *service,
-    uint64_t network_revision);
+    uint64_t network_revision, const solaris_dialer_options_t *dialer);
 
 /* Inert thread-safe binding; no I/O. Pins service handle + immutable view.
  * Request view resolver/network revisions must match this binding; config and

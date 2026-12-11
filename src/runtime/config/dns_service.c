@@ -430,6 +430,24 @@ static void dns_service_closed(void *context)
     /* The service releases its parent reference after this callback. */
     solaris_scope_cancel(&manager->dns_scope);
 }
+/* The physical dialer of DNS upstream clients on one host network. Upstreams
+ * are numeric. Do not install the DNS binding into its own transport dialer,
+ * or proxy-server/bootstrap lookup could recurse. */
+static void dns_dialer(const solaris_config_manager_t *manager, const solaris_network_snapshot_t *snapshot,
+                       solaris_dialer_options_t *out)
+{
+    solaris_dialer_options_init(out);
+    out->traffic = manager->traffic;
+    out->lookup_view.role = SOLARIS_DNS_BOOTSTRAP;
+    if (!snapshot)
+        return;
+    solaris_network_snapshot_info_t network;
+    (void)solaris_network_snapshot_get_info(snapshot, &network);
+    out->async_policy = *solaris_network_snapshot_policy(snapshot);
+    out->require_lookup = (int)network.strict_dns;
+    out->network_view_present = 1;
+    out->allowed_families = (network.ipv4_available ? 1u : 0u) | (network.ipv6_available ? 2u : 0u);
+}
 static void dns_start_owner(void *context, solaris_status_t status)
 {
     solaris_config_manager_t *manager = context;
@@ -446,18 +464,7 @@ static void dns_start_owner(void *context, solaris_status_t status)
         options.initial_network_revision = manager->dns_network_revision;
         options.context = manager;
         options.on_close = dns_service_closed;
-        options.dialer.traffic = manager->traffic;
-        options.dialer.lookup_view.role = SOLARIS_DNS_BOOTSTRAP;
-        if (manager->dns_network) {
-            solaris_network_snapshot_info_t network;
-            (void)solaris_network_snapshot_get_info(manager->dns_network, &network);
-            options.dialer.async_policy = *solaris_network_snapshot_policy(manager->dns_network);
-            options.dialer.require_lookup = (int)network.strict_dns;
-            options.dialer.network_view_present = 1;
-            options.dialer.allowed_families = (network.ipv4_available ? 1u : 0u) | (network.ipv6_available ? 2u : 0u);
-        }
-        /* Upstreams are numeric. Do not install the DNS binding into its own
-         * transport dialer, or proxy-server/bootstrap lookup could recurse. */
+        dns_dialer(manager, manager->dns_network, &options.dialer);
         status = solaris_dns_service_create(&options, &manager->dns_service);
         if (status != SOLARIS_OK)
             solaris_scope_cancel(&manager->dns_scope);
@@ -505,14 +512,14 @@ void solaris_config_dns_schedule_close(solaris_config_manager_t *manager)
     }
     uv_mutex_unlock(&manager->mutex);
 }
+/* A candidate on another host network binds to the running service as is;
+ * only its publication switches the service (solaris_config_dns_follow). */
 void solaris_config_dns_prepare_bundle(solaris_config_bundle_t *bundle)
 {
     solaris_config_manager_t *manager = bundle->manager;
     bundle->dns_pending = 1;
     if (manager->dns_state == DNS_RUNTIME_READY) {
-        dns_finish_waiter(manager, bundle->dns_lookup_view.network_revision == manager->dns_network_revision
-                                       ? SOLARIS_OK
-                                       : SOLARIS_ENETWORK_CHANGED);
+        dns_finish_waiter(manager, SOLARIS_OK);
         return;
     }
     if (manager->dns_state != DNS_RUNTIME_OFF) {
@@ -533,4 +540,29 @@ void solaris_config_dns_prepare_bundle(solaris_config_bundle_t *bundle)
         dns_finish_waiter(manager, rc);
         solaris_config_manager_release(manager);
     }
+}
+/* Control owner, inside the commit's publication critical section (policy
+ * mutex, after a successful publish). Admission sees the new bundle only after
+ * this returns, so its flows never meet the old network, while the superseded
+ * generation's DNS requests end with ENETWORK_CHANGED. A commit that fails
+ * before publishing leaves the service and the active view untouched. */
+void solaris_config_dns_follow(solaris_config_request_t *request)
+{
+    solaris_config_bundle_t *bundle = request->bundle;
+    solaris_config_manager_t *manager = bundle->manager;
+    uint64_t revision = bundle->dns_lookup_view.network_revision;
+    if (!bundle->dns_binding || manager->dns_state != DNS_RUNTIME_READY || revision == manager->dns_network_revision)
+        return;
+    solaris_dialer_options_t dialer;
+    dns_dialer(manager, bundle->network, &dialer);
+    /* Only a service already closing for stop rejects the switch. */
+    if (solaris_dns_service_invalidate_network(manager->dns_service, revision, &dialer) != SOLARIS_OK)
+        return;
+    /* The service now borrows the new snapshot's dialer. The old snapshot
+     * goes with the request: its last release may run the host's policy hook,
+     * which must not happen under the engine lock held here. */
+    manager->dns_network_revision = revision;
+    solaris_network_snapshot_retain(bundle->network);
+    request->network = manager->dns_network;
+    manager->dns_network = bundle->network;
 }

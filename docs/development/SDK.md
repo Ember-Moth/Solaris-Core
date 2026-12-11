@@ -144,7 +144,10 @@ prepare 必须在已启动的 runtime 上执行。它可提前绑定并 listen�
 这两项是宿主声明，核心无法独立验证；地址池已运行时忽略。
 
 `solaris_config_prepare_options_t.network` 可提供新的不可变网络快照。未提供时继承当前活动配置的快照；没有活动配置时使用 `solaris_host_t.network`。
-快照随配置事务生效。现有 DNS 服务不接受在同一运行代际中 prepare 绑定到不同 `network_revision` 的 DNS view（返回 ENETWORK_CHANGED）；此时需 stop/start 后携带新快照重新提交。
+快照随配置事务生效，换网（如 Wi-Fi 切到蜂窝）不需要 stop/start。prepare 不影响运行中的 DNS 服务；commit 发布不同 `network_revision` 的快照时，
+DNS 服务改用新快照的系统 DNS 服务器与 hosts、地址族和 socket 策略，清空缓存并关闭旧网络的上游连接（UDP、TCP、DoT、DoH）。
+在途查询以及旧配置此后发起的查询返回 ENETWORK_CHANGED，旧网络的答复不写入缓存。`network_revision` 不变时保留缓存与连接；
+修订号只比较是否相同，回到先前的网络也按切换处理。提交失败时 DNS 服务与原配置不变。
 
 宿主可用 `bindings` 按已存在的 listener ID 覆盖数字地址和端口。地址 NULL 保留编译地址，端口 0 明确请求临时端口；
 原生配置的端口 0 被拒绝；禁用监听应移除对应 `[Listener]` 条目。编译、候选与 active 快照的 `solaris_config_listener_info_t.type` 都是模块类型名字符串；宿主仍按 ID/名称识别监听。快照同时提供 configured、requested 和实际地址/端口，以及 `binding_overridden`。

@@ -8,8 +8,9 @@ typedef struct dns_group dns_group_t;
 #define DNS_CLIENT_LIMIT 64u
 /* A transport module client, owned by the service owner. Its key is the
  * module, endpoint, identity/path, trust object, egress target and current
- * member, resolver and network revisions; any change creates a new client and
- * the superseded one closes as soon as its in-flight queries are gone. */
+ * member, resolver and network revisions plus the network epoch; any change
+ * creates a new client and the superseded one closes as soon as its in-flight
+ * queries are gone. */
 typedef struct dns_client dns_client_t;
 struct dns_client {
     dns_client_t *next;
@@ -19,7 +20,7 @@ struct dns_client {
     char server_name[254], path[1025];
     const solaris_tls_context_t *trust;
     solaris_dns_lookup_view_t view; /* resolver/network revisions + egress selection */
-    uint64_t egress_id, node_id;
+    uint64_t egress_id, node_id, epoch;
     solaris_dns_egress_lease_t egress; /* the client's carrier until on_close */
     void *client;
     size_t active;
@@ -60,7 +61,7 @@ struct dns_group {
     dns_group_t *next;
     solaris_dns_request_t *waiters;
     size_t waiter_count, next_upstream;
-    uint64_t deadline, upstream_id;
+    uint64_t deadline, upstream_id, epoch;
     solaris_status_t status;
     int keyed, refresh, settled;
 };
@@ -70,20 +71,26 @@ struct solaris_dns_service {
     solaris_scope_t *parent;
     solaris_deferred_t pump;
     uv_mutex_t mutex;
-    solaris_dns_service_options_t options;
+    solaris_dns_service_options_t options; /* options.dialer: applied network, owner only */
     void *engine_context;
     solaris_dns_cache_t *cache;
     solaris_dns_request_t *requests;
     dns_group_t *groups;
     dns_client_t *clients; /* Service owner only. */
     size_t request_count, group_count, client_count;
-    uint64_t network_revision;
+    /* A network switch is declared under the mutex (any thread) and applied
+     * by the owner before it begins any further request. The declared dialer
+     * is borrowed from the caller; the applied one holds its own reference to
+     * the async policy context, taken and dropped on the owner only. */
+    solaris_dialer_options_t dialer;
+    uint64_t network_revision, network_epoch; /* mutex: declared */
+    uint64_t epoch;                           /* owner: applied */
     int scheduled, closing, closed, finalizing, accepted, policy_retained;
 };
 
 static void service_pump(void *context);
 static void request_pump(void *context);
-static void clients_close(solaris_dns_service_t *s, uint64_t keep_network, solaris_status_t reason);
+static void clients_close(solaris_dns_service_t *s, int all, solaris_status_t reason);
 static void group_settle(dns_group_t *g, solaris_status_t status);
 static void group_next(dns_group_t *g);
 static void schedule_service_locked(solaris_dns_service_t *s)
@@ -98,6 +105,8 @@ static void schedule_request_locked(solaris_dns_request_t *r)
     r->scheduled = 1; solaris_status_t rc = solaris_executor_defer(r->options.owner, &r->pump);
     assert(rc == SOLARIS_OK); (void)rc;
 }
+static void policy_hold(const solaris_socket_policy_t *p) { if (p->retain) p->retain(p->context); }
+static void policy_drop(const solaris_socket_policy_t *p) { if (p->release) p->release(p->context); }
 solaris_budget_t *solaris_dns_service_budget(solaris_dns_service_t *s) { return s->options.budget; }
 void solaris_dns_service_retain(solaris_dns_service_t *s)
 { if (s) (void)atomic_fetch_add_explicit(&s->references, 1u, memory_order_relaxed); }
@@ -115,7 +124,7 @@ static void service_cancelled(void *context)
         if (!r->cancel_status) r->cancel_status = SOLARIS_ECANCELLED;
     schedule_service_locked(s); uv_mutex_unlock(&s->mutex);
     for (dns_group_t *g = s->groups; g; g = g->next) group_settle(g, SOLARIS_ECANCELLED);
-    clients_close(s, 0u, SOLARIS_ECANCELLED);
+    clients_close(s, 1, SOLARIS_ECANCELLED);
 }
 static void service_done(void *context)
 {
@@ -123,6 +132,7 @@ static void service_done(void *context)
     assert(!s->groups && !s->requests && !s->scheduled);
     if (s->cache) { (void)solaris_dns_cache_destroy(s->cache); s->cache = NULL; }
     if (s->policy_retained) s->options.policy_context_release(s->options.dialer.policy_context);
+    policy_drop(&s->options.dialer.async_policy);
     uv_mutex_lock(&s->mutex); s->closed = 1; uv_mutex_unlock(&s->mutex);
     if (s->accepted) s->options.on_close(s->options.context);
     solaris_scope_t *parent = s->parent;
@@ -155,6 +165,7 @@ solaris_status_t solaris_dns_service_create(const solaris_dns_service_options_t 
     if (rc != SOLARIS_OK) { uv_mutex_destroy(&s->mutex); solaris_memory_free(s); return rc; }
     solaris_scope_retain(&s->scope); /* Drain guard, released by final service pump. */
     s->parent = o->parent_scope; if (s->parent) solaris_scope_retain(s->parent);
+    s->dialer = o->dialer; policy_hold(&o->dialer.async_policy);
     solaris_dns_cache_options_t cache = o->cache; cache.owner = o->owner; cache.budget = o->budget;
     rc = solaris_dns_cache_create(&cache, &s->cache);
     if (rc != SOLARIS_OK) { solaris_scope_cancel(&s->scope); return rc; }
@@ -168,21 +179,40 @@ solaris_status_t solaris_dns_service_close(solaris_dns_service_t *s)
     if (!s->closed) solaris_scope_cancel(&s->scope);
     return SOLARIS_OK;
 }
-solaris_status_t solaris_dns_service_invalidate_network(solaris_dns_service_t *s, uint64_t revision)
+solaris_status_t solaris_dns_service_invalidate_network(solaris_dns_service_t *s, uint64_t revision,
+    const solaris_dialer_options_t *dialer)
 {
     if (!s || !revision) return SOLARIS_EINVAL;
-    if (!solaris_executor_is_owner(s->options.owner)) return SOLARIS_ETHREAD;
     uv_mutex_lock(&s->mutex);
-    if (s->closing || s->closed) { uv_mutex_unlock(&s->mutex); return SOLARIS_ECLOSED; }
-    if (revision <= s->network_revision) { uv_mutex_unlock(&s->mutex); return SOLARIS_EINVAL; }
-    s->network_revision = revision;
-    for (solaris_dns_request_t *r = s->requests; r; r = r->next)
-        if (r->options.view.network_revision != revision && !solaris_dns_lookup_terminal(r->cancel_status)) r->cancel_status = SOLARIS_ENETWORK_CHANGED;
-    schedule_service_locked(s); uv_mutex_unlock(&s->mutex);
+    solaris_status_t rc = s->closing || s->closed ? SOLARIS_ECLOSED : revision == s->network_revision ||
+        (dialer && (dialer->prepare_socket != s->dialer.prepare_socket || dialer->policy_context != s->dialer.policy_context))
+        ? SOLARIS_EINVAL : SOLARIS_OK;
+    if (rc == SOLARIS_OK) {
+        s->network_revision = revision; s->network_epoch++;
+        if (dialer) s->dialer = *dialer;
+        for (solaris_dns_request_t *r = s->requests; r; r = r->next)
+            if (r->options.view.network_revision != revision && !solaris_dns_lookup_terminal(r->cancel_status)) r->cancel_status = SOLARIS_ENETWORK_CHANGED;
+        schedule_service_locked(s);
+    }
+    uv_mutex_unlock(&s->mutex);
+    return rc;
+}
+/* Owner half of a declared switch: no group, client or cache entry of an
+ * earlier epoch survives, and clients created afterwards use its dialer. */
+static void network_apply(solaris_dns_service_t *s)
+{
+    uv_mutex_lock(&s->mutex);
+    int changed = s->epoch != s->network_epoch;
+    solaris_dialer_options_t dialer = s->dialer;
+    s->epoch = s->network_epoch;
+    if (changed) policy_hold(&dialer.async_policy); /* Its lender may release it after a later switch. */
+    uv_mutex_unlock(&s->mutex);
+    if (!changed) return;
     (void)solaris_dns_cache_flush(s->cache, 0u, 0u, 0u, NULL);
-    for (dns_group_t *g = s->groups; g; g = g->next) if (g->identity.network_revision != revision) group_settle(g, SOLARIS_ENETWORK_CHANGED);
-    clients_close(s, revision, SOLARIS_ENETWORK_CHANGED);
-    return SOLARIS_OK;
+    for (dns_group_t *g = s->groups; g; g = g->next) if (g->epoch != s->epoch) group_settle(g, SOLARIS_ENETWORK_CHANGED);
+    clients_close(s, 0, SOLARIS_ENETWORK_CHANGED);
+    solaris_socket_policy_t old = s->options.dialer.async_policy;
+    s->options.dialer = dialer; policy_drop(&old);
 }
 static void request_done(void *context)
 {
@@ -477,7 +507,7 @@ static void group_done(void *context)
     egress_release(g);
     uv_mutex_lock(&s->mutex);
     if (s->closing) g->status = SOLARIS_ECANCELLED;
-    else if (g->identity.network_revision != s->network_revision) g->status = SOLARIS_ENETWORK_CHANGED;
+    else if (g->epoch != s->network_epoch) g->status = SOLARIS_ENETWORK_CHANGED;
     uv_mutex_unlock(&s->mutex);
     if (g->status == SOLARIS_OK && g->keyed) {
         solaris_dns_cache_put_result_t ignored; (void)solaris_dns_cache_put(s->cache, &g->key, g->query, g->response, &ignored);
@@ -558,12 +588,12 @@ static void client_key(dns_client_t *c, const dns_group_t *g, const solaris_dns_
     (void)snprintf(c->server_name, sizeof(c->server_name), "%s", u->server_name ? u->server_name : "");
     (void)snprintf(c->path, sizeof(c->path), "%s", u->path ? u->path : "");
     c->trust = u->server_name ? g->view->options.tls_trust : NULL; c->view = *view; c->egress_id = u->egress_id;
-    c->node_id = g->egress.node_id;
+    c->node_id = g->egress.node_id; c->epoch = g->epoch;
 }
 static dns_client_t *client_find(solaris_dns_service_t *s, const dns_client_t *key)
 {
     for (dns_client_t *c = s->clients; c; c = c->next)
-        if (!c->closing && same_endpoint(c, key) && c->trust == key->trust &&
+        if (!c->closing && same_endpoint(c, key) && c->trust == key->trust && c->epoch == key->epoch &&
             c->view.resolver_revision == key->view.resolver_revision &&
             c->view.network_revision == key->view.network_revision &&
             c->view.selection_revision == key->view.selection_revision) return c;
@@ -618,10 +648,10 @@ static solaris_status_t transport_start(dns_group_t *g, const solaris_dns_upstre
     else client_settle_idle(s);
     return rc;
 }
-static void clients_close(solaris_dns_service_t *s, uint64_t keep_network, solaris_status_t reason)
+static void clients_close(solaris_dns_service_t *s, int all, solaris_status_t reason)
 {
     for (dns_client_t *c = s->clients; c; c = c->next)
-        if (!keep_network || c->view.network_revision != keep_network) client_close(c, reason);
+        if (all || c->epoch != s->epoch) client_close(c, reason);
 }
 /* The role is the dependency level carried through the whole resolution:
  * proxy-server/bootstrap lookups must never reach an egress whose own server
@@ -674,7 +704,7 @@ static solaris_status_t group_create(solaris_dns_request_t *r, const solaris_dns
     dns_group_t *g = solaris_memory_allocate(s->options.budget, sizeof(*g)); if (!g) return SOLARIS_ENOMEM;
     memset(g, 0, sizeof(*g)); g->service = s; g->view = r->binding->view; g->servers = servers; g->query = r->work_query;
     g->identity = r->options.view; g->keyed = keyed; if (keyed) g->key = *key;
-    g->refresh = refresh; g->deadline = now + duration;
+    g->refresh = refresh; g->deadline = now + duration; g->epoch = s->epoch;
     solaris_status_t rc = solaris_scope_init(&g->scope, s->options.owner, group_cancelled, group_done, g);
     if (rc != SOLARIS_OK) { solaris_memory_free(g); return rc; }
     solaris_scope_retain(&s->scope); solaris_dns_resolver_view_retain(g->view); solaris_dns_wire_retain(g->query);
@@ -683,6 +713,7 @@ static solaris_status_t group_create(solaris_dns_request_t *r, const solaris_dns
 static void begin_request(solaris_dns_request_t *r)
 {
     solaris_dns_service_t *s = r->binding->service;
+    network_apply(s);
     uv_mutex_lock(&s->mutex);
     solaris_status_t status = r->cancel_status ? r->cancel_status : s->closing ? SOLARIS_ECANCELLED :
         r->options.view.network_revision != s->network_revision ? SOLARIS_ENETWORK_CHANGED : SOLARIS_OK;
@@ -733,6 +764,7 @@ static void cancel_request(solaris_dns_request_t *r)
 static void service_pump(void *context)
 {
     solaris_dns_service_t *s = context; uv_mutex_lock(&s->mutex); s->scheduled = 0; uv_mutex_unlock(&s->mutex);
+    network_apply(s);
     unsigned work = 0;
     for (; work < 64u; work++) {
         solaris_dns_request_t *r = NULL; int action = 0;

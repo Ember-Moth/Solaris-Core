@@ -240,6 +240,16 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         set_tests_properties(dns_service_contract PROPERTIES TIMEOUT 120
             LABELS "m3;M3-D03;M3-D04;M3-D06;M3-L02;M3-L03")
     endif()
+    # A running DNS service follows committed host networks; system servers
+    # from the snapshots are plain UDP.
+    if("dns_udp" IN_LIST solaris_enabled_modules)
+        add_executable(solaris_config_dns_network_tests tests/contracts/runtime/config_dns_network.c)
+        solaris_configure_target(solaris_config_dns_network_tests)
+        target_include_directories(solaris_config_dns_network_tests PRIVATE src tests "${PROJECT_BINARY_DIR}/generated")
+        target_link_libraries(solaris_config_dns_network_tests PRIVATE solaris_test_core)
+        add_test(NAME config_dns_network_contract COMMAND solaris_config_dns_network_tests)
+        set_tests_properties(config_dns_network_contract PROPERTIES TIMEOUT 30 LABELS "m3;M3-L02;M3-D06")
+    endif()
     set_property(TEST hosts_snapshot_contract APPEND PROPERTY LABELS "M3-D04;M3-C02")
     set_property(TEST dns_wire_contract APPEND PROPERTY LABELS "M3-D01;M3-C02")
     set_property(TEST dns_lookup_contract APPEND PROPERTY LABELS "M3-D06;M3-L02")
