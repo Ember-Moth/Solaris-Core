@@ -36,6 +36,9 @@ set(solaris_group_descriptor_symbols)
 set(solaris_group_descriptor_entries "")
 set(solaris_stream_plugin_symbols)
 set(solaris_stream_plugin_entries "")
+string(APPEND solaris_registry_declarations "#include \"transport/tls/security.h\"\n")
+set(solaris_tls_security_symbols)
+set(solaris_tls_security_entries "")
 set(solaris_registry_entries "")
 set(solaris_module_defines "#ifndef SOLARIS_BUILTIN_MODULES_H\n#define SOLARIS_BUILTIN_MODULES_H\n")
 foreach(index RANGE 0 ${solaris_module_last})
@@ -143,6 +146,15 @@ foreach(index RANGE 0 ${solaris_module_last})
         string(APPEND solaris_registry_declarations "extern const solaris_stream_plugin_module_t ${stream_plugin};\n")
         string(APPEND solaris_stream_plugin_entries "    &${stream_plugin},\n")
     endif()
+    string(JSON tls_security ERROR_VARIABLE no_tls_security GET "${solaris_manifest}" modules ${index} tls_security)
+    if(NOT no_tls_security)
+        if(NOT tls_security MATCHES "^solaris_tls_security_[a-z0-9_]+$" OR tls_security IN_LIST solaris_tls_security_symbols)
+            message(FATAL_ERROR "Invalid or duplicate TLS security profile: ${tls_security}")
+        endif()
+        list(APPEND solaris_tls_security_symbols "${tls_security}")
+        string(APPEND solaris_registry_declarations "extern const solaris_tls_security_module_t ${tls_security};\n")
+        string(APPEND solaris_tls_security_entries "    &${tls_security},\n")
+    endif()
     string(JSON group_descriptors_val ERROR_VARIABLE no_group_descriptors GET "${solaris_manifest}" modules ${index} group_descriptors)
     if(NOT no_group_descriptors)
         solaris_json_array(group_symbols modules ${index} group_descriptors)
@@ -237,6 +249,20 @@ if(solaris_sniff_count GREATER 32)
 endif()
 file(APPEND "${PROJECT_BINARY_DIR}/generated/solaris_builtin_modules.c"
     "\nstatic const solaris_sniff_module_t *const sniffer_modules[] = {\n${solaris_sniff_entries}    NULL\n};\n\nconst solaris_sniff_module_t *solaris_sniff_module_at(size_t index)\n{\n    return index < sizeof(sniffer_modules) / sizeof(sniffer_modules[0]) ? sniffer_modules[index] : NULL;\n}\n")
+file(APPEND "${PROJECT_BINARY_DIR}/generated/solaris_builtin_modules.c"
+    "\nstatic const solaris_tls_security_module_t *const tls_security_modules[] = {\n${solaris_tls_security_entries}    NULL\n};\n")
+file(APPEND "${PROJECT_BINARY_DIR}/generated/solaris_builtin_modules.c" [=[
+
+const solaris_tls_security_module_t *solaris_tls_security_find(const char *field)
+{
+    for (size_t i = 0; field && tls_security_modules[i]; ++i) {
+        const solaris_tls_security_module_t *module = tls_security_modules[i];
+        for (size_t j = 0; j < module->field_count; ++j)
+            if (!strcmp(module->fields[j], field)) return module;
+    }
+    return NULL;
+}
+]=])
 list(APPEND SOLARIS_SOURCES "${PROJECT_BINARY_DIR}/generated/solaris_builtin_modules.c")
 file(WRITE "${PROJECT_BINARY_DIR}/generated/solaris.map" "${solaris_elf_exports}")
 file(WRITE "${PROJECT_BINARY_DIR}/generated/solaris.exports" "${solaris_apple_exports}")

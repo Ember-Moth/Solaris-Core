@@ -193,6 +193,15 @@
       ]
     },
     {
+      "name": "reality",
+      "option": "SOLARIS_ENABLE_REALITY",
+      "tls_security": "solaris_tls_security_reality",
+      "sources": ["src/transport/tls/reality.c"],
+      "dependencies": [],
+      "requires": ["tls", "registry"],
+      "prune_without": ["tls"]
+    },
+    {
       "name": "plugin_shadow_tls",
       "option": "SOLARIS_ENABLE_PLUGIN_SHADOW_TLS",
       "stream_plugin": "solaris_stream_plugin_shadow_tls",

@@ -233,7 +233,7 @@ func main() {
 		})
 	}
 	target13 := target(tls.VersionTLS13, 0)
-	ports := map[string]any{}
+	ports := map[string]any{"target_tls13": target13}
 	var ticketKey [32]byte
 	for i := range ticketKey {
 		ticketKey[i] = byte(i + 17)

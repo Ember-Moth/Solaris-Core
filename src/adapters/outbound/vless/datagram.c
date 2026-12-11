@@ -390,7 +390,7 @@ solaris_status_t solaris_vless_datagram_open(solaris_executor_t *owner,
     recovering_xudp_t *channel = solaris_memory_allocate(solaris_executor_budget(owner), sizeof(*channel));
     if (channel == NULL) return SOLARIS_ENOMEM;
     memset(channel, 0, sizeof(*channel)); channel->parameters = *parameters;
-    if (channel->parameters.transport.tls != NULL) solaris_tls_context_retain(channel->parameters.transport.tls);
+    solaris_proxy_transport_retain(&channel->parameters.transport);
     solaris_vless_encryption_client_retain(channel->parameters.encryption);
     solaris_traffic_counter_retain(channel->parameters.transport.dialer.traffic);
     solaris_status_t rc = solaris_dialer_options_normalize(&parameters->transport.dialer, &channel->parameters.transport.dialer);

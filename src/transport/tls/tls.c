@@ -17,6 +17,17 @@ enum { TLS_WRITE, TLS_SHUTDOWN, TLS_RAW };
 
 struct solaris_tls_context { atomic_size_t references; SSL_CTX *native; };
 
+static SSL_CTX *client_context(void)
+{
+    SSL_CTX *native = SSL_CTX_new(TLS_client_method());
+    if (native != NULL) {
+        SSL_CTX_set_verify(native, SSL_VERIFY_PEER, NULL);
+        SSL_CTX_set_max_cert_list(native, TLS_CERT_BYTES);
+        SSL_CTX_set_session_cache_mode(native, SSL_SESS_CACHE_OFF);
+    }
+    return native;
+}
+
 solaris_status_t solaris_tls_context_create(solaris_budget_t *budget,
     const void *ca_pem, size_t ca_pem_length, solaris_tls_context_t **out)
 {
@@ -27,11 +38,8 @@ solaris_status_t solaris_tls_context_create(solaris_budget_t *budget,
     solaris_tls_context_t *context = solaris_memory_allocate(budget, sizeof(*context));
     if (context == NULL) return SOLARIS_ENOMEM;
     atomic_init(&context->references, 1u);
-    context->native = SSL_CTX_new(TLS_client_method());
+    context->native = client_context();
     if (context->native == NULL) { solaris_memory_free(context); return SOLARIS_ENOMEM; }
-    SSL_CTX_set_verify(context->native, SSL_VERIFY_PEER, NULL);
-    SSL_CTX_set_max_cert_list(context->native, TLS_CERT_BYTES);
-    SSL_CTX_set_session_cache_mode(context->native, SSL_SESS_CACHE_OFF);
     if (!SSL_CTX_set_min_proto_version(context->native, TLS1_2_VERSION)) {
         solaris_tls_context_release(context); return SOLARIS_EIO;
     }
@@ -80,6 +88,8 @@ typedef struct tls_stream {
     uint64_t open_deadline_ns;
     solaris_tls_context_t *trust;
     solaris_tls_handshake_only_t handshake_only;
+    const solaris_tls_auth_t *auth;
+    void *auth_state;
     SSL *ssl;
     BIO *bio;
     solaris_dialer_options_t options;
@@ -141,6 +151,7 @@ static void destroyed(void *context)
     if (tls->accepted) tls->callbacks.on_close(tls->context, &tls->stream, tls->close_status);
     SSL_free(tls->ssl); BIO_free(tls->bio);
     if (tls->handshake_only.release) tls->handshake_only.release(tls->handshake_only.context);
+    if (tls->auth) tls->auth->destroy(tls->auth_state);
     solaris_tls_context_release(tls->trust);
     solaris_buffer_release(tls->input); solaris_buffer_release(tls->output);
     solaris_buffer_release(tls->alpn_offer);
@@ -405,6 +416,9 @@ static void pump(void *context)
                 if (solaris_executor_now_ns(tls->scope.owner) >= tls->open_deadline_ns) {
                     fail(tls, SOLARIS_ETIMEDOUT); break;
                 }
+                if (tls->auth && !tls->auth->authenticated(tls->auth_state)) {
+                    fail(tls, SOLARIS_EACCESS); break;
+                }
                 solaris_status_t alpn_status = select_alpn(tls);
                 if (alpn_status != SOLARIS_OK) { fail(tls, alpn_status); break; }
                 tls->handshake_done = 1;
@@ -577,13 +591,16 @@ solaris_status_t solaris_tls_open_ex(solaris_executor_t *owner,
 {
     if (out == NULL) return SOLARIS_EINVAL;
     *out = NULL;
-    if (owner == NULL || trust == NULL || identity == NULL || identity[0] == '\0' ||
+    if (owner == NULL || identity == NULL || identity[0] == '\0' ||
         strlen(identity) > 253u || (minimum_version != SOLARIS_TLS_1_2 && minimum_version != SOLARIS_TLS_1_3) ||
         peer == NULL || callbacks == NULL || callbacks->on_open == NULL ||
         callbacks->on_data == NULL || callbacks->on_close == NULL) return SOLARIS_EINVAL;
     if (!solaris_executor_is_owner(owner)) return SOLARIS_ETHREAD;
     solaris_tls_open_options_t extra = {0}; if (tls_options) extra = *tls_options;
-    if ((extra.require_alpn != 0 && extra.require_alpn != 1) ||
+    if ((trust == NULL && extra.auth == NULL) || ((extra.auth == NULL) != (extra.auth_config == NULL)) ||
+        (extra.auth && (extra.handshake_only || !extra.auth->configure ||
+            !extra.auth->authenticated || !extra.auth->destroy)) ||
+        (extra.require_alpn != 0 && extra.require_alpn != 1) ||
         extra.cipher_profile > SOLARIS_TLS_CIPHERS_HTTP2 ||
         (extra.alpn_length && !extra.alpn) || extra.alpn_length > SOLARIS_TLS_MAX_ALPN_OFFER ||
         (extra.require_alpn && !extra.alpn_length) ||
@@ -610,7 +627,10 @@ solaris_status_t solaris_tls_open_ex(solaris_executor_t *owner,
         rc = solaris_buffer_copy(solaris_executor_budget(owner), extra.alpn, extra.alpn_length, &tls->alpn_offer);
         if (rc != SOLARIS_OK) { destroyed(tls); return rc; }
     }
-    tls->ssl = SSL_new(trust->native);
+    SSL_CTX *native = trust ? trust->native : client_context();
+    if (native == NULL) { destroyed(tls); return SOLARIS_ENOMEM; }
+    tls->ssl = SSL_new(native);
+    if (!trust) SSL_CTX_free(native);
     BIO *internal = NULL;
     if (tls->ssl == NULL || !BIO_new_bio_pair(&internal, TLS_BIO_BYTES, &tls->bio, TLS_BIO_BYTES)) {
         BIO_free(internal); destroyed(tls); return SOLARIS_ENOMEM;
@@ -640,7 +660,13 @@ solaris_status_t solaris_tls_open_ex(solaris_executor_t *owner,
         rc = tls->handshake_only.configure(tls->handshake_only.context, tls->ssl);
         if (rc != SOLARIS_OK) { destroyed(tls); return rc; }
     }
-    tls->trust = trust; solaris_tls_context_retain(trust);
+    if (extra.auth) {
+        tls->auth = extra.auth;
+        rc = tls->auth->configure(extra.auth_config, solaris_executor_budget(owner), tls->ssl, &tls->auth_state);
+        if (rc != SOLARIS_OK) { destroyed(tls); return rc; }
+    }
+    tls->trust = trust;
+    if (trust) solaris_tls_context_retain(trust);
     tls->stream = (solaris_stream_t){&operations, tls, owner};
     tls->callbacks = *callbacks; tls->context = callback_context; tls->reading = 1; tls->want_input = 1;
     tls->stats.max_message_bytes = tls->options.pending_byte_limit;

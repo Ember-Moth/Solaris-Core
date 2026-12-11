@@ -34,7 +34,7 @@ BoringSSL 静态链接并使用 `solaris_bssl` 符号前缀，不安装其头文
 带 ClientHello 认证回调的连接重建使用新的 SSL；`SSL_clear` 会清除认证结果，旧 Hello 回调不能在同一对象重跑。
 
 密码、认证消息和数据封装留在协议层。补丁没有新增 registry 类型、YAML 字段或占位成功路径。
-本次测试中的协议客户端位于 `tests/support/transport/tls_profiles/`，不进入发布库。
+补丁契约测试使用 `tests/support/transport/tls_profiles/` 下的独立客户端，它们不进入发布库。生产 REALITY 客户端位于 `src/transport/tls/reality.c`。
 Vision 继续使用已实现的分方向 raw 接口，不需要额外修改 BoringSSL。
 
 ## ClientHello 与 key share
@@ -110,17 +110,18 @@ pre_shared_key/psk_key_exchange_modes 扩展，不向调用方交付可缓存的
 
 | 协议 | 使用的能力与约束 | 已验证的 TLS 层范围 |
 | --- | --- | --- |
-| REALITY | Hello SID、显式组 ECDH、已有 custom certificate verify、禁用恢复；显式允许 Ed25519，保留真实 CertificateVerify | 当前 Xray 引用的 REALITY 服务端；hybrid-only 与 hybrid+X25519；错误 key/short ID/时间和签名算法拒绝 |
+| REALITY | Hello SID、显式组 ECDH、custom certificate verify、禁用恢复；仅 TLS 1.3，显式允许 Ed25519，保留真实 CertificateVerify 与 Finished | 固定 Xray 的 VLESS/Vision/XUDP 和固定 sing-box v1.12.12 的 AnyTLS/UoT；错误公钥、short ID、时间及普通证书拒绝，不发送代理数据 |
 | ShadowTLS v3 | Hello SID HMAC、禁用恢复；TLS 下方的 HMAC/XOR wrapper 和握手后的独立数据 HMAC | 严格 TLS 1.3、真实证书/身份校验、双向数据、错误密码和身份拒绝 |
 | Restls | Hello SID、record probe、Finished；TLS 1.2 使用 eager public keys | TLS 1.3 完整/恢复，TLS 1.2 X25519/P-256/P-384 完整/恢复，双向数据；错误密码/身份、未认证回退拒绝转发 |
 | JLS v3 | Hello random、peer auth、PSK binder 和身份标记 | 完整/恢复/序列化/复制/配置释放；不同用户/SNI/generation 隔离，错误凭据、SH、空签名、未知算法和错误 Finished 拒绝 |
 
 Restls 的 XOR 只修改指定位置起的前 16 字节；TLS 1.2 GCM 的显式 nonce 处理由 profile 决定。
 Client Finished 参与首个应用记录认证的情形是 TLS 1.3 和 TLS 1.2 恢复；TLS 1.2 完整握手不加入该项。
-当前 REALITY 引用要求先提供 X25519MLKEM768，可再提供 X25519；测试 profile 明确选择服务端使用的认证 share。
+当前固定 Xray 要求先提供 X25519MLKEM768，可再提供 X25519；两者均提供时用独立 X25519 share 做 REALITY 认证，与 TLS 最终选中的组无关。
+REALITY 在 Hello 回调中以 HKDF-SHA256（`REALITY` 标签）派生认证密钥，以 AES-256-GCM 把版本、秒级时间与 short ID 写入 session ID；关联数据为将 session ID 清零后的 ClientHello。
+服务端证书的 Ed25519 公钥与证书签名处的 HMAC-SHA512 必须匹配；普通 PKI 证书不能作为回退。未完成认证不报告 TLS open 成功；成功后直接暴露现有 TLS carrier（含 Vision 的 raw 能力）。
 
-以上证明补丁可以承载相应握手和数据交接。生产协议 outbounds、YAML 配置、浏览器指纹、REALITY 附加 ML-DSA 策略、
-严格 ShadowTLS v3 的流插件已接入 SS（见[原生配置](CONFIGURATION_AND_SDK.md)）；非严格模式与旧版本不支持，不从这些 TLS 测试推导。
+REALITY 与严格 ShadowTLS v3 已接入[原生配置](CONFIGURATION_AND_SDK.md)；Restls/JLS 仍只有补丁层验证。REALITY 不实现 spider、浏览器指纹或附加 ML-DSA 验证；ShadowTLS 非严格模式与旧版本不支持。
 
 ## 验证入口
 
@@ -130,6 +131,7 @@ Client Finished 参与首个应用记录认证的情形是 TLS 1.3 和 TLS 1.2 �
 - `tls_resumption_patch_contract`：线上的扩展、输入 session 丢弃、缓存抑制、普通连接不受影响与 early-data 拒绝。
 - `tls_policy_patch_contract`：参数/输出归零、DTLS/QUIC/ECH、认证模式冲突和外部 PSK 拒绝，失败前不输出 Hello。
 - `tls_profiles_interop_contract`：固定独立 Go 服务端的 53 个场景；包括由真实流量密钥重新生成合法 AEAD 标签的错误 Finished/签名算法。
+- `reality_config_*_contract`、`runtime_vless_reality_contract`、`runtime_anytls_reality_contract`：从原生配置经 SDK 验证 TLS 安全模块、裁剪、TCP/双栈 UDP；Vision 在线路上比对双向内层 raw 记录，失败场景抓取线路数据以确认未发送代理载荷。
 - `tls_recipe_contract`、`crypto_symbols`、`installed_consumer`：补丁完整性、隔离和 SDK 消费。
 - parser fuzz 的 session 入口使用独立握手生成的 ticket，检查扩展后的 session 解析和序列化往返；运行方式见 [测试规范](TESTING.md)。
 

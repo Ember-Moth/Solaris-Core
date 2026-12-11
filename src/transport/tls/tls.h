@@ -22,6 +22,17 @@ typedef struct solaris_tls_handshake_only {
     void (*retain)(void *context);
     void (*release)(void *context);
 } solaris_tls_handshake_only_t;
+/* Optional replacement for PKI authentication. The static ops live for the
+ * life of the stream. configure consumes borrowed config synchronously and
+ * returns owner-local state; destroy accepts partial state (also on failure).
+ * No application I/O is allowed until authenticated reports success. */
+typedef struct solaris_tls_auth {
+    solaris_status_t (*configure)(const solaris_buffer_t *config, solaris_budget_t *budget,
+        struct ssl_st *ssl, void **state);
+    int (*authenticated)(const void *state);
+    void (*destroy)(void *state);
+} solaris_tls_auth_t;
+
 typedef struct solaris_tls_open_options {
     /* TLS wire format: nonempty one-byte-length-prefixed binary protocol names.
      * Copied before return; zero length disables ALPN. No implicit protocol. */
@@ -35,6 +46,8 @@ typedef struct solaris_tls_open_options {
      * Zero preserves the existing dialer.open_timeout_ms behavior. */
     uint64_t deadline_ns;
     const solaris_tls_handshake_only_t *handshake_only;
+    const solaris_tls_auth_t *auth;
+    const solaris_buffer_t *auth_config;
 } solaris_tls_open_options_t;
 
 /* Immutable, shareable trust configuration. PEM roots are copied/parsed now;
@@ -59,7 +72,8 @@ solaris_status_t solaris_tls_open(solaris_executor_t *owner,
     const solaris_address_t *peer, const solaris_stream_callbacks_t *callbacks,
     void *callback_context, solaris_stream_t **out);
 
-/* Extended opt-in form; old open has no ALPN offer/requirement. The outer
+/* Extended opt-in form; trust may be NULL only with an explicit auth profile.
+ * The outer
  * dialer.parent_scope is a same-owner, live cleanup fence. TLS retains it
  * through SSL/BIO/inner transport destruction, including rejected opens.
  * Inner carrier options carry the TLS scope as their parent. Custom carriers

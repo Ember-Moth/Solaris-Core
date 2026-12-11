@@ -77,11 +77,28 @@ Edge = trojan, proxy.example.com, 443, password="example-password", tls-server-n
 密码与 SS 密钥文本上限 1024 字节，VLESS encryption 文本上限 16383 字节。
 本节之外的字段（包括拨号器的绑定地址、队列与超时）都不是节点字段，按未知字段拒绝。
 字段诊断的路径为 `Proxy[序号].字段名`，行列号指向出错的 token；同一记录的多个错误一并报告；未知字段的路径为 `Proxy[序号].unknown-field`。
-TLS 根证书由宿主 prepare 的 PEM 参数注入；配置不读取证书、私钥或系统信任，不接受关闭证书验证的开关。
+普通 TLS 的根证书由宿主 prepare 的 PEM 参数注入；配置不读取证书、私钥或系统信任，不接受关闭证书验证的开关。
 协议组合和独立对端范围见 [能力矩阵](COMPATIBILITY.md)。
 
 **Trojan。** UDP 使用 Trojan 自身的 TLS 流内报文格式，不使用原生 UDP、UoT 或 XUDP；每个 datagram 通道可复用同一条 TLS 流发送不同目的报文，支持 IPv4、IPv6 与域名。协议没有认证确认帧：本地打开通道成功不能证明密码正确，错误凭据可能表现为对端提前关闭。
 `SOLARIS_ENABLE_TROJAN=OFF` 或关闭 TLS 会裁掉该模块。
+
+**出站 TLS + REALITY。** 支持 TLS 的共享出站载体（如 VLESS、AnyTLS）见到下列任一 `reality-*` 字段即选择 REALITY。VLESS 不必另填 `tls=true`，但不得填 `tls=false`；AnyTLS 仍不接受 `tls`。
+
+```ini
+[Proxy]
+Edge = vless, proxy.example.com, 443, uuid=00112233-4455-6677-8899-aabbccddeeff, flow=xtls-rprx-vision, tls-server-name=www.example.com, reality-public-key=hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo, reality-short-id=0102030405060708
+```
+
+| 字段 | 校验与缺省 |
+| --- | --- |
+| `tls-server-name` | 必填，伪装站点的 ASCII DNS 名称（最长 253 字节，IDN 使用 A-label），用于 SNI；不接受 IP、通配符或末尾点。实际拨号仍使用节点地址与端口 |
+| `reality-public-key` | 必填，服务端 32 字节 X25519 公钥的无填充 base64url（43 字符） |
+| `reality-short-id` | 0–16 位十六进制字符，必须是偶数位（不分大小写）；不足 8 字节时右补零，省略或 `""` 均为全零 |
+| `reality-key-share` | 缺省 `hybrid+x25519`（先发送 X25519MLKEM768，再发送 X25519，用后者做 REALITY 认证）；`hybrid` 仅发送混合 share，并用其中的 X25519 部分认证；`x25519` 仅用于支持独立 X25519 的服务端，当前固定 Xray 不接受此模式 |
+
+REALITY 仅使用 TLS 1.3，禁用会话恢复，不需要宿主 PEM 信任链。公钥、short ID 或客户端时钟不符合服务端要求时，或对端只返回正常站点证书时，连接失败且不发送代理数据，不回退到普通 TLS，也不实现 spider 抓取。浏览器 ClientHello 指纹与 ML-DSA 证书扩展验证未实现。
+VLESS 可组合 Vision 与 XUDP，AnyTLS 可使用 UoT；UDP 仍须启用 `udp-relay=true`。`SOLARIS_ENABLE_REALITY=OFF` 或关闭 TLS 会裁掉 REALITY；此时配置该字段，或在不支持 TLS 的出站中填写该字段，编译返回 ENOTSUP。
 
 **SS + ShadowTLS v3。** `shadow-tls-*` 字段启用此流插件；`plugin` / `plugin-opts` 不接受，也不启动外部进程。
 

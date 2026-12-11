@@ -98,10 +98,12 @@ static solaris_status_t compile(const solaris_config_view_t *view, const solaris
 {
     static const char *const fields[] = {SOLARIS_PROXY_CONFIG_FIELDS, SOLARIS_PROXY_TLS_FIELDS,
                                          "uuid", "encryption", "flow", "packet-encoding"};
-    solaris_status_t rc = solaris_config_check_fields(view, fields, sizeof(fields) / sizeof(fields[0]), sink);
     vless_config_t *config = solaris_memory_allocate(budget, sizeof(*config));
     if (config == NULL) return SOLARIS_ENOMEM;
     memset(config, 0, sizeof(*config)); *out = config;
+    const solaris_tls_security_module_t *security;
+    solaris_status_t rc = solaris_proxy_tls_config_check_fields(view, fields, sizeof(fields) / sizeof(fields[0]),
+        budget, sink, &security);
     char uuid[37], flow[32], packet[33], encryption[SOLARIS_VLESS_ENCRYPTION_TEXT];
     rc = solaris_config_first(rc, solaris_config_string(view, "uuid", SOLARIS_CONFIG_REQUIRED, uuid, sizeof(uuid), sink));
     if (rc == SOLARIS_OK && !parse_uuid(uuid, config->uuid))
@@ -122,7 +124,8 @@ static solaris_status_t compile(const solaris_config_view_t *view, const solaris
     if (rc == SOLARIS_OK && packet[0] != '\0' && strcmp(packet, "xudp") != 0)
         rc = solaris_config_fail(sink, solaris_config_get(view, "packet-encoding"), "packet-encoding", SOLARIS_ENOTSUP,
                                  "only XUDP packet encoding is implemented");
-    rc = solaris_config_first(rc, solaris_proxy_config_compile(view, sink, SOLARIS_PROXY_TLS_OPTIONAL, &config->proxy));
+    rc = solaris_config_first(rc, solaris_proxy_tls_config_compile(view, sink, SOLARIS_PROXY_TLS_OPTIONAL,
+        security, budget, &config->proxy));
     if (rc == SOLARIS_OK && config->vision && config->encryption.key_count == 0u) {
         if (!config->proxy.tls)
             return solaris_config_fail(sink, solaris_config_get(view, "flow"), "flow", SOLARIS_EINVAL,
@@ -132,9 +135,13 @@ static solaris_status_t compile(const solaris_config_view_t *view, const solaris
     return rc;
 }
 static uint32_t requirements(const void *config)
-{ return ((const vless_config_t *)config)->proxy.tls ? SOLARIS_MODULE_REQUIRES_TRUST : 0u; }
+{ return solaris_proxy_config_requirements(&((const vless_config_t *)config)->proxy); }
 static void free_config(void *state)
-{ solaris_memory_free(state); }
+{
+    vless_config_t *config = state;
+    if (config) solaris_proxy_config_clear(&config->proxy);
+    solaris_memory_free(config);
+}
 static uint64_t now_ns(void *context) { return solaris_executor_now_ns(context); }
 static solaris_status_t create(const void *compiled, const solaris_module_services_t *services,
     void **state, solaris_outbound_t **out, solaris_error_t *error)

@@ -99,6 +99,11 @@ DNS upstream 传输（udp/tcp/tls/https）与 outbound 一样以清单描述符�
 `modules/builtin.json` 的 `stream_plugin` 条目生成静态查找表；支持插件的出站按字段命名空间选择一个模块，插件独立编译自己的字段。未知或已裁剪的命名空间返回 ENOTSUP；通用编译器无插件类型分支。
 `open` 在 owner 上以借用的不可变配置、信任对象和上游 carrier 发起连接，异步使用的数据由子流复制或持有。SS 在 TCP/UoT 的请求编码层与通用上游之间组合插件；原生 UDP 不变。
 
+### TLS 安全模块契约
+
+`src/transport/tls/security.h` 声明 `solaris_tls_security_module_t`，`modules/builtin.json` 的 `tls_security` 条目生成字段到描述符的查找表。支持 TLS 的出站在共享 `proxy_transport` 中选择并离线编译一个安全模块；无模块匹配的未知字段返回 ENOTSUP。
+安全模块提供自己的字段、编译和握手认证回调；每条连接在 owner 上创建并销毁握手状态。成功认证后仍使用原有 TLS stream，不加外层封装，不改变 Vision 的 raw 交接。普通 TLS 继续使用宿主的 PEM 信任与名称校验。
+
 ### 策略组模块契约
 
 `src/contracts/policy/group.h` 定义 5 成员 `solaris_group_module_t`：`name`、`needs`、`compile`、`choose`、`free_config`。

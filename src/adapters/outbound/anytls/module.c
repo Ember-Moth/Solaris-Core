@@ -55,10 +55,12 @@ static solaris_status_t compile(const solaris_config_view_t *view, const solaris
 {
     static const char *const fields[] = {SOLARIS_PROXY_CONFIG_FIELDS, "tls-server-name", "password",
         "idle-session-timeout-ms", "idle-session-check-interval-ms", "min-idle-session"};
-    solaris_status_t rc = solaris_config_check_fields(view, fields, sizeof(fields) / sizeof(fields[0]), sink);
     anytls_config_t *config = solaris_memory_allocate(budget, sizeof(*config));
     if (config == NULL) return SOLARIS_ENOMEM;
     memset(config, 0, sizeof(*config)); *out = config;
+    const solaris_tls_security_module_t *security;
+    solaris_status_t rc = solaris_proxy_tls_config_check_fields(view, fields, sizeof(fields) / sizeof(fields[0]),
+        budget, sink, &security);
     char password[1025];
     rc = solaris_config_first(rc, solaris_config_string(view, "password", SOLARIS_CONFIG_REQUIRED, password, sizeof(password), sink));
     if (rc == SOLARIS_OK) SHA256((const uint8_t *)password, strlen(password), config->password_hash);
@@ -66,12 +68,15 @@ static solaris_status_t compile(const solaris_config_view_t *view, const solaris
     rc = solaris_config_first(rc, solaris_config_uint(view, "idle-session-timeout-ms", 30000u, 1u, 3600000u, &config->idle_ms, sink));
     rc = solaris_config_first(rc, solaris_config_uint(view, "idle-session-check-interval-ms", 30000u, 1u, 3600000u, &config->idle_check_ms, sink));
     rc = solaris_config_first(rc, solaris_config_uint(view, "min-idle-session", 0u, 0u, ANYTLS_SESSION_LIMIT, &config->min_idle, sink));
-    return solaris_config_first(rc, solaris_proxy_config_compile(view, sink, SOLARIS_PROXY_TLS_ALWAYS, &config->proxy));
+    return solaris_config_first(rc, solaris_proxy_tls_config_compile(view, sink, SOLARIS_PROXY_TLS_ALWAYS,
+        security, budget, &config->proxy));
 }
-static uint32_t requirements(const void *config) { (void)config; return SOLARIS_MODULE_REQUIRES_TRUST; }
+static uint32_t requirements(const void *config)
+{ return solaris_proxy_config_requirements(&((const anytls_config_t *)config)->proxy); }
 static void free_config(void *state)
 {
     anytls_config_t *config = state; if (config == NULL) return;
+    solaris_proxy_config_clear(&config->proxy);
     OPENSSL_cleanse(config->password_hash, sizeof(config->password_hash)); solaris_memory_free(config);
 }
 static void pool_closed(void *context)

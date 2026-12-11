@@ -40,7 +40,8 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | 连接追踪与流量 | 接纳/握手/待路由/flow/association 记录、有界历史、公开按 ID/当前集合关闭并等待排空；USER/PROBE 逻辑分桶与独立物理 socket 汇总 | M1-07 / M2-05c / G-LIFE |
 | HTTP(S) 单次测速 | 公开节点/组目标的 HEAD 请求，完整响应头与写入完成才成功；复制输入、显式 HTTPS 信任/身份验证、整体 deadline、取消与完整回收 | M1-07 / M2-05d / G-INTEROP |
 | SS + ShadowTLS v3 | 已接入可裁剪的流插件；严格 TLS 1.3、宿主信任与证书身份校验。固定 sing-box v1.12.12 通过 `.conf` → SDK 验证 SS AEAD/2022 TCP、UoT v2、原生 UDP 旁路及失败无 SS 数据；无旧版本与非严格模式 | M5-02 / G-INTEROP 子项 |
-| REALITY/Restls/JLS/ECH/XHTTP/指纹等额外组合 | 生产出站/配置尚未接入；[五个 TLS 库补丁](TLS_BACKEND.md) 已实现，四种认证握手经独立对端验证；Vision 已在 M1-06d 验证 | M2-03/M5-02 / G-INTEROP |
+| REALITY | 已接入可独立裁剪的共享出站 TLS 安全模块；固定 Xray 验证 VLESS 与 Vision（仅 hybrid share、hybrid 加 X25519）及 XUDP；固定 sing-box v1.12.12 验证 AnyTLS TCP/UoT。错误公钥、short ID、过期时间及伪装站点证书均拒绝，且不发送代理数据；不支持 spider、浏览器指纹及 ML-DSA 验证 | M5-02 / G-INTEROP 子项 |
+| Restls/JLS/ECH/XHTTP/指纹等额外组合 | 生产出站/配置尚未接入；[TLS 库补丁](TLS_BACKEND.md) 的 Restls/JLS 认证握手经独立对端验证 | M2-03/M5-02 / G-INTEROP |
 | Windows/Linux/OpenHarmony | M0 Windows/Linux CI 已通过；本批 Windows MinGW 32/64 位基础库与 C 宿主交叉链接通过，x64 DLL 仅导出 56 个公开 API；本批无 Windows/Linux 原生运行或远端 CI | M0-05/M5-03 / G-BUILD/G-DEVICE |
 | QUIC/Hysteria2/TUIC/DoQ/HTTP3 | 尚未实现 | M6-01 / G-INTEROP |
 | DNS-over-TLS / DNS-over-HTTPS（h2） | 已接入原生 `tls://`、`https://` 上游；独立 Python TLS 与 Go HTTP/2 对端、`.conf` → SDK → 代理流量与安装宿主验证；nghttp2 1.71.0 私有静态依赖，`udp`/`tcp`/`tls`/`https` 各为独立 DNS 传输模块，可分别裁剪（`SOLARIS_ENABLE_DNS_UDP/TCP/DOT/DOH`） | M3-02 / M3-D05 |

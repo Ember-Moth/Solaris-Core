@@ -46,10 +46,12 @@ static solaris_status_t compile(const solaris_config_view_t *view, const solaris
     solaris_budget_t *budget, void **out)
 {
     static const char *const fields[] = {SOLARIS_PROXY_CONFIG_FIELDS, "tls-server-name", "password"};
-    solaris_status_t rc = solaris_config_check_fields(view, fields, sizeof(fields) / sizeof(fields[0]), sink);
     trojan_config_t *config = solaris_memory_allocate(budget, sizeof(*config));
     if (config == NULL) return SOLARIS_ENOMEM;
     memset(config, 0, sizeof(*config)); *out = config;
+    const solaris_tls_security_module_t *security;
+    solaris_status_t rc = solaris_proxy_tls_config_check_fields(view, fields, sizeof(fields) / sizeof(fields[0]),
+        budget, sink, &security);
     char password[1025];
     rc = solaris_config_first(rc, solaris_config_string(view, "password", SOLARIS_CONFIG_REQUIRED, password, sizeof(password), sink));
     if (rc == SOLARIS_OK) {
@@ -63,13 +65,16 @@ static solaris_status_t compile(const solaris_config_view_t *view, const solaris
         OPENSSL_cleanse(digest, sizeof(digest));
     }
     OPENSSL_cleanse(password, sizeof(password));
-    return solaris_config_first(rc, solaris_proxy_config_compile(view, sink, SOLARIS_PROXY_TLS_ALWAYS, &config->proxy));
+    return solaris_config_first(rc, solaris_proxy_tls_config_compile(view, sink, SOLARIS_PROXY_TLS_ALWAYS,
+        security, budget, &config->proxy));
 }
-static uint32_t requirements(const void *config) { (void)config; return SOLARIS_MODULE_REQUIRES_TRUST; }
+static uint32_t requirements(const void *config)
+{ return solaris_proxy_config_requirements(&((const trojan_config_t *)config)->proxy); }
 static void free_config(void *state)
 {
     trojan_config_t *config = state;
     if (config == NULL) return;
+    solaris_proxy_config_clear(&config->proxy);
     OPENSSL_cleanse(config->auth, sizeof(config->auth)); solaris_memory_free(config);
 }
 static solaris_status_t create(const void *compiled, const solaris_module_services_t *services,

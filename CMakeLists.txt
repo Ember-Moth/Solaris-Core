@@ -809,21 +809,39 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
             set_tests_properties(trojan_config_contract PROPERTIES TIMEOUT 30 LABELS "cfg;M5-01;trojan")
         endif()
     endif()
+    if(SOLARIS_ENABLE_DIRECT AND SOLARIS_ENABLE_BLOCK AND
+       ("vless" IN_LIST solaris_enabled_modules OR "anytls" IN_LIST solaris_enabled_modules OR "socks5" IN_LIST solaris_enabled_modules))
+        add_executable(solaris_reality_config_tests tests/sdk/reality_config.c)
+        solaris_configure_target(solaris_reality_config_tests)
+        target_link_libraries(solaris_reality_config_tests PRIVATE Solaris::core)
+        if("tls" IN_LIST solaris_enabled_modules AND "reality" IN_LIST solaris_enabled_modules)
+            set(solaris_reality_config_mode enabled)
+        else()
+            set(solaris_reality_config_mode trimmed)
+        endif()
+        foreach(protocol vless anytls socks5)
+            if(protocol IN_LIST solaris_enabled_modules)
+                add_test(NAME reality_config_${protocol}_contract COMMAND solaris_reality_config_tests
+                    ${protocol} ${solaris_reality_config_mode})
+                set_tests_properties(reality_config_${protocol}_contract PROPERTIES TIMEOUT 30 LABELS "cfg;M5-02;reality")
+            endif()
+        endforeach()
+    endif()
     if("vless" IN_LIST solaris_enabled_modules OR "shadowsocks" IN_LIST solaris_enabled_modules OR
        "anytls" IN_LIST solaris_enabled_modules OR "socks5" IN_LIST solaris_enabled_modules OR
        ("trojan" IN_LIST solaris_enabled_modules AND TARGET solaris_runtime_proxy_tests AND SOLARIS_ENABLE_PROXY_INBOUND))
         string(JSON solaris_peer_version GET "${solaris_dependency_lock}" reference_sing_box version)
-        set(SOLARIS_REFERENCE_PEER "" CACHE FILEPATH "Existing pinned sing-box test peer; empty builds the pinned source")
+        set(SOLARIS_REFERENCE_PEER "" CACHE FILEPATH "Existing pinned sing-box test peer (with_utls for REALITY); empty builds the pinned source")
         if(NOT SOLARIS_REFERENCE_PEER)
             find_program(GO_EXECUTABLE go REQUIRED)
             set(solaris_peer "${PROJECT_BINARY_DIR}/reference-tools/sing-box${CMAKE_EXECUTABLE_SUFFIX}")
             add_custom_command(OUTPUT "${solaris_peer}"
                 COMMAND "${CMAKE_COMMAND}" -E make_directory "${PROJECT_BINARY_DIR}/reference-tools"
                 COMMAND "${CMAKE_COMMAND}" -E env "GOBIN=${PROJECT_BINARY_DIR}/reference-tools"
-                    "${GO_EXECUTABLE}" install -trimpath
+                    "${GO_EXECUTABLE}" install -trimpath -tags=with_utls
                     "-ldflags=-X github.com/sagernet/sing-box/constant.Version=${solaris_peer_version}"
                     "github.com/sagernet/sing-box/cmd/sing-box@${solaris_peer_version}"
-                DEPENDS "${PROJECT_SOURCE_DIR}/dependencies/lock.json" VERBATIM)
+                DEPENDS "${PROJECT_SOURCE_DIR}/dependencies/lock.json" "${PROJECT_SOURCE_DIR}/CMakeLists.txt" VERBATIM)
             add_custom_target(solaris_reference_peer ALL DEPENDS "${solaris_peer}")
         else()
             set(solaris_peer "${SOLARIS_REFERENCE_PEER}")
@@ -1032,6 +1050,30 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
                     --peer "${solaris_peer}" --version "${solaris_peer_version}")
                 set_tests_properties(runtime_shadow_tls_contract PROPERTIES TIMEOUT 120 LABELS "interop;M5-02;shadow-tls")
             endif()
+        endif()
+    endif()
+    if(TARGET solaris_runtime_proxy_tests AND SOLARIS_ENABLE_DIRECT AND SOLARIS_ENABLE_BLOCK AND
+       SOLARIS_ENABLE_PROXY_INBOUND AND "tls" IN_LIST solaris_enabled_modules AND "reality" IN_LIST solaris_enabled_modules)
+        if("vless" IN_LIST solaris_enabled_modules)
+            add_test(NAME runtime_vless_reality_contract COMMAND "${Python3_EXECUTABLE}"
+                "${PROJECT_SOURCE_DIR}/tests/support/config/runtime_reality.py" "$<TARGET_FILE:solaris_runtime_proxy_tests>"
+                --protocol vless --peer "${solaris_xray_peer}" --version "${solaris_xray_version}"
+                --camouflage "${solaris_tls_profiles_peer}")
+            set_tests_properties(runtime_vless_reality_contract PROPERTIES TIMEOUT 90 LABELS "interop;M5-02;reality")
+        endif()
+        if("anytls" IN_LIST solaris_enabled_modules)
+            add_test(NAME runtime_anytls_reality_contract COMMAND "${Python3_EXECUTABLE}"
+                "${PROJECT_SOURCE_DIR}/tests/support/config/runtime_reality.py" "$<TARGET_FILE:solaris_runtime_proxy_tests>"
+                --protocol anytls --peer "${solaris_peer}" --version "${solaris_peer_version}"
+                --camouflage "${solaris_tls_profiles_peer}")
+            set_tests_properties(runtime_anytls_reality_contract PROPERTIES TIMEOUT 90 LABELS "interop;M5-02;reality")
+        endif()
+        if("trojan" IN_LIST solaris_enabled_modules)
+            add_test(NAME runtime_trojan_reality_contract COMMAND "${Python3_EXECUTABLE}"
+                "${PROJECT_SOURCE_DIR}/tests/support/config/runtime_reality.py" "$<TARGET_FILE:solaris_runtime_proxy_tests>"
+                --protocol trojan --peer "${solaris_peer}" --version "${solaris_peer_version}"
+                --camouflage "${solaris_tls_profiles_peer}")
+            set_tests_properties(runtime_trojan_reality_contract PROPERTIES TIMEOUT 90 LABELS "interop;M5-02;reality;trojan")
         endif()
     endif()
     if(TARGET solaris_runtime_proxy_tests AND "proxy_inbound" IN_LIST solaris_enabled_modules AND
