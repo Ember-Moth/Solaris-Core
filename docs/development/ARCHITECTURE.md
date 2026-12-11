@@ -70,6 +70,7 @@ flowchart TD
 | `inbound` | 管理入口，向 dispatcher 交付连接/报文与 metadata |
 | `dialer` | 物理网络或经其他 outbound 拨号，统一 DNS、protect、网络绑定和 deadline |
 | `transport` | 提供模块允许的 TCP/TLS/WS/gRPC/XHTTP 等载体 |
+| `stream plugin` | 包装上游 stream factory，离线编译插件专属字段，不改变出站协议或原生 UDP |
 | `session` | 管理多个子流共享的连接、keepalive、故障传播和退休 |
 | `module descriptor` | 公开协议名与记录形态、离线配置编译与释放、宿主输入需求、实例工厂、依赖与能力声明 |
 
@@ -86,6 +87,12 @@ DNS upstream 传输（udp/tcp/tls/https）与 outbound 一样以清单描述符�
 - 核心根据 `transports` 管理物理 TCP、UDP 或同端口 TCP+UDP 的 slot、owner、绑定覆盖、通配冲突、端口复用及失败回滚。`create` 在 owner 上接收窄 services（scope、路由、认证、观测与 resolver 等），不接收 manager，也不创建这些物理监听 socket。
 - 实例 ops 仅处理已接纳 stream、datagram、`retire` 和 `close`。核心从当前 publication 捕获 admission lease（UDP 同时保活物理回复端点）；模块可保留 lease 供旧流排空。`retire` 禁止新接纳、保留已有工作，`close` 取消并排空，owner scope 是最终析构屏障。
 - `transports = 0` 的入站（如 TUN）持有独立的 owner scope，不分配 socket slot。prepare 按 listener ID 注入宿主 packet attachment；模块从当前 publication 捕获不可变的 admission，和 socket 入站共用异步 route job。物理包源与配置代际分离，规则或控制视图变化不会替换相同的包源。DNS wire handler 接受两类入站的 TCP stream/UDP 请求，并使用其 admission 持有的 DNS binding 与 view。
+
+### 流插件模块契约
+
+`src/contracts/io/plugin.h` 定义 5 成员 `solaris_stream_plugin_module_t`：`name`、`requirements`、`compile`、`open`、`free_config`。
+`modules/builtin.json` 的 `stream_plugin` 条目生成静态查找表；支持插件的出站按字段命名空间选择一个模块，插件独立编译自己的字段。未知或已裁剪的命名空间返回 ENOTSUP；通用编译器无插件类型分支。
+`open` 在 owner 上以借用的不可变配置、信任对象和上游 carrier 发起连接，异步使用的数据由子流复制或持有。SS 在 TCP/UoT 的请求编码层与通用上游之间组合插件；原生 UDP 不变。
 
 ### 策略组模块契约
 

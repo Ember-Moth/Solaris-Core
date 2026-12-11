@@ -22,7 +22,7 @@ math(EXPR solaris_module_last "${solaris_module_count} - 1")
 set(solaris_module_names)
 set(solaris_enabled_modules)
 set(solaris_descriptor_symbols)
-set(solaris_registry_declarations "#include \"contracts/module/module.h\"\n#include \"contracts/dns/transport.h\"\n#include \"contracts/policy/rule.h\"\n#include \"contracts/inbound/module.h\"\n#include \"contracts/policy/group.h\"\n#include <string.h>\n")
+set(solaris_registry_declarations "#include \"contracts/module/module.h\"\n#include \"contracts/dns/transport.h\"\n#include \"contracts/policy/rule.h\"\n#include \"contracts/inbound/module.h\"\n#include \"contracts/policy/group.h\"\n#include \"contracts/io/plugin.h\"\n#include <string.h>\n")
 set(solaris_dns_transport_symbols)
 set(solaris_dns_transport_entries "")
 set(solaris_rule_descriptor_symbols)
@@ -31,6 +31,8 @@ set(solaris_inbound_descriptor_symbols)
 set(solaris_inbound_descriptor_entries "")
 set(solaris_group_descriptor_symbols)
 set(solaris_group_descriptor_entries "")
+set(solaris_stream_plugin_symbols)
+set(solaris_stream_plugin_entries "")
 set(solaris_registry_entries "")
 set(solaris_module_defines "#ifndef SOLARIS_BUILTIN_MODULES_H\n#define SOLARIS_BUILTIN_MODULES_H\n")
 foreach(index RANGE 0 ${solaris_module_last})
@@ -120,6 +122,15 @@ foreach(index RANGE 0 ${solaris_module_last})
             string(APPEND solaris_inbound_descriptor_entries "    &${inbound_symbol},\n")
         endforeach()
     endif()
+    string(JSON stream_plugin ERROR_VARIABLE no_stream_plugin GET "${solaris_manifest}" modules ${index} stream_plugin)
+    if(NOT no_stream_plugin)
+        if(NOT stream_plugin MATCHES "^solaris_stream_plugin_[a-z0-9_]+$" OR stream_plugin IN_LIST solaris_stream_plugin_symbols)
+            message(FATAL_ERROR "Invalid or duplicate stream plugin: ${stream_plugin}")
+        endif()
+        list(APPEND solaris_stream_plugin_symbols "${stream_plugin}")
+        string(APPEND solaris_registry_declarations "extern const solaris_stream_plugin_module_t ${stream_plugin};\n")
+        string(APPEND solaris_stream_plugin_entries "    &${stream_plugin},\n")
+    endif()
     string(JSON group_descriptors_val ERROR_VARIABLE no_group_descriptors GET "${solaris_manifest}" modules ${index} group_descriptors)
     if(NOT no_group_descriptors)
         solaris_json_array(group_symbols modules ${index} group_descriptors)
@@ -190,6 +201,24 @@ file(WRITE "${PROJECT_BINARY_DIR}/generated/solaris_builtin_modules.c"
     "${solaris_registry_declarations}\nstatic const solaris_outbound_module_t *const modules[] = {\n${solaris_registry_entries}    NULL\n};\n\nsolaris_status_t solaris_builtin_registry_create(solaris_budget_t *budget, solaris_registry_t **out, solaris_error_t *error)\n{\n    return solaris_registry_create(modules, sizeof(modules) / sizeof(modules[0]) - 1u, budget, out, error);\n}\n\nstatic const solaris_dns_transport_module_t *const dns_transports[] = {\n${solaris_dns_transport_entries}    NULL\n};\n\nconst solaris_dns_transport_module_t *solaris_dns_transport_find(const char *scheme, size_t length)\n{\n    for (size_t i = 0; scheme && dns_transports[i]; ++i)\n        if (strlen(dns_transports[i]->scheme) == length && !memcmp(dns_transports[i]->scheme, scheme, length))\n            return dns_transports[i];\n    return NULL;\n}\n\nstatic const solaris_rule_module_t *const rule_modules[] = {\n${solaris_rule_descriptor_entries}    NULL\n};\n\nconst solaris_rule_module_t *solaris_rule_module_find(const char *name, size_t length)\n{\n    for (size_t i = 0; name && rule_modules[i]; ++i)\n        if (strlen(rule_modules[i]->name) == length && !memcmp(rule_modules[i]->name, name, length))\n            return rule_modules[i];\n    return NULL;\n}\n\nsize_t solaris_rule_module_count(void)\n{\n    return sizeof(rule_modules) / sizeof(rule_modules[0]) - 1u;\n}\n\nconst solaris_rule_module_t *solaris_rule_module_at(size_t index)\n{\n    return index < solaris_rule_module_count() ? rule_modules[index] : NULL;\n}\n\nstatic const solaris_inbound_module_t *const inbound_modules[] = {\n${solaris_inbound_descriptor_entries}    NULL\n};\n\nconst solaris_inbound_module_t *solaris_inbound_module_find(const char *name)\n{\n    for (size_t i = 0; name && inbound_modules[i]; ++i)\n        if (!strcmp(inbound_modules[i]->name, name))\n            return inbound_modules[i];\n    return NULL;\n}\n")
 file(APPEND "${PROJECT_BINARY_DIR}/generated/solaris_builtin_modules.c"
     "\nstatic const solaris_group_module_t *const group_modules[] = {\n${solaris_group_descriptor_entries}    NULL\n};\n\nconst solaris_group_module_t *solaris_group_module_find(const char *name)\n{\n    for (size_t i = 0; name && group_modules[i]; ++i)\n        if (!strcmp(group_modules[i]->name, name))\n            return group_modules[i];\n    return NULL;\n}\n\nconst solaris_group_module_t *solaris_group_module_manual(void)\n{\n    for (size_t i = 0; group_modules[i]; ++i)\n        if (group_modules[i]->needs & SOLARIS_GROUP_MANUAL)\n            return group_modules[i];\n    return NULL;\n}\n")
+file(APPEND "${PROJECT_BINARY_DIR}/generated/solaris_builtin_modules.c"
+    "\nstatic const solaris_stream_plugin_module_t *const stream_plugins[] = {\n${solaris_stream_plugin_entries}    NULL\n};\n")
+file(APPEND "${PROJECT_BINARY_DIR}/generated/solaris_builtin_modules.c" [=[
+
+const solaris_stream_plugin_module_t *solaris_stream_plugin_find(const char *field)
+{
+    const solaris_stream_plugin_module_t *match = NULL;
+    size_t longest = 0;
+    for (size_t i = 0; field && stream_plugins[i]; ++i) {
+        size_t length = strlen(stream_plugins[i]->name);
+        if (length > longest && !strncmp(stream_plugins[i]->name, field, length) && field[length] == '-') {
+            match = stream_plugins[i];
+            longest = length;
+        }
+    }
+    return match;
+}
+]=])
 list(APPEND SOLARIS_SOURCES "${PROJECT_BINARY_DIR}/generated/solaris_builtin_modules.c")
 file(WRITE "${PROJECT_BINARY_DIR}/generated/solaris.map" "${solaris_elf_exports}")
 file(WRITE "${PROJECT_BINARY_DIR}/generated/solaris.exports" "${solaris_apple_exports}")

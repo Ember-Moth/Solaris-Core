@@ -192,6 +192,15 @@
       ]
     },
     {
+      "name": "plugin_shadow_tls",
+      "option": "SOLARIS_ENABLE_PLUGIN_SHADOW_TLS",
+      "stream_plugin": "solaris_stream_plugin_shadow_tls",
+      "sources": ["src/transport/plugins/shadow_tls.c"],
+      "dependencies": [],
+      "requires": ["tls", "stream_filter"],
+      "prune_without": ["tls"]
+    },
+    {
       "name": "dns_dot",
       "option": "SOLARIS_ENABLE_DNS_DOT",
       "dns_transport": "solaris_dns_tls_transport",
@@ -269,13 +278,11 @@
         "src/config/outbound/proxy.c"
       ],
       "dependencies": [],
-      "requires": [
-        "registry",
-        "tls"
-      ]
+      "requires": ["registry", "io", "runtime"]
     },
     {
       "name": "vless",
+      "prune_without": ["tls"],
       "option": "SOLARIS_ENABLE_VLESS",
       "descriptor": "solaris_vless_module",
       "sources": [
@@ -339,7 +346,8 @@
       "name": "registry",
       "sources": [
         "src/core/module/registry.c",
-        "src/config/view/view.c"
+        "src/config/view/view.c",
+        "src/config/view/plugin.c"
       ],
       "dependencies": []
     },
@@ -384,6 +392,7 @@
     },
     {
       "name": "anytls",
+      "prune_without": ["tls"],
       "option": "SOLARIS_ENABLE_ANYTLS",
       "descriptor": "solaris_anytls_module",
       "sources": [

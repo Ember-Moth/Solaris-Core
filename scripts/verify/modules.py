@@ -28,6 +28,8 @@ def main():
         symbols.extend(module.get("rule_descriptors", []))
         symbols.extend(module.get("inbound_descriptors", []))
         symbols.extend(module.get("group_descriptors", []))
+        if module.get("stream_plugin") is not None:
+            symbols.append(module["stream_plugin"])
         for symbol in symbols:
             if (symbol in defined) != expected:
                 raise SystemExit(f"{symbol}: expected {'present' if expected else 'absent'} in {args.library}")

@@ -17,7 +17,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | VLESS encryption | 已接入 `mlkem768x25519plus`，native/xorpub/random、1-RTT/0-RTT、X25519/ML-KEM 密钥及 relay 链；固定 Xray 的 TCP/XUDP/association 与独立 crypto fixture 本机通过 | M1-06c / G-INTEROP |
 | VLESS `xtls-rprx-vision` | 已接入 padding、内层 TLS 1.3 识别和双向 raw 切换；固定 Xray 的 TLS 1.3、三种 encryption 外观及 encryption-over-TLS 组合通过；基础 flow 拒绝 UDP 443，后缀 `-udp443` 放行 | M1-06d / G-INTEROP |
 | VLESS XUDP | Single XUDP 已接入 plain/TLS、共享 datagram backend 与 association；固定 sing-box/Xray 和独立线格式对端已验证；已实现稳定 GlobalID 的跨连接恢复，固定 Xray 验证 UDP 映射连续；不重放数据报 | M1-06e / G-UDP U06/G-INTEROP |
-| SS AEAD/2022 TCP/native UDP | 三种 AEAD、两种 2022 AES 与 2022 ChaCha 已接入；AES EIH/多用户最多 8 层身份链，独立对端验证；插件仅预留中立注入接口，无插件实现 | M1-06f / G-INTEROP 子项 |
+| SS AEAD/2022 TCP/native UDP | 三种 AEAD、两种 2022 AES 与 2022 ChaCha 已接入；AES EIH/多用户最多 8 层身份链，独立对端验证 | M1-06f / G-INTEROP 子项 |
 | SS UoT | 原生 `udp-over-tcp=true` 使用共享 UoT v2，并要求显式 `udp-over-tcp-version=2`；六种 cipher 的内部和 `.conf` → SDK 路径已互通，无 v1/connect 模式 | M1-06g / M2-01 / G-UDP U06 |
 | AnyTLS/session/UoT | AnyTLS v1/v2 协商、TLS、padding 更新、session 空闲策略与共享 UoT 已接入；本机双 worker/双栈/域名互通；协议无半关闭 | M1-06g/h / G-INTEROP |
 | SOCKS5 outbound 扩展试验 | 已实现 CONNECT/UDP ASSOCIATE、无认证或用户名密码、双栈/domain、控制连接生命周期、select/测速/观测；无 BIND、UDP 分片或 TLS 配置入口 | M1-08 / G-MODULE/G-INTEROP |
@@ -36,7 +36,8 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | 策略组与主动健康检查 | 原生 `select`、`url-test`、`fallback`、`load-balance` 独立模块；DAG 嵌套、时延滞回、故障切换、rendezvous hashing/源地址粘滞/每 worker 轮转；单一去重健康服务与公开 `check_now`、网络失效、健康/选择快照。已接纳 TCP/UDP plan 固定；不提供被动失败判定、TTL 粘滞表或选择持久化 | M4-02 / G-CONFIG/G-RELOAD/G-INTEROP |
 | 连接追踪与流量 | 接纳/握手/待路由/flow/association 记录、有界历史、公开按 ID/当前集合关闭并等待排空；USER/PROBE 逻辑分桶与独立物理 socket 汇总 | M1-07 / M2-05c / G-LIFE |
 | HTTP(S) 单次测速 | 公开节点/组目标的 HEAD 请求，完整响应头与写入完成才成功；复制输入、显式 HTTPS 信任/身份验证、整体 deadline、取消与完整回收 | M1-07 / M2-05d / G-INTEROP |
-| REALITY/ShadowTLS/Restls/JLS/ECH/XHTTP/指纹等额外组合 | 生产出站/配置尚未接入；[五个 TLS 库补丁](TLS_BACKEND.md) 已实现，四种认证握手经独立对端验证；Vision 已在 M1-06d 验证 | M2-03/M5-02 / G-INTEROP |
+| SS + ShadowTLS v3 | 已接入可裁剪的流插件；严格 TLS 1.3、宿主信任与证书身份校验。固定 sing-box v1.12.12 通过 `.conf` → SDK 验证 SS AEAD/2022 TCP、UoT v2、原生 UDP 旁路及失败无 SS 数据；无旧版本与非严格模式 | M5-02 / G-INTEROP 子项 |
+| REALITY/Restls/JLS/ECH/XHTTP/指纹等额外组合 | 生产出站/配置尚未接入；[五个 TLS 库补丁](TLS_BACKEND.md) 已实现，四种认证握手经独立对端验证；Vision 已在 M1-06d 验证 | M2-03/M5-02 / G-INTEROP |
 | Windows/Linux/OpenHarmony | M0 Windows/Linux CI 已通过；本批 Windows MinGW 32/64 位基础库与 C 宿主交叉链接通过，x64 DLL 仅导出 56 个公开 API；本批无 Windows/Linux 原生运行或远端 CI | M0-05/M5-03 / G-BUILD/G-DEVICE |
 | QUIC/Hysteria2/TUIC/DoQ/HTTP3 | 尚未实现 | M6-01 / G-INTEROP |
 | DNS-over-TLS / DNS-over-HTTPS（h2） | 已接入原生 `tls://`、`https://` 上游；独立 Python TLS 与 Go HTTP/2 对端、`.conf` → SDK → 代理流量与安装宿主验证；nghttp2 1.71.0 私有静态依赖，`udp`/`tcp`/`tls`/`https` 各为独立 DNS 传输模块，可分别裁剪（`SOLARIS_ENABLE_DNS_UDP/TCP/DOT/DOH`） | M3-02 / M3-D05 |

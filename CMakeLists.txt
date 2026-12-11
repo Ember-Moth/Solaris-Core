@@ -744,6 +744,17 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
             "$<TARGET_FILE:ssl>" "$<TARGET_FILE:crypto>")
         set_tests_properties(crypto_symbols PROPERTIES TIMEOUT 60)
     endif()
+    if(SOLARIS_ENABLE_DIRECT AND SOLARIS_ENABLE_BLOCK AND "shadowsocks" IN_LIST solaris_enabled_modules)
+        add_executable(solaris_shadow_tls_config_tests tests/sdk/shadow_tls_config.c)
+        solaris_configure_target(solaris_shadow_tls_config_tests)
+        target_link_libraries(solaris_shadow_tls_config_tests PRIVATE Solaris::core)
+        if("plugin_shadow_tls" IN_LIST solaris_enabled_modules)
+            add_test(NAME shadow_tls_config_contract COMMAND solaris_shadow_tls_config_tests enabled)
+        else()
+            add_test(NAME shadow_tls_config_contract COMMAND solaris_shadow_tls_config_tests trimmed)
+        endif()
+        set_tests_properties(shadow_tls_config_contract PROPERTIES TIMEOUT 30 LABELS "cfg;M5-02;shadow-tls")
+    endif()
     if("vless" IN_LIST solaris_enabled_modules OR "shadowsocks" IN_LIST solaris_enabled_modules OR "anytls" IN_LIST solaris_enabled_modules OR "socks5" IN_LIST solaris_enabled_modules)
         string(JSON solaris_peer_version GET "${solaris_dependency_lock}" reference_sing_box version)
         set(SOLARIS_REFERENCE_PEER "" CACHE FILEPATH "Existing pinned sing-box test peer; empty builds the pinned source")
@@ -762,7 +773,7 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
             set(solaris_peer "${SOLARIS_REFERENCE_PEER}")
         endif()
         if(TARGET solaris_runtime_proxy_tests AND SOLARIS_ENABLE_PROXY_INBOUND AND SOLARIS_ENABLE_VLESS AND
-           SOLARIS_ENABLE_SHADOWSOCKS AND SOLARIS_ENABLE_ANYTLS AND SOLARIS_ENABLE_SOCKS5)
+           SOLARIS_ENABLE_SHADOWSOCKS AND SOLARIS_ENABLE_ANYTLS AND SOLARIS_ENABLE_SOCKS5 AND SOLARIS_ENABLE_TLS)
             add_test(NAME runtime_protocol_contract COMMAND "${Python3_EXECUTABLE}"
                 "${PROJECT_SOURCE_DIR}/tests/support/config/runtime_protocol.py"
                 "$<TARGET_FILE:solaris_runtime_proxy_tests>"
@@ -937,6 +948,14 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
                 --peer "${solaris_peer}" --version "${solaris_peer_version}"
                 --association-client "$<TARGET_FILE:solaris_proxy_association_tests>")
             set_tests_properties(shadowsocks_interop_contract PROPERTIES TIMEOUT 120)
+            if(TARGET solaris_runtime_proxy_tests AND SOLARIS_ENABLE_DIRECT AND SOLARIS_ENABLE_BLOCK AND
+               SOLARIS_ENABLE_PROXY_INBOUND AND "tls" IN_LIST solaris_enabled_modules AND
+               "plugin_shadow_tls" IN_LIST solaris_enabled_modules)
+                add_test(NAME runtime_shadow_tls_contract COMMAND "${Python3_EXECUTABLE}"
+                    "${PROJECT_SOURCE_DIR}/tests/support/config/runtime_shadow_tls.py" "$<TARGET_FILE:solaris_runtime_proxy_tests>"
+                    --peer "${solaris_peer}" --version "${solaris_peer_version}")
+                set_tests_properties(runtime_shadow_tls_contract PROPERTIES TIMEOUT 120 LABELS "interop;M5-02;shadow-tls")
+            endif()
         endif()
     endif()
     if(TARGET solaris_runtime_proxy_tests AND SOLARIS_ENABLE_PROXY_INBOUND AND SOLARIS_ENABLE_VLESS AND

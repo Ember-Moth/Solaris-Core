@@ -2,39 +2,39 @@
 #define SOLARIS_STREAM_PLUGIN_H
 
 #include "contracts/io/carrier.h"
+#include "contracts/module/config.h"
 
-/* Optional internal host injection point, not a plugin implementation or an
- * external-process launcher. Names/options are opaque to the common layer. */
-typedef struct solaris_stream_plugin_request {
+struct solaris_tls_context;
+
+/* name reserves the <name>-... field namespace in a participating outbound.
+ * compile sees only those fields (full names) and runs offline. free_config
+ * receives NULL or partial results too. requirements uses the outbound
+ * SOLARIS_MODULE_REQUIRES_* bits. */
+typedef struct solaris_stream_plugin_module {
     const char *name;
-    const char *options;
-    solaris_executor_t *owner;
-    solaris_scope_t *scope;
-    solaris_address_t server;
-    solaris_stream_factory_t upstream;
-} solaris_stream_plugin_request_t;
+    uint32_t requirements;
+    solaris_status_t (*compile)(const solaris_config_view_t *view, const solaris_config_sink_t *sink,
+        solaris_budget_t *budget, void **out);
+    /* Owner-only carrier open. Compiled config, upstream and trust are
+     * borrowed for this call; retain/copy anything used asynchronously. */
+    solaris_status_t (*open)(const void *config, struct solaris_tls_context *trust,
+        const solaris_stream_factory_t *upstream, solaris_executor_t *owner,
+        const solaris_dialer_options_t *options, const solaris_address_t *peer,
+        const solaris_stream_callbacks_t *callbacks, void *context, solaris_stream_t **out);
+    void (*free_config)(void *config);
+} solaris_stream_plugin_module_t;
 
-typedef struct solaris_stream_plugin_binding {
-    solaris_stream_factory_t carrier;
-    void *state;
-    void (*retire)(void *state);
-    void (*destroy)(void *state);
-} solaris_stream_plugin_binding_t;
+typedef struct solaris_stream_plugin_config {
+    const solaris_stream_plugin_module_t *module;
+    void *payload;
+} solaris_stream_plugin_config_t;
 
-typedef struct solaris_stream_plugin_provider {
-    void *context;
-    /* Called on owner without I/O or process launch. Copies any borrowed
-     * request data it needs. Unknown name/options return ENOTSUP; a successful
-     * binding supplies all callbacks, including carrier.open. Null upstream
-     * means the physical dialer via solaris_carrier_open.
-     *
-     * Provider/context outlive all dependent instances. The binding retains
-     * request.scope for its asynchronous resources and dependent channels;
-     * retire closes admission and starts draining, destroy runs after those
-     * references drain. Failed create cleans all of its partial resources and
-     * leaves out zeroed. No plugin may silently bypass an unsupported mode. */
-    solaris_status_t (*create)(void *context, const solaris_stream_plugin_request_t *request,
-        solaris_stream_plugin_binding_t *out, solaris_error_t *error);
-} solaris_stream_plugin_provider_t;
+const solaris_stream_plugin_module_t *solaris_stream_plugin_find(const char *field);
+/* Validate outbound field names and optionally compile one plugin namespace.
+ * The outbound still parses its own fields. On failure the caller releases the
+ * partial payload when freeing its own compiled configuration. */
+solaris_status_t solaris_stream_plugin_compile(const solaris_config_view_t *view,
+    const char *const *fields, size_t count, solaris_budget_t *budget,
+    solaris_stream_plugin_config_t *out, const solaris_config_sink_t *sink);
 
 #endif

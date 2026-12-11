@@ -34,10 +34,11 @@ struct environment {
     solaris_runtime_services_t services;
     solaris_test_event_t started, pending, cancelled, complete;
     solaris_deferred_t late, resume;
+    solaris_scope_t parent, *rejected_scope;
     mock_stream_t mock;
     atomic_uint closed;
     atomic_uint_fast64_t clock;
-    int mode, fail_at, fail_count, initial_failure;
+    int mode, fail_at, fail_count, initial_failure, rejected_drained, parent_drained;
     unsigned int opens, successes, data, writes, completions;
     unsigned int codec_read, codec_write, carrier_read, carrier_write, barrier_done;
     solaris_status_t open_status, close_status, submit_status;
@@ -209,11 +210,30 @@ static solaris_status_t mock_write_raw(void *state, solaris_io_done_fn done, voi
 }
 static const solaris_stream_raw_ops_t mock_raw_ops = {mock_raw_capabilities, mock_read_raw, mock_write_raw};
 static const solaris_stream_ops_t mock_ops = {mock_write, mock_shutdown, mock_read, mock_close, mock_snapshot, &mock_raw_ops};
+static void rejected(void *context)
+{
+    environment_t *env = context;
+    CHECK(!env->parent_drained);
+    env->rejected_drained = 1;
+    solaris_scope_release(env->rejected_scope);
+}
+static void parent_done(void *context)
+{
+    environment_t *env = context;
+    CHECK(env->rejected_drained);
+    env->parent_drained = 1;
+}
 static solaris_status_t mock_open(void *context, solaris_executor_t *owner, const solaris_dialer_options_t *options,
     const solaris_address_t *peer, const solaris_stream_callbacks_t *callbacks, void *user, solaris_stream_t **out)
 {
-    (void)options; (void)peer; environment_t *env = context; *out = NULL;
-    if (env->mode == REJECT) return SOLARIS_EACCESS;
+    (void)peer; environment_t *env = context; *out = NULL;
+    if (env->mode == REJECT) {
+        CHECK(options->parent_scope && options->parent_scope != &env->parent);
+        env->rejected_scope = options->parent_scope;
+        solaris_scope_retain(env->rejected_scope);
+        queue(env, &env->late, rejected, env);
+        return SOLARIS_EACCESS;
+    }
     mock_stream_t *mock = &env->mock; mock->env = env; mock->stream = (solaris_stream_t){&mock_ops, mock, owner};
     mock->callbacks = *callbacks; mock->context = user; mock->reading = 1; *out = &mock->stream;
     queue(env, &mock->opened, mock_opened, mock); return SOLARIS_OK;
@@ -272,10 +292,19 @@ static void start(void *context, solaris_status_t status)
     solaris_stream_factory_t factory = {.context = env, .open = mock_open};
     solaris_dialer_options_t options = {.pending_byte_limit = 4u, .pending_request_limit = 1u, .open_timeout_ms = 10u};
     if (env->mode == RAW_OWN) { options.pending_byte_limit = 8u; options.pending_request_limit = 2u; }
+    if (env->mode == REJECT) {
+        CHECK(solaris_scope_init(&env->parent, env->owner, NULL, parent_done, env) == SOLARIS_OK);
+        options.parent_scope = &env->parent;
+    }
     solaris_address_t peer; CHECK(solaris_address_parse("127.0.0.1", 123u, &peer) == SOLARIS_OK);
     env->fail_at = env->initial_failure; env->fail_count = 0;
     env->submit_status = solaris_filter_open(env->owner, &factory, &options, &peer,
         carrier_raw_mode(env->mode) ? &carrier_codec : &codec, env, &callbacks, env, &env->channel);
+    if (env->mode == REJECT) {
+        CHECK(env->submit_status == SOLARIS_EACCESS);
+        solaris_scope_cancel(&env->parent);
+        CHECK(!env->parent.finishing);
+    }
     if (env->submit_status != SOLARIS_OK) { CHECK(env->channel == NULL); solaris_test_event_signal(&env->complete); }
     else if (env->mode == PAUSED) CHECK(solaris_stream_set_reading(env->channel, 0) == SOLARIS_OK);
     else if (env->mode == ALLOCATE) CHECK(solaris_stream_close(env->channel) == SOLARIS_OK);
@@ -340,6 +369,7 @@ static void run(int mode, int failure)
         if (mode == RAW_OWN) CHECK(env.codec_read == 1u && env.codec_write == 1u && env.barrier_done == 1u);
         if (mode == RAW_CARRIER || mode == RAW_CANCEL || mode == RAW_STOP) CHECK(env.carrier_read == 1u && env.carrier_write == 1u);
     } else CHECK(env.opens == 0u && atomic_load(&env.closed) == 0u && (mode == REJECT || mode == ALLOCATE));
+    if (mode == REJECT) CHECK(env.parent_drained);
     CHECK(solaris_budget_used(env.budget) == 0u); solaris_budget_release(env.budget);
     solaris_test_event_destroy(&env.started); solaris_test_event_destroy(&env.pending);
     solaris_test_event_destroy(&env.cancelled); solaris_test_event_destroy(&env.complete);

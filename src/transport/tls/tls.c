@@ -79,6 +79,7 @@ typedef struct tls_stream {
     solaris_deadline_t *deadline;
     uint64_t open_deadline_ns;
     solaris_tls_context_t *trust;
+    solaris_tls_handshake_only_t handshake_only;
     SSL *ssl;
     BIO *bio;
     solaris_dialer_options_t options;
@@ -139,6 +140,7 @@ static void destroyed(void *context)
     assert(tls->head == NULL && tls->wire == NULL);
     if (tls->accepted) tls->callbacks.on_close(tls->context, &tls->stream, tls->close_status);
     SSL_free(tls->ssl); BIO_free(tls->bio);
+    if (tls->handshake_only.release) tls->handshake_only.release(tls->handshake_only.context);
     solaris_tls_context_release(tls->trust);
     solaris_buffer_release(tls->input); solaris_buffer_release(tls->output);
     solaris_buffer_release(tls->alpn_offer);
@@ -183,7 +185,7 @@ static void deadline(void *context, solaris_status_t status)
 {
     tls_stream_t *tls = context;
     tls->deadline = NULL;
-    if (status == SOLARIS_OK && !tls->handshake_done) fail(tls, SOLARIS_ETIMEDOUT);
+    if (status == SOLARIS_OK && !tls->opened) fail(tls, SOLARIS_ETIMEDOUT);
     solaris_scope_release(&tls->scope);
 }
 
@@ -222,7 +224,7 @@ static void wire_close(void *context, solaris_stream_t *wire, solaris_status_t s
     tls_stream_t *tls = context;
     tls->wire = NULL; tls->wire_gone = 1;
     if (!tls->scope.cancelled) {
-        if (status == SOLARIS_OK && tls->wire_eof) schedule(tls);
+        if (status == SOLARIS_OK && tls->wire_eof && (tls->opened || !tls->handshake_only.ready)) schedule(tls);
         else fail(tls, status == SOLARIS_OK ? SOLARIS_EIO : status);
     }
     solaris_scope_release(&tls->scope);
@@ -285,7 +287,8 @@ static int flush_wire(tls_stream_t *tls)
 
 static int feed_wire(tls_stream_t *tls)
 {
-    if (tls->stats.raw_read || !tls->want_input || (tls->handshake_done && !tls->reading)) return 0;
+    if (tls->stats.raw_read || !tls->want_input ||
+        (tls->handshake_done && (!tls->reading || tls->handshake_only.ready))) return 0;
     if (tls->input == NULL) {
         if (tls->wire_eof && !tls->bio_eof) { (void)BIO_shutdown_wr(tls->bio); tls->bio_eof = 1; return 1; }
         return 0;
@@ -378,6 +381,13 @@ static int read_raw_data(tls_stream_t *tls)
     solaris_buffer_release(buffer); return 1;
 }
 
+static void opened(tls_stream_t *tls)
+{
+    if (tls->deadline != NULL) solaris_deadline_cancel(tls->deadline);
+    tls->opened = 1;
+    tls->callbacks.on_open(tls->context, &tls->stream, SOLARIS_OK);
+}
+
 static void pump(void *context)
 {
     tls_stream_t *tls = context;
@@ -398,16 +408,24 @@ static void pump(void *context)
                 solaris_status_t alpn_status = select_alpn(tls);
                 if (alpn_status != SOLARIS_OK) { fail(tls, alpn_status); break; }
                 tls->handshake_done = 1;
-                if (tls->deadline != NULL) solaris_deadline_cancel(tls->deadline);
-                tls->opened = 1;
-                tls->callbacks.on_open(tls->context, &tls->stream, SOLARIS_OK);
+                if (!tls->handshake_only.ready) opened(tls);
                 progress = 1;
             } else progress |= ssl_result(tls, rc);
         }
         if (tls->scope.cancelled) break;
         int flushed = flush_wire(tls);
         if (tls->scope.cancelled) break;
-        if (tls->handshake_done && tls->head != NULL && flushed && !tls->wire_shutting) {
+        if (tls->handshake_done && !tls->opened && flushed) {
+            if (!tls->record_complete || tls->input || BIO_pending(SSL_get_rbio(tls->ssl)) || SSL_pending(tls->ssl)) {
+                fail(tls, SOLARIS_EIO); break;
+            }
+            solaris_status_t rc = solaris_executor_now_ns(tls->scope.owner) >= tls->open_deadline_ns ?
+                SOLARIS_ETIMEDOUT : tls->handshake_only.ready(tls->handshake_only.context);
+            if (rc != SOLARIS_OK) { fail(tls, rc); break; }
+            tls->stats.raw_read = 1u; tls->stats.raw_write = 1u;
+            opened(tls); progress = 1;
+        }
+        if (tls->opened && tls->head != NULL && flushed && !tls->wire_shutting && !tls->scope.cancelled) {
             tls_write_t *request = tls->head;
             if (request->kind == TLS_RAW) {
                 tls->stats.raw_write = 1u; finish_request(tls, SOLARIS_OK); progress = 1;
@@ -441,7 +459,7 @@ static void pump(void *context)
             }
         }
         if (tls->scope.cancelled) break;
-        if (tls->handshake_done && tls->reading && !tls->stats.read_eof) {
+        if (tls->opened && tls->reading && !tls->stats.read_eof) {
             if (tls->stats.raw_read) progress |= read_raw_data(tls);
             else {
             solaris_buffer_t *buffer = NULL;
@@ -468,7 +486,7 @@ static void pump(void *context)
         while (tls->head != NULL) finish_request(tls, status);
     } else {
         if (tls->wire != NULL && !tls->wire_eof) {
-            int want = tls->input == NULL && (!tls->handshake_done || (tls->reading && !tls->stats.read_eof));
+            int want = tls->input == NULL && (!tls->handshake_done || (tls->opened && tls->reading && !tls->stats.read_eof));
             solaris_status_t rc = solaris_stream_set_reading(tls->wire, want);
             if (rc != SOLARIS_OK) wire_failed(tls, rc);
         }
@@ -490,7 +508,8 @@ static solaris_status_t enqueue(tls_stream_t *tls, const solaris_slice_t *slice,
 {
     if (tls->scope.cancelled || tls->shutdown_requested || !solaris_executor_accepting(tls->scope.owner))
         return SOLARIS_ECLOSED;
-    if (!tls->handshake_done) return SOLARIS_EBUSY;
+    if (!tls->opened) return SOLARIS_EBUSY;
+    if (kind == TLS_RAW && tls->handshake_only.ready) return SOLARIS_ENOTSUP;
     if (kind == TLS_RAW && tls->raw_requested) return SOLARIS_EBUSY;
     if (slice != NULL) {
         if (slice->length > tls->options.pending_byte_limit) return SOLARIS_EMSGSIZE;
@@ -519,11 +538,15 @@ static solaris_status_t write_stream(void *state, const solaris_slice_t *slice, 
 static solaris_status_t shutdown_stream(void *state, solaris_io_done_fn done, void *context)
 { return enqueue(state, NULL, TLS_SHUTDOWN, done, context); }
 static uint32_t raw_capabilities(void *state)
-{ return ((tls_stream_t *)state)->scope.cancelled ? 0u : SOLARIS_STREAM_RAW_READ | SOLARIS_STREAM_RAW_WRITE; }
+{
+    tls_stream_t *tls = state;
+    return tls->scope.cancelled || tls->handshake_only.ready ? 0u : SOLARIS_STREAM_RAW_READ | SOLARIS_STREAM_RAW_WRITE;
+}
 static solaris_status_t read_raw(void *state)
 {
     tls_stream_t *tls = state;
     if (tls->scope.cancelled) return SOLARIS_ECLOSED;
+    if (tls->handshake_only.ready) return SOLARIS_ENOTSUP;
     if (tls->stats.raw_read) return SOLARIS_OK;
     if (!tls->handshake_done || !tls->record_complete || BIO_pending(SSL_get_rbio(tls->ssl)) != 0u) return SOLARIS_EBUSY;
     tls->stats.raw_read = 1u; schedule(tls); return SOLARIS_OK;
@@ -563,7 +586,9 @@ solaris_status_t solaris_tls_open_ex(solaris_executor_t *owner,
     if ((extra.require_alpn != 0 && extra.require_alpn != 1) ||
         extra.cipher_profile > SOLARIS_TLS_CIPHERS_HTTP2 ||
         (extra.alpn_length && !extra.alpn) || extra.alpn_length > SOLARIS_TLS_MAX_ALPN_OFFER ||
-        (extra.require_alpn && !extra.alpn_length)) return SOLARIS_EINVAL;
+        (extra.require_alpn && !extra.alpn_length) ||
+        (extra.handshake_only && (!extra.handshake_only->configure || !extra.handshake_only->ready ||
+            !extra.handshake_only->retain || !extra.handshake_only->release))) return SOLARIS_EINVAL;
     for (size_t offset = 0; offset < extra.alpn_length;) {
         size_t count = extra.alpn[offset++];
         if (!count || count > extra.alpn_length - offset) return SOLARIS_EINVAL;
@@ -609,6 +634,12 @@ solaris_status_t solaris_tls_open_ex(solaris_executor_t *owner,
         SSL_set1_host(tls->ssl, identity) && SSL_set_tlsext_host_name(tls->ssl, identity) :
         X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(tls->ssl), identity);
     if (!valid) { destroyed(tls); return SOLARIS_EINVAL; }
+    if (extra.handshake_only) {
+        tls->handshake_only = *extra.handshake_only;
+        tls->handshake_only.retain(tls->handshake_only.context);
+        rc = tls->handshake_only.configure(tls->handshake_only.context, tls->ssl);
+        if (rc != SOLARIS_OK) { destroyed(tls); return rc; }
+    }
     tls->trust = trust; solaris_tls_context_retain(trust);
     tls->stream = (solaris_stream_t){&operations, tls, owner};
     tls->callbacks = *callbacks; tls->context = callback_context; tls->reading = 1; tls->want_input = 1;
@@ -664,7 +695,7 @@ solaris_status_t solaris_tls_selected_alpn(solaris_stream_t *stream, void *out, 
     if (stream->ops != &operations) return SOLARIS_ENOTSUP;
     if (!solaris_executor_is_owner(stream->owner)) return SOLARIS_ETHREAD;
     tls_stream_t *tls = stream->state;
-    if (!tls->handshake_done) return SOLARIS_EAGAIN;
+    if (!tls->handshake_done || (tls->handshake_only.ready && !tls->stats.raw_read)) return SOLARIS_EAGAIN;
     *length = tls->selected_alpn_length;
     if (capacity < *length) return SOLARIS_EMSGSIZE;
     if (*length) memcpy(out, tls->selected_alpn, *length);

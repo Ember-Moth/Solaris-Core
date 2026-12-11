@@ -120,7 +120,7 @@ Client Finished 参与首个应用记录认证的情形是 TLS 1.3 和 TLS 1.2 �
 当前 REALITY 引用要求先提供 X25519MLKEM768，可再提供 X25519；测试 profile 明确选择服务端使用的认证 share。
 
 以上证明补丁可以承载相应握手和数据交接。生产协议 outbounds、YAML 配置、浏览器指纹、REALITY 附加 ML-DSA 策略、
-ShadowTLS 非严格/旧版本等功能仍按对应适配任务单独交付，不从这些 TLS 测试推导。
+严格 ShadowTLS v3 的流插件已接入 SS（见[原生配置](CONFIGURATION_AND_SDK.md)）；非严格模式与旧版本不支持，不从这些 TLS 测试推导。
 
 ## 验证入口
 

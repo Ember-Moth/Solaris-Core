@@ -1,7 +1,9 @@
 #include "adapters/outbound/shadowsocks/internal.h"
 #include "config/outbound/proxy.h"
 #include "codec/address/socks.h"
+#include "contracts/io/plugin.h"
 #include "transport/datagram/uot.h"
+#include "solaris_builtin_modules.h"
 #include <openssl/crypto.h>
 #include <string.h>
 
@@ -9,21 +11,34 @@ enum { SS_CAPS = SOLARIS_OUTBOUND_STREAM | SOLARIS_OUTBOUND_STREAM_DOMAIN | SOLA
     SOLARIS_OUTBOUND_DATAGRAM | SOLARIS_OUTBOUND_DATAGRAM_DOMAIN | SOLARIS_OUTBOUND_DATAGRAM_MULTI };
 typedef struct ss_config {
     solaris_proxy_config_t proxy; solaris_ss_key_t key; int uot;
+    solaris_stream_plugin_config_t plugin;
 } ss_config_t;
 typedef struct ss_outbound {
     solaris_outbound_t outbound;
     solaris_proxy_transport_t transport;
     solaris_ss_parameters_t parameters;
+    solaris_stream_plugin_config_t plugin;
+    solaris_tls_context_t *trust;
     int retired, uot;
 } ss_outbound_t;
 static uint32_t capabilities(void *state) { return ((ss_outbound_t *)state)->retired ? 0u : SS_CAPS; }
+static solaris_status_t open_transport(void *state, solaris_executor_t *owner,
+    const solaris_dialer_options_t *options, const solaris_address_t *peer,
+    const solaris_stream_callbacks_t *callbacks, void *context, solaris_stream_t **out)
+{
+    ss_outbound_t *ss = state;
+    if (ss->plugin.module)
+        return ss->plugin.module->open(ss->plugin.payload, ss->trust, &ss->transport.carrier,
+            owner, options, peer, callbacks, context, out);
+    return solaris_carrier_open(&ss->transport.carrier, owner, options, peer, callbacks, context, out);
+}
 static solaris_status_t open_carrier(void *state, solaris_executor_t *owner,
     const solaris_dialer_options_t *options, const solaris_address_t *destination,
     const solaris_stream_callbacks_t *callbacks, void *context, solaris_stream_t **out)
 {
     ss_outbound_t *ss = state;
     solaris_ss_parameters_t parameters = ss->parameters; parameters.destination = *destination;
-    solaris_stream_factory_t carrier = {.context = &ss->transport, .open = solaris_proxy_transport_open};
+    solaris_stream_factory_t carrier = {.context = ss, .open = open_transport};
     return solaris_filter_open(owner, &carrier, options, &ss->transport.server,
         &solaris_ss_stream_codec, &parameters, callbacks, context, out);
 }
@@ -57,10 +72,11 @@ static solaris_status_t compile(const solaris_config_view_t *view, const solaris
 {
     static const char *const fields[] = {SOLARIS_PROXY_CONFIG_FIELDS, "encrypt-method", "password",
                                          "udp-over-tcp", "udp-over-tcp-version"};
-    solaris_status_t rc = solaris_config_check_fields(view, fields, sizeof(fields) / sizeof(fields[0]), sink);
     ss_config_t *config = solaris_memory_allocate(budget, sizeof(*config));
     if (config == NULL) return SOLARIS_ENOMEM;
     memset(config, 0, sizeof(*config)); *out = config;
+    solaris_status_t rc = solaris_stream_plugin_compile(view, fields, sizeof(fields) / sizeof(fields[0]),
+        budget, &config->plugin, sink);
     char cipher[64], password[1025]; uint64_t version = 0u;
     rc = solaris_config_first(rc, solaris_config_string(view, "encrypt-method", SOLARIS_CONFIG_REQUIRED, cipher, sizeof(cipher), sink));
     rc = solaris_config_first(rc, solaris_config_string(view, "password", SOLARIS_CONFIG_REQUIRED, password, sizeof(password), sink));
@@ -81,10 +97,15 @@ static solaris_status_t compile(const solaris_config_view_t *view, const solaris
     OPENSSL_cleanse(password, sizeof(password));
     return solaris_config_first(rc, solaris_proxy_config_compile(view, sink, SOLARIS_PROXY_TLS_NONE, &config->proxy));
 }
-static uint32_t requirements(const void *config) { (void)config; return SOLARIS_MODULE_REQUIRES_REPLAY; }
+static uint32_t requirements(const void *compiled)
+{
+    const ss_config_t *config = compiled;
+    return SOLARIS_MODULE_REQUIRES_REPLAY | (config->plugin.module ? config->plugin.module->requirements : 0u);
+}
 static void free_config(void *state)
 {
     ss_config_t *config = state; if (config == NULL) return;
+    if (config->plugin.module) config->plugin.module->free_config(config->plugin.payload);
     OPENSSL_cleanse(config, sizeof(*config)); solaris_memory_free(config);
 }
 static solaris_status_t create(const void *compiled, const solaris_module_services_t *services,
@@ -92,19 +113,29 @@ static solaris_status_t create(const void *compiled, const solaris_module_servic
 {
     (void)error; const ss_config_t *config = compiled;
     if (!config->key.modern && !solaris_replay_is_persistent(services->replay)) return SOLARIS_EINVAL;
+    if ((requirements(config) & SOLARIS_MODULE_REQUIRES_TRUST) && !services->trust) return SOLARIS_EINVAL;
     ss_outbound_t *ss = solaris_memory_allocate(solaris_executor_budget(services->owner), sizeof(*ss));
     if (ss == NULL) return SOLARIS_ENOMEM;
     memset(ss, 0, sizeof(*ss)); *state = ss;
     solaris_status_t rc = solaris_proxy_transport_init(&config->proxy, services, &ss->transport);
     if (rc != SOLARIS_OK) return rc;
     ss->parameters.key = config->key; ss->parameters.replay = services->replay; ss->parameters.source = services->crypto;
-    ss->uot = config->uot;
+    ss->uot = config->uot; ss->plugin = config->plugin;
+#if SOLARIS_HAS_TLS
+    if (requirements(config) & SOLARIS_MODULE_REQUIRES_TRUST) {
+        ss->trust = services->trust;
+        solaris_tls_context_retain(ss->trust);
+    }
+#endif
     solaris_replay_retain(ss->parameters.replay);
     ss->outbound = (solaris_outbound_t){&ops, ss, services->owner}; *out = &ss->outbound; return SOLARIS_OK;
 }
 static void destroy(void *state)
 {
     ss_outbound_t *ss = state; solaris_proxy_transport_clear(&ss->transport); solaris_replay_release(ss->parameters.replay);
+#if SOLARIS_HAS_TLS
+    solaris_tls_context_release(ss->trust);
+#endif
     OPENSSL_cleanse(&ss->parameters.key, sizeof(ss->parameters.key)); solaris_memory_free(ss);
 }
 const solaris_outbound_module_t solaris_shadowsocks_module = {

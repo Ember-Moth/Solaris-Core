@@ -123,9 +123,9 @@ VLESS `flow` 接受空值、`xtls-rprx-vision` 和 `xtls-rprx-vision-udp443`。�
 
 ## Shadowsocks
 
-`ss`（实现目录 `shadowsocks/`）配置采用 `server`、`port`、`encrypt-method`、`password`、可选布尔字段 `udp-over-tcp`，启用 UoT 时必须同时给出 `udp-over-tcp-version=2`。当前支持三种 AEAD 2017 方法（AES-128/256-GCM、ChaCha20-IETF-Poly1305）、两种 SS2022 BLAKE3/AES-GCM 方法和 `2022-blake3-chacha20-poly1305`。2022 password 必须是精确 16/32 字节的 base64 PSK；AES 可使用 `identityPSK:...:userPSK`，最多 8 个身份密钥，TCP/原生 UDP 均生成 SIP023 EIH。ChaCha 不接受身份链，UDP 使用 XChaCha20-Poly1305。超长密钥不做哈希兼容，TLS 配置拒绝。
+`ss`（实现目录 `shadowsocks/`）配置采用 `server`、`port`、`encrypt-method`、`password`、可选布尔字段 `udp-over-tcp`，启用 UoT 时必须同时给出 `udp-over-tcp-version=2`。当前支持三种 AEAD 2017 方法（AES-128/256-GCM、ChaCha20-IETF-Poly1305）、两种 SS2022 BLAKE3/AES-GCM 方法和 `2022-blake3-chacha20-poly1305`。2022 password 必须是精确 16/32 字节的 base64 PSK；AES 可使用 `identityPSK:...:userPSK`，最多 8 个身份密钥，TCP/原生 UDP 均生成 SIP023 EIH。ChaCha 不接受身份链，UDP 使用 XChaCha20-Poly1305。超长密钥不做哈希兼容，通用 `tls` 字段仍拒绝。
 
-[中立 stream plugin provider](../../src/contracts/io/plugin.h) 只是预留接口：SS 不接受 `plugin` / `plugin-opts` 节点字段，也没有内置插件或外部进程启动器。
+[流插件模块](../../src/contracts/io/plugin.h) 静态登记并可独立裁剪。SS 的 TCP carrier（含 UoT v2）可套用 ShadowTLS v3；原生 SS UDP 不经过插件。ShadowTLS 先验证 TLS 1.3 证书与握手记录鉴权，等最后的 TLS 写入完成后才允许发送 SS 流，不向伪装站点回退。字段见[原生配置](CONFIGURATION_AND_SDK.md)；不接受 `plugin` / `plugin-opts`，无外部进程启动器。
 
 TCP 复用 record filter。2022 preface 将 salt、固定头、含非零随机 padding 的可变头合并为一次下层写入；响应校验 type、30 秒时间差和请求 salt。AEAD 2017 单记录上限 16,383，2022 为 65,535；空 payload 的鉴权记录也会被消费，未完整的 header/record EOF 明确失败。与 VLESS 一样，open 只说明请求已写出，不能替代往返连通性验证。
 

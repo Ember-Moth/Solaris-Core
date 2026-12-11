@@ -8,6 +8,20 @@ enum { SOLARIS_TLS_1_2 = 0x0303, SOLARIS_TLS_1_3 = 0x0304 };
 enum { SOLARIS_TLS_CIPHERS_DEFAULT = 0, SOLARIS_TLS_CIPHERS_HTTP2 = 1 };
 #define SOLARIS_TLS_MAX_ALPN_OFFER 1024u
 #define SOLARIS_TLS_MAX_ALPN_PROTOCOL 255u
+struct ssl_st;
+/* A handshake-only TLS carrier negotiates TLS over a framing carrier that
+ * emits one complete TLS record per read during the handshake, then passes
+ * that carrier's application bytes through. configure is called synchronously;
+ * ready is called with the carrier still live, after the final TLS write
+ * completes and before any application I/O. The context is retained on owner
+ * before configure and released after SSL destruction (including rejection). */
+typedef struct solaris_tls_handshake_only {
+    void *context;
+    solaris_status_t (*configure)(void *context, struct ssl_st *ssl);
+    solaris_status_t (*ready)(void *context);
+    void (*retain)(void *context);
+    void (*release)(void *context);
+} solaris_tls_handshake_only_t;
 typedef struct solaris_tls_open_options {
     /* TLS wire format: nonempty one-byte-length-prefixed binary protocol names.
      * Copied before return; zero length disables ALPN. No implicit protocol. */
@@ -20,6 +34,7 @@ typedef struct solaris_tls_open_options {
     /* Optional absolute owner-clock deadline for TCP connect + TLS handshake.
      * Zero preserves the existing dialer.open_timeout_ms behavior. */
     uint64_t deadline_ns;
+    const solaris_tls_handshake_only_t *handshake_only;
 } solaris_tls_open_options_t;
 
 /* Immutable, shareable trust configuration. PEM roots are copied/parsed now;

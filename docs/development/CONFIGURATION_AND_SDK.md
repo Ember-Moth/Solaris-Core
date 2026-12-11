@@ -73,10 +73,28 @@ Node = ss, proxy.example.com, 443, encrypt-method=aes-128-gcm, password="example
 | anytls | 必填 `password`，可选 `tls-server-name`，始终使用 TLS（不接受 `tls` 字段）。`idle-session-timeout-ms` 与 `idle-session-check-interval-ms` 各缺省 30000，范围 1–3600000 毫秒；小值按原值生效，0 拒绝。`min-idle-session` 缺省 0，范围 0–64；每节点会话上限固定为 64 |
 
 密码与 SS 密钥文本上限 1024 字节，VLESS encryption 文本上限 16383 字节。
-本节之外的字段（包括拨号器的绑定地址、队列与超时，以及 SS plugin）都不是节点字段，按未知字段拒绝。
+本节之外的字段（包括拨号器的绑定地址、队列与超时）都不是节点字段，按未知字段拒绝。
 字段诊断的路径为 `Proxy[序号].字段名`，行列号指向出错的 token；同一记录的多个错误一并报告；未知字段的路径为 `Proxy[序号].unknown-field`。
 TLS 根证书由宿主 prepare 的 PEM 参数注入；配置不读取证书、私钥或系统信任，不接受关闭证书验证的开关。
 协议组合和独立对端范围见 [能力矩阵](COMPATIBILITY.md)。
+
+**SS + ShadowTLS v3。** `shadow-tls-*` 字段启用此流插件；`plugin` / `plugin-opts` 不接受，也不启动外部进程。
+
+```ini
+[Proxy]
+Edge = ss, proxy.example.com, 443, encrypt-method=2022-blake3-aes-128-gcm, password=SUlJSUlJSUlJSUlJSUlJSQ==, shadow-tls-password=example-password, shadow-tls-sni=www.example.com, shadow-tls-version=3
+```
+
+| 字段 | 校验与缺省 |
+| --- | --- |
+| `shadow-tls-password` | 必填，1–1024 字节；独立于 SS 的 `password` |
+| `shadow-tls-sni` | 必填，最长 253 字节的 ASCII DNS 名（IDN 需用 A-label），不接受 IP、通配符或末尾点；同时用于 SNI 与证书校验 |
+| `shadow-tls-version` | 缺省 `3`；只支持 `3`，其他整数返回 ENOTSUP |
+| `shadow-tls-strict` | 缺省 `true`；`false` 返回 ENOTSUP，不允许回退 |
+
+实际拨号仍使用节点的地址与端口；宿主必须在 prepare 注入可校验伪装站点的 PEM 信任链。握手要求 TLS 1.3、证书链和名称匹配、ShadowTLS 鉴权；失败时不发送 SS 数据。
+插件承载 TCP 以及启用后的 UoT v2；原生 SS UDP 仍直接发往节点端口。UDP 还须显式启用 `udp-relay=true`。
+`SOLARIS_ENABLE_PLUGIN_SHADOW_TLS=OFF` 或关闭 TLS 会裁掉插件；此时 SS 节点的插件字段在编译时返回 ENOTSUP。
 
 ### 1.5 Proxy Group 与 Rule
 

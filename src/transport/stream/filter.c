@@ -17,7 +17,7 @@ typedef struct filter_request {
 
 typedef struct stream_filter {
     solaris_stream_t stream, *carrier;
-    solaris_scope_t scope;
+    solaris_scope_t scope, *parent_scope;
     solaris_deferred_t pump;
     solaris_deadline_t *deadline, *preface_delay;
     uint64_t open_deadline_ns;
@@ -74,7 +74,9 @@ static void destroyed(void *context)
     if (filter->accepted) filter->callbacks.on_close(filter->context, &filter->stream, filter->close_status);
     if (filter->codec_state != NULL) filter->codec->destroy(filter->codec_state);
     solaris_buffer_release(filter->preface);
+    solaris_scope_t *parent = filter->parent_scope;
     solaris_memory_free(filter->receive); solaris_memory_free(filter);
+    if (parent) solaris_scope_release(parent);
 }
 static void close_status(stream_filter_t *filter, solaris_status_t status)
 {
@@ -422,6 +424,12 @@ solaris_status_t solaris_filter_open(solaris_executor_t *owner,
     filter->pump.run = pump; filter->pump.context = filter;
     solaris_status_t rc = solaris_dialer_options_normalize(options, &filter->options);
     if (rc != SOLARIS_OK) { destroyed(filter); return rc; }
+    if (filter->options.parent_scope) {
+        if (filter->options.parent_scope->owner != owner) { destroyed(filter); return SOLARIS_ETHREAD; }
+        if (filter->options.parent_scope->cancelled || filter->options.parent_scope->finishing) {
+            destroyed(filter); return SOLARIS_ECLOSED;
+        }
+    }
     filter->stats.max_message_bytes = filter->options.pending_byte_limit;
     filter->receive = solaris_memory_allocate(solaris_executor_budget(owner), codec->receive_limit);
     if (filter->receive == NULL) { destroyed(filter); return SOLARIS_ENOMEM; }
@@ -429,6 +437,10 @@ solaris_status_t solaris_filter_open(solaris_executor_t *owner,
     if (rc != SOLARIS_OK) { destroyed(filter); return rc; }
     rc = solaris_scope_init(&filter->scope, owner, cancelled, destroyed, filter);
     if (rc != SOLARIS_OK) { destroyed(filter); return rc; }
+    if (filter->options.parent_scope) {
+        filter->parent_scope = filter->options.parent_scope;
+        solaris_scope_retain(filter->parent_scope);
+    }
     uint64_t now = solaris_executor_now_ns(owner), duration = filter->options.open_timeout_ms * UINT64_C(1000000);
     if (duration > UINT64_MAX - now) { close_status(filter, SOLARIS_EOVERFLOW); return SOLARIS_EOVERFLOW; }
     filter->open_deadline_ns = now + duration;
@@ -436,6 +448,7 @@ solaris_status_t solaris_filter_open(solaris_executor_t *owner,
     rc = solaris_deadline_start(owner, filter->options.open_timeout_ms, timed_out, filter, &filter->deadline);
     if (rc != SOLARIS_OK) { solaris_scope_release(&filter->scope); close_status(filter, rc); return rc; }
     solaris_dialer_options_t wire_options = filter->options;
+    wire_options.parent_scope = &filter->scope;
     /* Record framing may expand data. Encoders remain budgeted; one encoded
      * write is in flight, and the underlying queue is independently bounded. */
     if (wire_options.pending_byte_limit > (UINT32_MAX - 65536u) / 2u) {
