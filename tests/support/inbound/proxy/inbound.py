@@ -162,7 +162,9 @@ class Peer:
             with conn:
                 conn.settimeout(5)
                 self.handler(conn)
-        except (BrokenPipeError, ConnectionResetError):
+        # Winsock reports the other side closing a relayed connection as
+        # ConnectionAbortedError (10053) where POSIX reports a reset.
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
         except Exception as error:
             self.errors.put(error)
