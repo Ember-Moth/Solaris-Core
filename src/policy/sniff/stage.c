@@ -20,8 +20,10 @@ solaris_status_t solaris_sniff_check_fields(const solaris_config_view_t *view, c
 {
     const char *allowed[MODULE_LIMIT + 32];
     if (count > 32u - sizeof(fields) / sizeof(*fields)) return SOLARIS_EINVAL;
-    if (count) memcpy(allowed, other, count * sizeof(*allowed));
-    memcpy(allowed + count, fields, sizeof(fields));
+    /* Element copies: MSVC's C compiler reports C4090 when memcpy receives
+     * these pointer-to-const-pointer arrays. */
+    for (size_t i = 0; i < count; ++i) allowed[i] = other[i];
+    for (size_t i = 0; i < sizeof(fields) / sizeof(*fields); ++i) allowed[count + i] = fields[i];
     count += sizeof(fields) / sizeof(*fields);
     for (size_t i = 0; i < MODULE_LIMIT; ++i) {
         const solaris_sniff_module_t *module = solaris_sniff_module_at(i);

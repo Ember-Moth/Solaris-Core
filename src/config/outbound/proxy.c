@@ -89,8 +89,9 @@ solaris_status_t solaris_proxy_tls_config_check_fields(const solaris_config_view
         count > SIZE_MAX / sizeof(*fields) - security->field_count) return SOLARIS_EOVERFLOW;
     const char **allowed = solaris_memory_allocate(budget, (count + security->field_count) * sizeof(*allowed));
     if (!allowed) return SOLARIS_ENOMEM;
-    if (count) memcpy(allowed, fields, count * sizeof(*allowed));
-    memcpy(allowed + count, security->fields, security->field_count * sizeof(*allowed));
+    /* Element copies: MSVC's C compiler reports C4090 for memcpy of these arrays. */
+    for (size_t i = 0; i < count; ++i) allowed[i] = fields[i];
+    for (size_t i = 0; i < security->field_count; ++i) allowed[count + i] = security->fields[i];
     solaris_status_t rc = solaris_config_check_fields(view, allowed, count + security->field_count, sink);
     solaris_memory_free(allowed);
     return rc;
