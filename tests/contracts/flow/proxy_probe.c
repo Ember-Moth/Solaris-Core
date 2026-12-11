@@ -30,8 +30,10 @@ static void completed(void *context, solaris_http_probe_t *probe, const solaris_
     worker_t *worker = context; CHECK(probe == worker->probe && solaris_executor_is_owner(worker->owner));
     CHECK(result->node_id == (worker->phase == 0u ? 1u : 2u) && result->selection_revision == (worker->phase == 0u ? 1u : 2u));
     solaris_status_t expected = worker->expected_failure != SOLARIS_OK ? worker->expected_failure : worker->phase == 2u ? SOLARIS_EIO : SOLARIS_OK;
-    if (worker->peer_may_disconnect && result->status == SOLARIS_EIO)
-        expected = SOLARIS_EIO;
+    /* A denied peer may simply close; POSIX tends to report a reset (EIO),
+     * Windows a clean close (ECLOSED). Either way nothing was proxied. */
+    if (worker->peer_may_disconnect && (result->status == SOLARIS_EIO || result->status == SOLARIS_ECLOSED))
+        expected = result->status;
     if (result->status != expected) fprintf(stderr, "probe phase=%u status=%d http=%u expected=%d\n", worker->phase, result->status, result->http_status, expected);
     CHECK(result->status == expected && result->connection_id != 0u && result->completed_ns >= result->started_ns);
     if (worker->expected_failure == SOLARIS_OK) CHECK(result->http_status == (worker->phase == 2u ? 503u : 204u) && result->bytes_written != 0u && result->bytes_read != 0u);
