@@ -79,12 +79,12 @@ static solaris_status_t payload_size(const solaris_dns_record_t *record, size_t 
     }
     return SOLARIS_OK;
 }
-static size_t write_record(uint8_t *wire, const solaris_dns_record_t *record, size_t payload)
+static size_t write_record(uint8_t *wire, const solaris_dns_record_t *record, size_t payload, uint32_t ttl)
 {
     size_t position = 0;
     memcpy(wire, record->name.bytes, record->name.length); position += record->name.length;
     dns_put16(wire + position, record->type); dns_put16(wire + position + 2, record->class_code);
-    dns_put32(wire + position + 4, record->ttl); dns_put16(wire + position + 8, (uint16_t)payload); position += 10;
+    dns_put32(wire + position + 4, ttl); dns_put16(wire + position + 8, (uint16_t)payload); position += 10;
     switch (record->kind) {
     case SOLARIS_DNS_RDATA_ADDRESS: memcpy(wire + position, record->value.address, payload); break;
     case SOLARIS_DNS_RDATA_NAME: memcpy(wire + position, record->value.target.bytes, payload); break;
@@ -100,11 +100,27 @@ static size_t write_record(uint8_t *wire, const solaris_dns_record_t *record, si
     }
     return position + payload;
 }
-solaris_status_t solaris_dns_wire_make_response(solaris_budget_t *budget, const solaris_dns_wire_t *query,
-    uint16_t flags, uint16_t rcode, const solaris_dns_record_t *records, size_t count, solaris_buffer_t **out)
+typedef struct cache_age {
+    uint64_t elapsed;
+    int negative, stale;
+} cache_age_t;
+
+static uint32_t aged_ttl(const solaris_dns_record_t *record, const cache_age_t *age)
+{
+    if (age->stale) return 1u;
+    uint32_t ttl = record->ttl;
+    if (age->negative && record->kind == SOLARIS_DNS_RDATA_SOA && record->value.soa.minimum < ttl)
+        ttl = record->value.soa.minimum;
+    return age->elapsed < ttl ? ttl - (uint32_t)age->elapsed : 0u;
+}
+
+static solaris_status_t make_response(solaris_budget_t *budget, const solaris_dns_wire_t *query,
+    uint16_t flags, uint16_t rcode, const solaris_dns_record_t *records, size_t count,
+    const cache_age_t *age, solaris_buffer_t **out, solaris_dns_wire_t **parsed)
 {
     if (out) *out = NULL;
-    if (!out || !budget || !query || (query->header.flags & SOLARIS_DNS_QR) ||
+    if (parsed) *parsed = NULL;
+    if ((!out && !parsed) || !budget || !query || (query->header.flags & SOLARIS_DNS_QR) ||
         (flags & (uint16_t)~(SOLARIS_DNS_AA | SOLARIS_DNS_RA | SOLARIS_DNS_TC)) ||
         rcode > 4095 || (count && !records)) return SOLARIS_EINVAL;
     if (count > SOLARIS_DNS_MAX_RECORDS) return SOLARIS_EOVERFLOW;
@@ -112,7 +128,8 @@ solaris_status_t solaris_dns_wire_make_response(solaris_budget_t *budget, const 
     size_t size = 12u + query->question.name.length + 4u + (query->edns.present ? 11u : 0u);
     uint16_t counts[3] = {0}; uint8_t previous = SOLARIS_DNS_ANSWER;
     for (size_t i = 0; i < count; ++i) {
-        size_t payload;
+        if (age && records[i].kind == SOLARIS_DNS_RDATA_OPT) continue;
+        size_t payload = 0;
         solaris_status_t rc = payload_size(&records[i], &payload);
         if (rc != SOLARIS_OK) return rc;
         if (records[i].section < previous) return SOLARIS_EINVAL;
@@ -123,19 +140,75 @@ solaris_status_t solaris_dns_wire_make_response(solaris_budget_t *budget, const 
     }
     if (query->edns.present) ++counts[SOLARIS_DNS_ADDITIONAL];
     flags |= (uint16_t)(SOLARIS_DNS_QR | (query->header.flags & (SOLARIS_DNS_RD | SOLARIS_DNS_CD)) | (rcode & 15u));
-    solaris_status_t rc = allocate_message(budget, size, query->header.id, flags, counts[0], counts[1], counts[2], out);
+    solaris_buffer_t *buffer = NULL;
+    solaris_status_t rc = allocate_message(budget, size, query->header.id, flags, counts[0], counts[1], counts[2], &buffer);
     if (rc != SOLARIS_OK) return rc;
-    uint8_t *wire = solaris_buffer_mutable_data(*out); size_t position = write_question(wire, &query->question);
+    uint8_t *wire = solaris_buffer_mutable_data(buffer);
+    size_t position = write_question(wire, &query->question), selected = 0;
+    solaris_dns_wire_t *message = NULL;
+    if (parsed) {
+        size_t total = (size_t)counts[0] + counts[1] + counts[2];
+        if (total > SOLARIS_DNS_MAX_RECORDS) { solaris_buffer_release(buffer); return SOLARIS_EOVERFLOW; }
+        message = solaris_memory_allocate(budget, sizeof(*message) + total * sizeof(message->records[0]));
+        if (!message) { solaris_buffer_release(buffer); return SOLARIS_ENOMEM; }
+        atomic_init(&message->references, 1);
+        message->buffer = buffer;
+        message->header = (solaris_dns_header_t){query->header.id, flags, rcode, 1u, counts[0], counts[1], counts[2]};
+        message->question = query->question;
+        message->edns = (solaris_dns_edns_t){0};
+        message->question_end = position;
+        message->record_count = total;
+    }
     for (size_t i = 0; i < count; ++i) {
-        size_t payload = 0; (void)payload_size(&records[i], &payload);
-        position += write_record(wire + position, &records[i], payload);
+        const solaris_dns_record_t *record = &records[i];
+        if (age && record->kind == SOLARIS_DNS_RDATA_OPT) continue;
+        size_t payload = 0; (void)payload_size(record, &payload);
+        uint32_t ttl = age ? aged_ttl(record, age) : record->ttl;
+        size_t end = position + write_record(wire + position, record, payload, ttl);
+        if (message) {
+            solaris_dns_record_t *rendered = &message->records[selected++];
+            *rendered = *record;
+            rendered->ttl = ttl;
+            rendered->offset = position;
+            rendered->end = end;
+            rendered->ttl_offset = position + record->name.length + 4u;
+            rendered->rdata_offset = end - payload;
+            rendered->rdata_length = payload;
+        }
+        position = end;
     }
     if (query->edns.present) {
         solaris_dns_edns_t edns = {.present = 1, .udp_size = SOLARIS_DNS_DEFAULT_UDP_SIZE,
-            .extended_rcode = (uint8_t)(rcode >> 4), .flags = (uint16_t)(query->edns.flags & SOLARIS_DNS_DO)};
+            .extended_rcode = (uint8_t)(rcode >> 4), .flags = (uint16_t)(query->edns.flags & SOLARIS_DNS_DO),
+            .options_offset = position + 11u};
         write_opt(wire + position, &edns);
+        if (message) {
+            message->edns = edns;
+            message->records[selected] = (solaris_dns_record_t){.name = {.length = 1u},
+                .type = SOLARIS_DNS_OPT, .class_code = edns.udp_size, .ttl = dns_u32(wire + position + 5u),
+                .section = SOLARIS_DNS_ADDITIONAL, .kind = SOLARIS_DNS_RDATA_OPT, .offset = position,
+                .end = edns.options_offset, .ttl_offset = position + 5u, .rdata_offset = edns.options_offset};
+        }
     }
-    finish(*out, size); return SOLARIS_OK;
+    finish(buffer, size);
+    if (parsed) *parsed = message;
+    else *out = buffer;
+    return SOLARIS_OK;
+}
+solaris_status_t solaris_dns_wire_make_response(solaris_budget_t *budget, const solaris_dns_wire_t *query,
+    uint16_t flags, uint16_t rcode, const solaris_dns_record_t *records, size_t count, solaris_buffer_t **out)
+{
+    return make_response(budget, query, flags, rcode, records, count, NULL, out, NULL);
+}
+solaris_status_t solaris_dns_wire_make_cached_response(solaris_budget_t *budget,
+    const solaris_dns_wire_t *query, const solaris_dns_wire_t *cached, uint64_t elapsed_seconds,
+    int negative, int stale, solaris_dns_wire_t **out)
+{
+    if (out) *out = NULL;
+    if (!out || !cached) return SOLARIS_EINVAL;
+    cache_age_t age = {elapsed_seconds, negative, stale};
+    return make_response(budget, query, (uint16_t)(cached->header.flags & (SOLARIS_DNS_AA | SOLARIS_DNS_RA)),
+        cached->header.rcode, cached->records, cached->record_count, &age, NULL, out);
 }
 solaris_status_t dns_empty_response(solaris_budget_t *budget, const solaris_dns_wire_t *source,
     uint16_t flags, uint16_t rcode, solaris_buffer_t **out)

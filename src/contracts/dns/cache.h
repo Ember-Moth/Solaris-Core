@@ -37,7 +37,7 @@ enum {
 };
 typedef struct solaris_dns_cache_put_result { uint32_t stored, reason, kind, ttl_seconds; } solaris_dns_cache_put_result_t;
 typedef struct solaris_dns_cache_hit {
-    solaris_buffer_t *wire; /* Owned, independent of entry/flush/cache lifetime. */
+    solaris_dns_wire_t *wire; /* Owned, independent of entry/flush/cache lifetime. */
     uint32_t found, kind, stale, needs_refresh;
 } solaris_dns_cache_hit_t;
 typedef struct solaris_dns_cache_stats {

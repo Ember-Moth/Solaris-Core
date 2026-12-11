@@ -269,23 +269,8 @@ solaris_status_t solaris_dns_cache_get(solaris_dns_cache_t *c, const solaris_dns
     if (now < e->inserted || now >= e->stale_until) { erase(c, e); c->stats.misses++; return SOLARIS_OK; }
     int stale = now >= e->expires;
     if (stale && !allow_stale) { c->stats.misses++; return SOLARIS_OK; }
-    size_t count = solaris_dns_wire_record_count(e->message);
-    solaris_dns_record_t *records = solaris_memory_allocate(c->options.budget, count * sizeof(*records));
-    if (!records) return SOLARIS_ENOMEM;
-    size_t selected = 0; uint64_t elapsed = (now - e->inserted) / NS_SECOND;
-    for (size_t i = 0; i < count; i++) {
-        const solaris_dns_record_t *original = solaris_dns_wire_record(e->message, i);
-        if (original->kind == SOLARIS_DNS_RDATA_OPT) continue;
-        records[selected] = *original;
-        uint32_t ttl = original->ttl;
-        if (e->kind != SOLARIS_DNS_CACHE_POSITIVE && original->kind == SOLARIS_DNS_RDATA_SOA && original->value.soa.minimum < ttl)
-            ttl = original->value.soa.minimum;
-        records[selected++].ttl = stale ? 1u : elapsed < ttl ? (uint32_t)(ttl - elapsed) : 0u;
-    }
-    const solaris_dns_header_t *header = solaris_dns_wire_header(e->message);
-    rc = solaris_dns_wire_make_response(c->options.budget, query,
-        (uint16_t)(header->flags & (SOLARIS_DNS_AA | SOLARIS_DNS_RA)), header->rcode, records, selected, &out->wire);
-    solaris_memory_free(records);
+    rc = solaris_dns_wire_make_cached_response(c->options.budget, query, e->message,
+        (now - e->inserted) / NS_SECOND, e->kind != SOLARIS_DNS_CACHE_POSITIVE, stale, &out->wire);
     if (rc != SOLARIS_OK) return rc;
     out->found = 1u; out->kind = e->kind; out->stale = out->needs_refresh = (uint32_t)stale;
     unlink_lru(c, e); promote(c, e); c->stats.hits++; if (stale) c->stats.stale_hits++;

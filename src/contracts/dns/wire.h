@@ -149,6 +149,12 @@ solaris_status_t solaris_dns_wire_make_query(solaris_budget_t *budget, uint16_t 
 solaris_status_t solaris_dns_wire_make_response(solaris_budget_t *budget,
     const solaris_dns_wire_t *query, uint16_t flags, uint16_t rcode,
     const solaris_dns_record_t *records, size_t count, solaris_buffer_t **out);
+/* Render typed cached records against the current query, generating metadata
+ * and immutable bytes together. Drop the cached OPT and regenerate it per hop.
+ * Negative responses cap SOA TTL at MINIMUM; stale non-OPT TTLs become 1. */
+solaris_status_t solaris_dns_wire_make_cached_response(solaris_budget_t *budget,
+    const solaris_dns_wire_t *query, const solaris_dns_wire_t *cached, uint64_t elapsed_seconds,
+    int negative, int stale, solaris_dns_wire_t **out);
 
 /* TCP/DoT framing helper consumes exactly one complete frame. Partial input is
  * EAGAIN with consumed=0/out=NULL; a successful parse owns a body copy. */

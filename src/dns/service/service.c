@@ -733,8 +733,13 @@ static void begin_request(solaris_dns_request_t *r)
     if (keyed) {
         solaris_dns_cache_hit_t hit;
         if (solaris_dns_cache_get(s->cache, &key, r->work_query, (int)r->binding->view->options.allow_stale, &hit) == SOLARIS_OK && hit.found) {
-            solaris_dns_wire_t *cached = NULL; status = parse_buffer(s, hit.wire, &cached);
-            if (status == SOLARIS_OK) { status = render(r, cached, &response); solaris_dns_wire_release(cached); }
+            if (r->alias) {
+                status = render(r, hit.wire, &response);
+                solaris_dns_wire_release(hit.wire);
+            } else {
+                status = SOLARIS_OK;
+                response = hit.wire;
+            }
             if (hit.needs_refresh && !find_group(s, &key)) {
                 dns_group_t *refresh; if (group_create(r, role, &key, 1, 1, &refresh) == SOLARIS_OK) group_next(refresh);
             }

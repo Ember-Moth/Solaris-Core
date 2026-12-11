@@ -75,10 +75,29 @@ static solaris_dns_wire_t *parse(fixture_t *f, packet_t *p)
     finish(p); solaris_dns_wire_t *wire = NULL;
     CHECK(solaris_dns_wire_parse(f->budget, p->bytes, p->length, NULL, &wire, NULL) == SOLARIS_OK); return wire;
 }
-static solaris_dns_wire_t *parse_buffer(fixture_t *f, const solaris_buffer_t *buffer)
+static void check_wire(fixture_t *f, const solaris_dns_wire_t *message)
 {
-    solaris_dns_wire_t *wire = NULL;
-    CHECK(solaris_dns_wire_parse(f->budget, solaris_buffer_data(buffer), solaris_buffer_length(buffer), NULL, &wire, NULL) == SOLARIS_OK); return wire;
+    const solaris_buffer_t *buffer = solaris_dns_wire_buffer(message);
+    solaris_dns_wire_t *parsed = NULL;
+    CHECK(solaris_dns_wire_parse(f->budget, solaris_buffer_data(buffer), solaris_buffer_length(buffer), NULL, &parsed, NULL) == SOLARIS_OK);
+    const solaris_dns_header_t *header = solaris_dns_wire_header(message), *check = solaris_dns_wire_header(parsed);
+    CHECK(header->id == check->id && header->flags == check->flags && header->rcode == check->rcode);
+    CHECK(header->questions == check->questions && header->answers == check->answers &&
+          header->authorities == check->authorities && header->additional == check->additional);
+    size_t count = solaris_dns_wire_record_count(parsed);
+    CHECK(solaris_dns_wire_record_count(message) == count);
+    for (size_t i = 0; i < count; i++) {
+        const solaris_dns_record_t *r = solaris_dns_wire_record(message, i), *b = solaris_dns_wire_record(parsed, i);
+        CHECK(r->kind == b->kind && r->section == b->section && r->type == b->type && r->class_code == b->class_code);
+        CHECK(r->offset == b->offset && r->end == b->end && r->ttl_offset == b->ttl_offset && r->ttl == b->ttl &&
+              r->rdata_offset == b->rdata_offset && r->rdata_length == b->rdata_length);
+    }
+    solaris_dns_wire_release(parsed);
+}
+static int equal_bytes(const solaris_dns_wire_t *message, const packet_t *packet)
+{
+    const solaris_buffer_t *buffer = solaris_dns_wire_buffer(message);
+    return solaris_buffer_length(buffer) == packet->length && !memcmp(solaris_buffer_data(buffer), packet->bytes, packet->length);
 }
 static solaris_dns_wire_t *query(fixture_t *f, const char *qname, uint16_t id)
 { packet_t p; begin(&p, qname, 1, id, SOLARIS_DNS_RD); return parse(f, &p); }
@@ -110,25 +129,37 @@ static void fresh_and_stale(fixture_t *f)
     cname(&p, "www.example.com", "alias.example.com", 300); a_record(&p, "alias.example.com", 60, 9);
     solaris_dns_wire_t *r = parse(f, &p); solaris_dns_cache_put_result_t inserted = put(c, &k, q, r);
     CHECK(inserted.stored && inserted.ttl_seconds == 60 && inserted.kind == SOLARIS_DNS_CACHE_POSITIVE);
-    solaris_dns_wire_release(r); solaris_dns_wire_release(q);
+    solaris_dns_wire_release(q);
     q = query(f, "WWW.EXAMPLE.COM", 0xbeef); solaris_dns_cache_key_t same = key(q, 6);
     CHECK(solaris_dns_cache_key_equal(&k, &same));
     time_ms(f, 1005500); solaris_dns_cache_hit_t hit = get(c, &same, q, 0);
     CHECK(hit.found && !hit.stale && !hit.needs_refresh);
     begin(&p, "WWW.EXAMPLE.COM", 1, 0xbeef, 0x8180);
     cname(&p, "www.example.com", "alias.example.com", 295); a_record(&p, "alias.example.com", 55, 9); finish(&p);
-    CHECK(solaris_buffer_length(hit.wire) == p.length && !memcmp(solaris_buffer_data(hit.wire), p.bytes, p.length));
-    solaris_buffer_release(hit.wire);
+    CHECK(equal_bytes(hit.wire, &p));
+    CHECK(solaris_dns_wire_validate_reply(q, hit.wire) == SOLARIS_OK);
+    check_wire(f, hit.wire);
+    solaris_buffer_t *truncated = NULL;
+    size_t limit = solaris_dns_wire_record(hit.wire, 0)->end;
+    CHECK(solaris_dns_wire_truncate(hit.wire, f->budget, limit, &truncated) == SOLARIS_OK);
+    solaris_dns_wire_t *parsed = NULL;
+    CHECK(solaris_dns_wire_parse(f->budget, solaris_buffer_data(truncated), solaris_buffer_length(truncated),
+        NULL, &parsed, NULL) == SOLARIS_OK);
+    CHECK(solaris_dns_wire_header(parsed)->flags & SOLARIS_DNS_TC);
+    CHECK(solaris_dns_wire_record_count(parsed) == 1 && solaris_dns_wire_record(parsed, 0)->ttl == 295);
+    solaris_dns_wire_release(parsed); solaris_buffer_release(truncated); solaris_dns_wire_release(hit.wire);
     time_ms(f, 1060000); hit = get(c, &same, q, 0); CHECK(!hit.found && !hit.wire);
     hit = get(c, &same, q, 1); CHECK(hit.found && hit.stale && hit.needs_refresh);
     begin(&p, "WWW.EXAMPLE.COM", 1, 0xbeef, 0x8180);
     cname(&p, "www.example.com", "alias.example.com", 1); a_record(&p, "alias.example.com", 1, 9); finish(&p);
-    CHECK(solaris_buffer_length(hit.wire) == p.length && !memcmp(solaris_buffer_data(hit.wire), p.bytes, p.length));
-    solaris_buffer_t *retained = hit.wire;
+    CHECK(equal_bytes(hit.wire, &p));
+    CHECK(solaris_dns_wire_header(r)->id == 0x1234 && solaris_dns_wire_record(r, 1)->ttl == 60);
+    solaris_dns_wire_release(r);
+    solaris_dns_wire_t *retained = hit.wire;
     time_ms(f, 1062000); hit = get(c, &same, q, 1); CHECK(!hit.found && !hit.wire);
     CHECK(solaris_dns_cache_destroy(c) == SOLARIS_OK);
-    CHECK(solaris_buffer_length(retained) == p.length && !memcmp(solaris_buffer_data(retained), p.bytes, p.length));
-    solaris_buffer_release(retained); solaris_dns_wire_release(q); f->groups++;
+    CHECK(equal_bytes(retained, &p));
+    solaris_dns_wire_release(retained); solaris_dns_wire_release(q); f->groups++;
 }
 static void negative(fixture_t *f)
 {
@@ -142,11 +173,11 @@ static void negative(fixture_t *f)
         CHECK(result.stored && result.kind == (uint32_t)(mode == 0 ? SOLARIS_DNS_CACHE_NXDOMAIN : SOLARIS_DNS_CACHE_NODATA));
         CHECK(result.ttl_seconds == (mode == 0 ? 30u : mode == 1 ? 20u : 5u)); solaris_dns_wire_release(r);
         time_ms(f, 2004000); solaris_dns_cache_hit_t hit = get(c, &k, q, 0); CHECK(hit.found);
-        r = parse_buffer(f, hit.wire);
+        r = hit.wire; check_wire(f, r);
         const solaris_dns_record_t *authority = solaris_dns_wire_record(r, mode == 2 ? 1 : 0);
         CHECK(authority->ttl == (mode == 1 ? 16u : 26u));
         if (mode == 2) CHECK(solaris_dns_wire_record(r, 0)->ttl == 1);
-        solaris_dns_wire_release(r); solaris_buffer_release(hit.wire);
+        solaris_dns_wire_release(r);
         CHECK(solaris_dns_cache_flush(c, 0, 0, 0, NULL) == SOLARIS_OK);
     }
     for (unsigned mode = 0; mode < 6; mode++) {
@@ -185,9 +216,11 @@ static void skipped_and_edns(fixture_t *f)
     q = parse(f, &p); k = key(q, 6);
     begin(&p, "www.example.com", 1, 0x1234, 0x8180); a_record(&p, "www.example.com", 60, 9); opt(&p, 4096, SOLARIS_DNS_DO, 0);
     solaris_dns_wire_t *r = parse(f, &p); CHECK(put(c, &k, q, r).stored); solaris_dns_wire_release(r);
-    solaris_dns_cache_hit_t hit = get(c, &k, q, 0); CHECK(hit.found); r = parse_buffer(f, hit.wire);
+    solaris_dns_cache_hit_t hit = get(c, &k, q, 0); CHECK(hit.found); r = hit.wire; check_wire(f, r);
     CHECK(solaris_dns_wire_edns(r)->udp_size == 1232 && solaris_dns_wire_edns(r)->flags == SOLARIS_DNS_DO && !solaris_dns_wire_edns(r)->option_count);
-    solaris_dns_wire_release(r); solaris_buffer_release(hit.wire); solaris_dns_wire_release(q);
+    const solaris_dns_record_t *opt_rr = solaris_dns_wire_record(r, 1);
+    CHECK(solaris_dns_wire_edns(r)->options_offset == opt_rr->rdata_offset && opt_rr->ttl == SOLARIS_DNS_DO);
+    solaris_dns_wire_release(r); solaris_dns_wire_release(q);
     begin(&p, "www.example.com", 1, 0x1234, SOLARIS_DNS_RD); opt(&p, 512, SOLARIS_DNS_DO, 1); q = parse(f, &p);
     CHECK(solaris_dns_cache_key_make(&k.view, 5, 6, q, &k) == SOLARIS_ENOTSUP);
     solaris_dns_wire_release(q); CHECK(solaris_dns_cache_destroy(c) == SOLARIS_OK); f->groups++;
@@ -221,7 +254,7 @@ static void key_isolation(fixture_t *f)
         CHECK(!solaris_dns_cache_key_equal(&edns_key, &k) && !get(c, &k, other, 0).found); solaris_dns_wire_release(other);
     }
     solaris_dns_wire_release(edns_query);
-    solaris_dns_cache_hit_t hit = get(c, &base, q, 0); CHECK(hit.found); solaris_buffer_release(hit.wire);
+    solaris_dns_cache_hit_t hit = get(c, &base, q, 0); CHECK(hit.found); solaris_dns_wire_release(hit.wire);
     solaris_dns_wire_release(q); solaris_dns_wire_release(r); CHECK(solaris_dns_cache_destroy(c) == SOLARIS_OK); f->groups++;
 }
 static void lru_and_flush(fixture_t *f)
@@ -231,12 +264,12 @@ static void lru_and_flush(fixture_t *f)
     CHECK(put(c, &keys[0], q, r).stored); solaris_dns_cache_stats_t stats;
     CHECK(solaris_dns_cache_snapshot(c, &stats) == SOLARIS_OK); size_t charge = stats.charged_bytes;
     CHECK(put(c, &keys[1], q, r).stored);
-    solaris_dns_cache_hit_t hit = get(c, &keys[0], q, 0); CHECK(hit.found); solaris_buffer_t *held = hit.wire;
+    solaris_dns_cache_hit_t hit = get(c, &keys[0], q, 0); CHECK(hit.found); solaris_dns_wire_t *held = hit.wire;
     CHECK(put(c, &keys[2], q, r).stored); CHECK(!get(c, &keys[1], q, 0).found);
     CHECK(solaris_dns_cache_snapshot(c, &stats) == SOLARIS_OK && stats.entries == 2 && stats.evictions == 1);
     CHECK(solaris_dns_cache_destroy(c) == SOLARIS_OK);
-    solaris_dns_wire_t *decoded = parse_buffer(f, held); CHECK(solaris_dns_wire_record(decoded, 0)->value.address[3] == 9);
-    solaris_dns_wire_release(decoded); solaris_buffer_release(held);
+    CHECK(solaris_dns_wire_record(held, 0)->value.address[3] == 9);
+    solaris_dns_wire_release(held);
     c = make(f, 8, charge * 2u - 1u, 0); CHECK(put(c, &keys[0], q, r).stored && put(c, &keys[1], q, r).stored);
     CHECK(solaris_dns_cache_snapshot(c, &stats) == SOLARIS_OK && stats.entries == 1 && stats.charged_bytes == charge);
     CHECK(solaris_dns_cache_destroy(c) == SOLARIS_OK);
@@ -246,11 +279,11 @@ static void lru_and_flush(fixture_t *f)
     for (size_t i = 0; i < 3; i++) CHECK(put(c, &keys[i], q, r).stored);
     hit = get(c, &keys[2], q, 0); held = hit.wire;
     size_t removed; CHECK(solaris_dns_cache_flush(c, SOLARIS_DNS_CACHE_FLUSH_NETWORK, keys[0].view.network_revision, 0, &removed) == SOLARIS_OK && removed == 2);
-    hit = get(c, &keys[1], q, 0); CHECK(hit.found); solaris_buffer_release(hit.wire);
+    hit = get(c, &keys[1], q, 0); CHECK(hit.found); solaris_dns_wire_release(hit.wire);
     CHECK(solaris_dns_cache_flush(c, SOLARIS_DNS_CACHE_FLUSH_RESOLVER, 0, keys[1].view.resolver_revision, &removed) == SOLARIS_OK && removed == 1);
     CHECK(solaris_dns_cache_snapshot(c, &stats) == SOLARIS_OK && !stats.entries && !stats.charged_bytes);
-    CHECK(solaris_dns_cache_destroy(c) == SOLARIS_OK); decoded = parse_buffer(f, held);
-    CHECK(solaris_dns_wire_record(decoded, 0)->ttl == 60); solaris_dns_wire_release(decoded); solaris_buffer_release(held);
+    CHECK(solaris_dns_cache_destroy(c) == SOLARIS_OK);
+    CHECK(solaris_dns_wire_record(held, 0)->ttl == 60); solaris_dns_wire_release(held);
     solaris_dns_wire_release(q); solaris_dns_wire_release(r); f->groups++;
 }
 static void allocation_failures(fixture_t *f)
@@ -268,8 +301,8 @@ static void allocation_failures(fixture_t *f)
         CHECK(solaris_dns_cache_get(c, &k, q, 0, &hit) == SOLARIS_ENOMEM && !hit.found && !hit.wire); fail_nth(f, 0);
         CHECK(solaris_budget_used(f->budget) == baseline);
     }
-    solaris_dns_cache_hit_t hit = get(c, &k, q, 0); solaris_dns_wire_t *decoded = parse_buffer(f, hit.wire);
-    CHECK(solaris_dns_wire_record(decoded, 0)->value.address[3] == 9); solaris_dns_wire_release(decoded); solaris_buffer_release(hit.wire);
+    solaris_dns_cache_hit_t hit = get(c, &k, q, 0);
+    CHECK(solaris_dns_wire_record(hit.wire, 0)->value.address[3] == 9); solaris_dns_wire_release(hit.wire);
     CHECK(solaris_dns_cache_destroy(c) == SOLARIS_OK); solaris_dns_wire_release(q); solaris_dns_wire_release(r); solaris_dns_wire_release(replacement); f->groups++;
 }
 static void limits_and_refresh(fixture_t *f)
@@ -293,10 +326,10 @@ static void limits_and_refresh(fixture_t *f)
     solaris_dns_wire_t *good = answer(f, 9, 60); CHECK(put(c, &k, q, good).stored);
     begin(&p, "www.example.com", 1, 0x1234, 0x8182); solaris_dns_wire_t *failure = parse(f, &p);
     CHECK(put(c, &k, q, failure).reason == SOLARIS_DNS_CACHE_SKIP_RCODE); solaris_dns_wire_release(failure);
-    solaris_dns_cache_hit_t hit = get(c, &k, q, 0); CHECK(hit.found); solaris_buffer_release(hit.wire);
+    solaris_dns_cache_hit_t hit = get(c, &k, q, 0); CHECK(hit.found); solaris_dns_wire_release(hit.wire);
     begin(&p, "www.example.com", 1, 0x1234, 0x8380); failure = parse(f, &p);
     CHECK(put(c, &k, q, failure).reason == SOLARIS_DNS_CACHE_SKIP_TRUNCATED); solaris_dns_wire_release(failure);
-    hit = get(c, &k, q, 0); CHECK(hit.found); solaris_buffer_release(hit.wire);
+    hit = get(c, &k, q, 0); CHECK(hit.found); solaris_dns_wire_release(hit.wire);
     solaris_dns_cache_key_t bad_key = k; bad_key.question.type = 28;
     solaris_dns_cache_put_result_t result; CHECK(solaris_dns_cache_put(c, &bad_key, q, good, &result) == SOLARIS_EINVAL);
     solaris_dns_wire_t *wrong_query = query(f, "www.example.com", 0x9999);
