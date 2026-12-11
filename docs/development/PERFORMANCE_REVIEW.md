@@ -1,0 +1,162 @@
+# Solaris Core 性能复盘
+
+状态：本地调查，不是性能承诺或数据面重构。基线源码 `048682b`；没有改动 `src/` 或 `include/`。约束见[架构](ARCHITECTURE.md)、[数据面](M1_DATA_PATH.md)、[UDP](UDP_NAT.md)和 [TUN](TUN.md)。
+
+## 结论
+
+- **先核对 TCP 交互写入的 Nagle 策略。** 在 Linux loopback 的 64 KiB 请求/回显测试中，开 `TCP_NODELAY` 将单流中位数 **1.48→201 MiB/s**（配对 117–176×），消除了约 42 ms/块的尾等待；不是对长时间流水传输的普遍倍率。应先用实际 RTT/小包测试验证 portable socket 策略。
+- **先减少不必要的所有权转换，不要追求端到端「零复制」。** SOCKS5 稳态入向保留原 buffer，独立 A/B 少 2 B/B 复制、约 19% 分配；VLESS/Vision 只复用可透传的完整 immutable buffer，又分别少约 5% / 9–10% 分配。吞吐增益未证实；改动小，值得做，不应为此重写通用 codec。
+- **小报文先看每包固定成本。** Direct UDP 每往返 9 次分配、4 次接收与 2 次发送调用；DNS 缓存命中仍约 14 次分配；SDK TUN TCP 每个 1,200 B 回环量约 11 次分配。吞吐不能按 worker 数外推：TUN 栈和 DNS 监听仍是单 owner。
+- **聚集已有批次有效；为了聚集而等待不一定有效。** 4 个就绪块合并 `writev` 省 3 次发送调用；单 UDP 数据报的 header + payload 换成向量，不减少调用，微基准还变慢。不加普遍 sleep/timer 聚包。
+- **不值得**现在做全局 SoA、pointer tagging、自写 SIMD、通用 slab 或 lock-free ring。既有结构已消除一些复制和队列分配；只优化测到的边界。优先级见末节。
+
+## 复现
+
+在 macOS 或 Linux 本机运行；不需要公网代理、真实 TUN、root 或 Python 第三方包。全模块构建，Python ≥3.9（不要用 `-O`，fixture 有完整性断言），代理用仓库锁定版本的独立本地对端；SSL 证书由 `openssl` CLI 临时生成。基线使用 SDK 公共库、优化构建带符号，不使用 ASan/TSan。先构建现有测试对端（也可传入已有的同版本二进制）：
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build --parallel
+ctest --test-dir build
+
+cmake -S . -B build-perf -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DSOLARIS_BUILD_TESTS=OFF -DSOLARIS_BUILD_BENCHMARKS=ON
+cmake --build build-perf --parallel
+H=build-perf/tests/bench/solaris_bench_host
+CASES=tcp,udp,ss,ss2022,vless-tls,vless-vision,tun-tcp,tun-udp,dns
+python3 tests/bench/relay.py "$H" --cases "$CASES" --workers 1,2,4 --flows 1,8,64 --repeats 5 \
+  --sing-box build/reference-tools/sing-box --xray build/reference-tools/main > baseline.jsonl
+python3 tests/bench/summarize.py < baseline.jsonl > baseline.csv
+python3 tests/bench/relay.py "$H" --cases tun-tcp,tun-udp --repeats 5 > tun-latency.jsonl
+build-perf/tests/bench/solaris_bench_experiments > experiments.csv  # --smoke 只做短验证
+
+# macOS：计数和采样分开跑，不使用这两次运行的墙钟速度作为基线。
+python3 tests/bench/relay.py "$H" --cases "$CASES" \
+  --sing-box build/reference-tools/sing-box --xray build/reference-tools/main \
+  --counts build-perf/tests/bench/libsolaris_bench_counts.dylib > counts.jsonl
+python3 tests/bench/summarize.py < counts.jsonl > counts.csv
+python3 tests/bench/relay.py "$H" --cases "$CASES" --workers 1 --flows 1 --repeats 1 --scale 50 \
+  --sing-box build/reference-tools/sing-box --xray build/reference-tools/main --sample-dir samples
+
+# 既有索引微基准（这里是 Debug；不与转发基线比较）。
+cmake --build build --target solaris_route_bench
+for i in 1 2 3 4 5; do build/solaris_route_bench; done
+```
+
+`relay.py "$H"` 默认只跑 TCP/UDP Direct、两种 TUN 和 DNS，无需 Go 对端；单轮冒烟可加 `--workers 1 --flows 1 --repeats 1`。`--compare-host /path/to/second/solaris_bench_host` 对同一格逐对交替 AB/BA。`SOLARIS_BUILD_BENCHMARKS` 默认 OFF，所有 benchmark 目标不注册 CTest、不安装。上述默认 Debug 构建在 macOS 验证 147/147 CTest 通过。Linux 若 GCC 15 优化构建报 `src/config/image/compile.c:19` 的既有 `-Werror=format-truncation`，仅给**独立 benchmark build**加 `-DCMAKE_C_FLAGS=-Wno-error=format-truncation`；不改全局编译策略。
+
+## 基线方法
+
+Apple M5 arm64、macOS 27.2.1、AppleClang 21.0.0、CMake 4.5.1、Python 3.14.7。每格 5 次，主矩阵和计数矩阵各 405 条，以同一次矩阵轮换起点、交替正反序；A/B 原型按格交替 AB/BA，微基准在同进程交替 9 次。**机器还有其他构建/测试任务**，频率、调度、Python、Go 对端、loopback 和 TCP 分段都会波动；给中位数与 min–max（完整 CSV 可由 JSONL 生成），不把差几个百分点当作加速。例：Vision 1w/1 流一次跌至 31 MiB/s，中位 402；不删除离群值。
+
+- TCP：公共 SDK SOCKS5 入站，每 worker 一个监听，驱动断言监听实际 owner 分布；暖连接后 64 KiB 写入并完整 echo，无建连/握手时间。延迟另测 1 KiB 往返。SS 使用 AES-128-GCM / 2022 BLAKE3 AES-128-GCM，sing-box v1.12.12；VLESS+TLS 也是 sing-box；Vision 使用 Xray 26.10.31 和真实内层 TLS 1.3 echo（不是单纯配置 flow 的明文测试）。Vision 与非 Vision 对端/内层不同，二者比值**不代表** raw 切换净收益。
+- Direct UDP：SOCKS5 UDP ASSOCIATE，每流一组稳定端口，1,200 B 负载（不计封装），每流一个 outstanding；校验数据及报文边界。TUN：独立 Python IPv4 peer → SDK borrowed packet I/O → TCP lwIP 或共用 TUN UDP codec/association（**UDP 不经过 lwIP PCB**）→ Direct；同轮跨流发一个 1,200 B 包再收齐，TCP 实际 SYN / ACK，延迟逐流从每个包提交计到其对应 echo 完整到达；会含同轮其它流的排队及解析。TUN 延迟取同矩阵独立 5 次补测（90 条；补测时机器更忙，不与吞吐 pass 推导每包耗时）。一次早期补测在同时预热 64 个 UDP 关联时丢回复并超时；最终改为逐关联预热，正式计时仍为 64 并发，补测完整通过。该路径含测试管道和 host 同步 API 的开销，不等于原生 utun/FD。
+- DNS：先通过同一公共监听向本地 UDP 上游查询一次，后续请求改 ID，检查答案与 TTL，断言上游次数不再增加；单 A 记录、无 EDNS/Hosts/Fake-IP。DNS 单 listener，1/2/4 workers 不表示响应处理分片。
+- 单/8/64 并发均复用预热流量；每个 workload 的字节与操作数稳定、JSONL 显式给出。吞吐按**单方向应用字节**（回传相同字节不再加一遍），DNS 报 requests/s；因此计数的分子包含 echo 双向。CPU 为 benchmark **宿主进程** `getrusage` 用户+内核时间，归一到每 MiB，不含 Python 客户/echo 或 Go 对端；RSS 为进程历史 `ru_maxrss`，budget peak 是引擎的逻辑高水位（不是 RSS，含未触页分配，不含部分库内存）。两者含预热/配置常驻；每格新进程。为容纳 64 流 Vision，宿主配置 128 MiB 引擎预算、每 worker 8,192 个资源上限，不宣称默认 16 MiB 也可跑同样负载。
+- Darwin 捕获进程在 `libSystem` 的 `malloc/calloc/realloc/posix_memalign`、`read/recv*`、`write/send*`、`readv/writev`、`memcpy/memmove` 动态调用。读包含空转/EAGAIN，没计 kqueue、STDIO 私有调用或未绑定符号，**不是全量 syscall、实际 heap 分配或所有复制**；计数打开时不用其 CPU/吞吐做比较。实际内核 I/O/事件调用另在 Linux 用 `strace` 抽查。macOS 的两个拷贝符号指向同一实现地址时 dyld 会合并观察，**只能看合计**，不可据 `memcpy=0` 或全部落在 `memmove` 推定没有复制或全是压缩搬移。下文另外按实现核对关键阶段的最低复制量。
+
+### 吞吐矩阵（中位数）
+
+每个格内 `1 / 2 / 4 workers`；除 DNS（千请求/s）外单位 MiB/s。全量指标的中位数、最小、最大由 `summarize.py` 输出。
+
+| 工作负载 | 1 流 | 8 流 | 64 流 |
+| --- | --- | --- | --- |
+| TCP Direct | 654.8 / 665.0 / 655.3 | 664.0 / 634.7 / 640.5 | 614.7 / 608.8 / 600.2 |
+| UDP Direct | 30.6 / 35.0 / 34.3 | 56.8 / 50.3 / 49.4 | 52.5 / 48.3 / 48.8 |
+| SS AEAD | 447.1 / 449.3 / 445.1 | 558.9 / 584.8 / 607.9 | 538.4 / 608.2 / 627.8 |
+| SS2022 | 466.0 / 460.0 / 465.6 | 574.7 / 620.7 / 683.3 | 630.6 / 721.3 / 741.5 |
+| VLESS+TLS | 409.7 / 411.6 / 401.0 | 482.5 / 531.5 / 576.7 | 488.7 / 566.5 / 612.5 |
+| VLESS+TLS+Vision | 401.7 / 415.0 / 401.3 | 305.5 / 312.0 / 322.7 | 284.4 / 297.0 / 298.4 |
+| TUN TCP | 15.9 / 15.3 / 15.4 | 23.2 / 21.9 / 21.3 | 21.3 / 21.8 / 21.2 |
+| TUN UDP | 25.3 / 25.4 / 25.1 | 40.7 / 38.1 / 36.4 | 47.9 / 45.5 / 41.9 |
+| DNS hit（kq/s） | 55.2 / 54.4 / 55.5 | 51.6 / 52.9 / 50.6 | 43.2 / 42.9 / 43.2 |
+
+### 1 worker / 1 流细目
+
+括号为 `min–max`。CPU、分配、读/写调用均以单方向 MiB 为分母；DNS 以 29 B 请求作 MiB 归一，跨协议看时应优先比较 14 次分配/请求。读写统计下方记作 `rx/tx`，不是吞吐方向。加粗的是最有区分度的开销。
+
+| 路径 | MiB/s | RTT p50 / p95（μs） | CPU ms/MiB | RSS / budget peak（MiB） | 分配 / MiB | rx / tx 每 MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| TCP | 655 (384–669) | 33.8 (31–71) / 39.7 (39–83) | 1.03 (0.97–1.40) | 3.22 / 0.65 | 690 (673–693) | 217 / 217 |
+| UDP | 30.6 (28.5–35.1) | 33.1 (29–44) / 48.4 (42–53) | 13.90 (12.18–15.20) | 3.22 / 0.75 | 7,864（恒定） | 3,495 / 1,748 |
+| SS | 447 (421–451) | 56.0 (55–57) / 65.4 (61–69) | 1.40 (1.39–1.44) | 4.52 / 1.50 | 1,054 (1,052–1,057) | 214 / 228 |
+| SS2022 | 466 (443–471) | 56.3 (54–57) / 64.9 (65–66) | 1.32 (1.32–1.33) | 4.58 / 1.52 | 971 (964–974) | 214 / 186 |
+| VLESS+TLS | 410 (352–418) | 58.6 (56–59) / 67.0 (63–103) | **1.75** (1.73–1.92) | 5.02 / 0.70 | **2,511** (2,506–2,518) | 222 / 209 |
+| Vision | 402 (31–406) | 61.3 (59–110) / 72.0 (68–144) | 1.51 (1.50–1.59) | 5.11 / 0.92 | 1,550 (1,548–1,556) | 244 / 244 |
+| TUN TCP | 15.9 (15.3–16.6) | 388 (143–493) / 1,026 (191–2,718) | **26.90** (25.03–28.87) | 3.36 / 0.60 | **9,612**（恒定） | 874 / 874 |
+| TUN UDP | 25.3 (22.3–26.2) | 141 (94–312) / 248 (115–1,156) | 21.38 (20.47–23.71) | 3.30 / 0.64 | 6,991（恒定） | 1,748 / 874 |
+| DNS hit | 1.53 (1.37–1.54) | 17.8 (16–18) / 26.8 (20–28) | 313 (313–353) | 3.30 / 0.71 | **506,209**（恒定） | 72,316 / 36,158 |
+
+按 1w/1 流另一个计数 pass 观察到的 **`memcpy+memmove` B / 单方向应用 B**（含头部、元数据、测试宿主 emit 复制，不计内联及内核复制）：Direct TCP **2.003**，Direct UDP **2.738**，SS/SS2022 **3.014/3.010**，VLESS+TLS/Vision **10.016/7.013**，TUN TCP/UDP **11.419/8.045**，DNS **106.656**（29 B 请求作分母，主要是固定成本，不是网络扩大率）。这九个数在各自五轮中不变。整个 Darwin 矩阵未观测到 `readv/writev`（合计计数 0；测试不走 native TUN FD，UDP 的 `sendmsg` 每次只有一个 slice）。
+
+4w / 64 流对比：TCP 600 MiB/s (564–630)，p95 5.66 ms，分配 671/MiB；VLESS+TLS 613 MiB/s (587–637)，p95 6.65 ms、CPU 3.69 ms/MiB、2,492 分配/MiB、RSS/budget 14.91/6.67 MiB；Vision 298 MiB/s (279–316)，p95 7.72 ms、CPU 3.15 ms/MiB、RSS/budget 18.70/20.57 MiB。UDP 分配仍恰好 9 次/往返；TUN UDP 跨 owner 的分配由 8 涨至 9.5 次/往返（6,991→8,301/MiB），CPU 21.4→36.1 ms/MiB。TUN TCP/UDP 4w/64 流补测 p95 中位 25.03/9.21 ms（20.15–41.13 / 6.84–23.27），包含管道与 fixture 排队。DNS 1.20 MiB/s (1.18–1.20)，约 43.2 kq/s，p95 2.89 ms、13.66 次分配/请求。并发延迟包含客户端线程竞争，不能作为单独的核心调度 SLA。
+
+## 热点与复制账本
+
+`sample` 采样间隔 1 ms，每路独立跑长一些的负载。等 socket/管道/cond 占多数，栈样本用于定位而非精确 CPU 百分比。基线/原型逐路径核对预算、借用与 stop/cancel，不用绕开保护策略的 syscall 做生产推荐。
+
+| 边界 | 观测及依据 |
+| --- | --- |
+| TCP / buffer | `src/runtime/memory/buffer.c:79,116,132,150`：预算 CAS、allocator、publication/refcount；不是每次接力都拷贝。`src/transport/socket/tcp.c:155,179,361–384` 直接接收到内存、异步单片 retain，`src/flow/tcp/relay.c:130` 转交 slice。Direct 栈 top 有 104 个 `write`、56 个 `read` 样本，常见 `uv_async`/relay 回调。实际 SDK SOCKS5 并非零复制：`src/adapters/inbound/proxy/server.c:617–630` 仍把已连接客户字节拷入解析区，`server.c:524–531` 再拷出 owned buffer，正是计数里的约 2 B/B。 |
+| UDP / association | `src/transport/socket/udp.c:107–150,188–224,277` 每次 alloc 回调给 64 KiB，连 EAGAIN 也可能配一次；分配容量不是复制字节。`src/flow/udp/association.c:144,610,814,1146–1207` 扫 association/mapping、创建队列节点；`src/adapters/inbound/proxy/udp.c:74–91,132` 入向 slice 不复制，回复拼头必复制一次 payload（≥1 B/B，仅此处）。`src/core/io/channel.c:62–75` 顺序调用接受前缀，不是 native batch。样本常见 `recvmsg/sendmsg`、association 回调与时间戳；没有把查表时间证实为这组流量的主项。 |
+| SS / record filter | `src/transport/stream/filter.c:148–158,265–293,352` RX 把 wire 拷进连续区，每 wire 字节至少一次；仅尾部不足时搬移剩余，不能把每次拼接算成 `memmove`。`src/adapters/outbound/shadowsocks/stream.c:19,25,76–86,119–125` seal/open 写到新 buffer，是必需的变换，不等价额外 memcpy；AES-GCM 在 SS/2022 采样中实际出现 ARMv8 内核（解密 15/17 样本）。BLAKE3 当前构建走 portable（`cmake/SolarisDependencies.cmake:219–223`），AES SS2022 TCP 主要在派生而非每个固定记录调用它，不能套大文件哈希吞吐。 |
+| VLESS / TLS / Vision | `src/adapters/outbound/vless/stream.c:50–67` 纯 payload encode 多复制一次；RX 先走 shared filter 再复制一次。`src/transport/tls/tls.c:346–404,432–465,534–567` BIO read/write、SSL read/write、raw 交接后非 pending 字节仍会复制；真实 TLS 栈可见 `_platform_memmove` 23 样本、AES 汇编 35 样本。Vision 采样实见 `read_raw_data`（`tls.c:447,456,463`）；`src/adapters/outbound/vless/vision/codec.c:77,91,115,131` padding 结束后仍复制，`src/adapters/outbound/vless/vision/tls.c:39` ServerHello 解析另有有界缓冲，不能在 raw 交接前跳过验证。 |
+| 其他 record codec / HTTP/2 | **源码检查，不是负载归因。** Trojan TCP 的 `src/adapters/outbound/trojan/codec.c:60,65` 与 VLESS 同类；AnyTLS 的 `src/adapters/outbound/anytls/session.c:74,132`、`padding.c:89–95` 需要组帧，`src/transport/session/pool.c:191–192` 懒压缩。naive `src/adapters/outbound/naive/protocol.c:111–157` padding 前后可区分，`src/transport/http2/client.c:223–230,261,305–307,366,485` nghttp2 回调数据进有界块、provider 拷入 frame、mem_send 输出存活期短而复制；没有 DoH/naive HTTP/2 profile，不建议修改 nghttp2 私有 API。 |
+| TUN / lwIP | SDK 外部线程每包 `uv_*init`, post, wait, destroy（`src/runtime/config/sources.c:372–405`）；样本有 cond/wake、`_platform_memmove` 23 样本、TCP checksum 6 样本。TCP 字节账本：`src/stack/tun/lwip/stack.c:125–140,255–257,334–343,464–471` host IP→pbuf、pbuf→owned stream buffer、`TCP_WRITE_FLAG_COPY`、链→连续出包；往返至少 4 B 用户态 payload memcpy/B（不含首部、重发、stdio/内核）。UDP `src/adapters/inbound/tun/inbound.c:527–543,199–205` 入向 payload copy + `src/codec/ip/packet.c:139–155` 回包重建至少 2 B/B；UDP 不经过 TCP bridge。跨 owner 的 TCP bridge 优先 retain（`src/transport/stream/bridge.c:236–244`），只有借用 view 上下文时需要建 owned buffer。 |
+| DNS / 路由 | hit 仍经 `src/dns/cache/cache.c:259–289`：find + TTL 重写的完整 RR 临时数组 + 序列化；`src/dns/service/service.c:728–740` 立即 parse 成 wire，再由 listener 渲染（`src/dns/listener/listener.c:331–343,427`）。看见发送 syscall ≫ cache 函数样本不足以证明 cache 无优化空间。route job `src/policy/route/job.c:225–231,319` 每新流/首个 UDP 计划分配，稳态基本没命中采样；`src/policy/route/index.c:144–211` 已用无分配域名哈希/flat CIDR trie/residual 剪枝。既有 Debug 微基准 5 次、规则 10→100,000：domain miss 中位 232→190 ns（min–max 210–582 / 158–249），CIDR miss 16.5→16.4 ns（11.1–19.5 / 14.6–21.1）。该 miss 只触及很短路径，不能推广到 residual、多规则命中或真实新建流。 |
+
+## 同进程微基准与丢弃原型
+
+`experiments.c` 留作可复现基准，不是候选生产代码。A/B 的中位数与 min–max（ns/次，两个 gather 测试分别是 4 块或 1 datagram；另外每行单位见下）：
+
+| 实验 | A → B（中位 [min–max]） | 与耗时无关的证据和限制 |
+| --- | --- | --- |
+| buffer cache，1,200 B / 64 KiB | 44 [40–123] → 16 [15–24] / 198 [181–268] → 34 [20–47] | 各 131,072 → 0 次底层 malloc；分别留下 **78.5 KiB / 4.00 MiB**（64 块）；仍付预算、对象头、refcount，单 owner 热复用，内核写入整块未计。 |
+| 1,200 B 整片复制 vs retain+slice | 59 [52–119] → 10 [10–13] | 10⁶ 次分配、1.2 GB memcpy → 0；要求原字节不变，异步下可能滞留整个大 backing，不能外推到 AEAD。 |
+| `write` ×4 vs `writev` ×1，AF_UNIX stream | 2,918 [2,613–4,389] → 1,485 [1,456–2,276] | 每轮 4→1 发送、1 接收。同一时刻已经有四个待发 slice，不含排队等待、真实 TCP/libuv ack。 |
+| header/payload memcpy+`write` vs 单 `writev`，AF_UNIX datagram | 1,088 [995–1,792] → 1,273 [1,116–2,816] | 同样 1 写/1 读，少 1,200 B 拷贝但配向量更慢；不建议单为 SOCKS5 UDP 头引入新通用 ABI。 |
+| packet checksum 16-bit 累加 → portable 宽累加 | 112 [102–173] → 26 [25–50] | 固定约 1,200 B、覆盖奇数长度/未对齐，校验结果逐长度相同；无需手写向量。孤立约 4× 不是完整 TUN 加速。 |
+
+**端到端 throwaway 原型**（临时重编对象、替换基准宿主加载的库；不交付，亦未改 `src/`）：
+
+1. **已完成 SOCKS5 握手、无待排空 prefix**：不进入解析区，将已 publish 的独占读回调 payload retain 后仍走同一 deferred callback。1w/1 流，观察到 `copy+move` **2.003→0.003 B/B**、分配 **693→563/MiB**（配对 −18.85%，−19.39% 至 −18.52%）；8/64 流均少约 19%。没有插桩时，吞吐配对中位（1/8/64 流）+1.4%/+2.8%/−7.2%，min–max 分别 −84% 至 +5%、−3% 至 +4%、−27% 至 +9%；宿主 CPU 中位 −2.9%/−4.0%/−2.9%，只有 8 流 5 对都下降（−7.0% 至 −1.5%）。收益主要是复制/分配不是稳定墙钟。
+2. **VLESS/Vision TX**：无 padding、完整 buffer 的 encode retain 后传 carrier，部分 slice 不变。1w/1 流：VLESS 2,492→2,362 次分配/MiB（配对 −5.27%，−5.49% 至 −4.87%）；Vision 1,561→1,417（−9.30%，−10.74% 至 −8.75%）；8/64 流也一致少约 5%/9–10%。语义上省一个命中时的 payload memcpy。墙钟配对中位（1/8/64 流）VLESS −0.7%/+1.8%/−1.7%，Vision −7.7%/+5.5%/−1.3%，范围跨零且背景负载不均；没有稳定 CPU 加速。
+3. **TUN portable checksum**：在 `packet.c:6–12` 用宽累加（保留伪首部初值），不动 lwIP。5 对 1w/1 流 TUN TCP/UDP，CPU 配对中位 −0.6%/−0.7%（−17.3% 至 +26.5% / −10.5% 至 +11.9%）；吞吐 +21.2%/+5.9%（−7.1% 至 +95.5% / −35.9% 至 +34.0%）。8/64 流方向不一致。整条路径无可靠收益，不以孤立 4× 立项。
+
+## 十项决策
+
+| 技术 | 现状 → 适用点（及预期） | 复杂度和裁决 |
+| --- | --- | --- |
+| 1. In-place | `src/runtime/memory/buffer.c:171–183` 只允许 unique/unpublished；`src/codec/ip/packet.c:100–125` 已原地 tuple/checksum 改写，system backend 仍复制借用输入至 scratch（`src/stack/tun/system/stack.c:351–354`）。SS `stream.c:76–86,119–125` 用独立输出；重叠且带 tag/padding 的空间、鉴权失败时状态/明文回滚未验证。 | 已有可安全使用的模式。TUN 构包一次完成可小改；**不值得**普遍改用可变缓冲，AEAD in-place **以后**才考虑（只限该库承诺的精确 alias + 自有 scratch）。不能按 refcount=1 猜测可改。 |
+| 2. SoA | `src/policy/route/internal.h:14–60` 将域名字符串/dup、CIDR arrays、residual 按用途分开（节点内部仍 AoS）。路由和关联热点候选 `src/policy/route/index.c:144–211`、`src/flow/udp/association.c:144,610`。后者链扫大表应优先改算法，分列无法消除 O(n)、也不利于拿到整个条目。 | **不值得**整体换布局。先做 64/512/1,024 高 cardinality PPS 对照，确认扫表之后才考虑紧凑 key/index（不改语义，需测 x86/ARM 缓存）。 |
+| 3. Ring buffer | `src/runtime/engine/engine.c:534,787`、`src/runtime/executor/executor.c:335–336,469–471`、`src/observe/log/service.c:91–95` 已用有界 ring；`src/platform/tun/wintun.c:50–74` 使用平台 ring。filter/session 的 `memmove` 只在 tail 不足时发生（`filter.c:155`, `pool.c:191`）。UDP per-association FIFO 在 `association.c:814,1146,1205`，小 bulk ring 或许少分配。 | filter/session **不值得**先环化；会把连续 codec 变成跨 wrap iovec/二次复制。UDP **以后**：有拥塞队列深度证据再试小环，不能为每空闲关联预付 64 槽或替换 stop 预留完成链。 |
+| 4. Buffer pool | `tcp.c:155`/`udp.c:107` 新分配每次读取；没发现通用 payload recycle，已有 lwIP scratch/有界接收区不等同于池。UDP 每往返 9 alloc，其中典型 4 次 RX alloc 回调含 2 次空读；若只回收这类块，可去掉最多 4/9 底层分配。 | **现在做小实验**：限定 UDP RX 一个 size class、cap/回退、owner 可观测；空缓存也占预算；跨 owner 最终 release 需可撤销的 owner 回收或直接 free。64×64 KiB 不适合作默认/worker。ASan 要能发现池内 UAF，先测 4–8 槽，不动所有缓冲。 |
+| 5. Memory pool | `src/config/image/memory.c:5–34` arena 批量销毁但每元素 allocate；`src/stack/tun/lwip/port/lwipopts.h:48` memp 按预算 allocator，不是固定 slab；scope 有预留完成节点，不等同普通对象池。候选 `association.c:1146` packet nodes、`tcp.c:375`/`udp.c:202` I/O requests。 | **以后**：不用通用 malloc replacement；先做单类型 owner freelist 估算 −1 分配/操作，核对对齐（`src/runtime/memory/alignment.h:9–18`）、失败注入、取消与延迟完成。无就绪队列/重用证据时不值得。 |
+| 6. Zero copy | 已有 `solaris_slice_t`（`src/contracts/io/buffer.h:35–39`）、Direct TCP retain 以及 SOCKS UDP 入向 slice。先做上表 SOCKS5/VLESS/Vision 整 buffer，评估 Trojan/naive identity 分支；TLS 下层 raw（`tls.c:432–465`）只有未喂入、没有 SSL pending 才可透传。TUN pbuf 无复制会把最后 ACK/重传与宿主借用绑定。 | **现在做**窄范围 immutable pass-through；不是 kernel zero-copy。`splice/sendfile/MSG_ZEROCOPY` / TLS offload/Wintun 跨域 **不值得**：会引入操作系统特有的所有权/电平/补齐路径，EAGAIN/half-close 和预算难于验证。 |
+| 7. Pointer tagging | 未发现数据面 pointer tag。`src/policy/route/internal.h:6–23` 使用显式 flags/index/sentinel；`src/runtime/memory/buffer.c:15–27` 的对齐/引用头不等于可用 tag。即使能压缩少数指针，TCP/UDP 的实测主要仍在 syscall、分配和复制。 | **不值得**。会把生命周期/FFI 与地址位、MSVC、arm64e PAC/ABI、ASan/HWASan 绑死；传指针的热路径没有已经证明的收益。 |
+| 8. Scatter/gather / batch | `src/platform/tun/posix.c:50–60` 已用 `writev` 发送 AF 前缀 + 包；libuv 可合并 TCP 队列，但 Solaris `tcp.c:381–382`/`udp.c:211–212` 当前单片；`udp.c:277` 未开 `UV_UDP_RECVMMSG`。Linux 试验已就绪 4 包可将 TX/RX 由 4+4→1+1，GSO 只缩发送端。 | **以后（仅有排队证据时）**。收包 slab 与借用 slice、`UV_UDP_MMSG_CHUNK/FREE`，sendmmsg 部分接受、per-destination/GSO MTU、socket policy、零长数据报、callback 顺序须守原契约。Windows 通过 libuv/WSABUF 能力，不模拟 `mmsg`；小包即时默认行为不加延时。先做 native TCP 已有 backlog 或 Linux UDP 饱和测试，单包前缀替换本次不值得。 |
+| 9. SIMD | 动态 AES 汇编已在本机采样；BoringSSL 的 MSVC 配置无 asm（`cmake/SolarisDependencies.cmake` 中 `OPENSSL_NO_ASM`）。`src/codec/ip/packet.c:6–29` 宽字 portable 原型比自写 ARM NEON/x86 SSE/AVX 更容易；lwIP checksum 是另一实现。 | **不值得**当前自写 SIMD。宽字小改仅在真实包源 profile 显著时再做，校验 odd 尾、未对齐、IPv6 pseudoheader/分片边界；需 x86/ARM/Windows 和 ASan/UBSan。不可由 M5 推定 MSVC crypto 瓶颈。 |
+| 10. Tagged union | `src/contracts/dns/wire.h:47–60` `kind + union`；`src/contracts/module/config.h:21` 也有 typed config union。`src/contracts/io/address.h:9–15` IP/name 同时占空间，union 仅省小段、最大成员仍决定 footprint；packet metadata 如采用热字段/冷域名分离需另行验证。 | **不值得**用 tag/union 替代多态 vtable（破坏模块隔离）。新的互斥内部对象自然用 tagged union，显式判别、初始化活跃成员、无 pointer bit 或 UB；DNS 的大 SOA union 不会凭改 tag 解决热 A 记录开销。 |
+
+## 排期（最多六项，不引入兼容层）
+
+| 顺序 | 变化、预期、成本 | 验证门槛 |
+| --- | --- | --- |
+| 1 | **在统一物理 TCP socket 策略验证 `TCP_NODELAY`。** Linux A/B 见下，macOS 无大幅同类现象；先用交互负载和持续流拆开验收，合适才改变默认。两处 owner 上的 native option，无协议旁路、小改。 | accepted/connect 都覆盖、不能覆盖宿主显式策略；Linux/macOS/Windows 的真实 RTT、连接策略/失败回退/半关闭，1 KiB RTT 与 64 KiB 交互及充分流水线，验证 PPS、CPU、面向带宽场景的包数上限。 |
+| 2 | **复用已连接 SOCKS5 入向和 VLESS/Vision TX 的完整 immutable buffer。** 分开合并两个可测小改（−2 B/B 和约 −19% 分配；另两分支 −5%/−9–10% 分配），不改 stream 接口、不保证 MiB/s。Trojan/naive 仅在相同契约成立后独立做。 | SOCKS、`vless_*`、TLS raw 和失败分配/取消/半关闭/stop 合约，5+ 次 AB/BA；保持首包和 handshake/parser/半关闭顺序、read pause，检查 partial slice 和 backing 保活。 |
+| 3 | **批量提交 SDK packet I/O 已到达的包。** 将同一 source/generation 的 K 个借用包放一次 owner admission，不让借用越过返回；K=8 理论 8→1 次 post/wait/锁对，复制不变。Windows/Apple/Linux 共用 owner 策略；中等成本，无兼容 shim。 | 原生 FD 与公共 packet I/O 分测，1/8/64 流、ACK/backpressure/reload/stop 竞争，测每包 post/wake 和 CPU、p95；低负载 K=1 不等批，且 batch 上限不能绕过工作与内存预算。 |
+| 4 | **DNS cache hit 去掉一份临时 RR 数组/一轮重解析。** 先只做 owner 同步的少量 RR，有界 scratch 或 encoder 直接读不可变 RR 并覆写 TTL；结构性复用至少目标 −1 alloc/请求（当前约 14），不要在共享响应上原地改 ID。中等成本。 | `dns_cache/wire/listener/lookup`，CNAME/负缓存/EDNS/大小写/截断/opaque compression/TTL/过期及取消。多记录和 stale 同跑，确认 budget/栈空间、仅一次上游请求、实际分配下降。 |
+| 5 | **UDP RX 有界复用小池**（只做 per-owner 对照后合并）。先验证能覆盖空读与回调释放，分配上界 −4/往返、64 KiB 槽和预算高水位并报；若无稳定 CPU 或 RSS 超过上限则不落地。中等成本。 | 64/512 associations、包长 0/1,200/接近协议上限，IPv4/IPv6、送收并发、压满预算与 stop；TSan/ASan 下跨 worker 归还、generation、EAGAIN 不丢有效包。 |
+| 6 | **仅为已有 backlog 做 native gather/mmsg。** 先量直接通道提交时真实队列深度及批大小；实验的 4→1 不代表目前 1 包/每 lane 会有效。如无吞吐饱和证据，不启用 GSO/新队列。中到高成本，局限物理 socket backend。 | Linux strace、应用 PPS 与 CPU、丢包/延迟、混目的地址/MTU/部分发送；macOS/Windows 独立验证，保持 accepted prefix/逐请求实际完成。 |
+
+旁路小修：`src/codec/ip/packet.c:149–153` 新建 UDP 包立即对自己走 `solaris_ip_rewrite` 又 parse 一次；可在已知字段上直接完成地址、长度与校验（目标少一次解析，不承诺墙钟）。`src/runtime/executor/executor.c:259–273` 已去重 completion，但同 owner pump 仍可能多次 `uv_async_send`；只先统计 empty→nonempty、loop 内和跨 owner 的唤醒，避免破坏 deferred 顺序/stop 公平。若连接建立率而非字节吞吐成为问题，单列 route job/索引及观测对象分配测量，不根据此次暖流结果重新布局。
+
+## 平台补充及未覆盖项
+
+Linux aarch64 Lima VM（Ubuntu、7.3.0-9、GCC 15.3），用同一公开 SDK 宿主完成默认五种工作负载的 1/2/4 workers × 1/8/64 流 × 5 次，共 225 格次；未在 VM 再建 Go 对端。该轮宿主与 VM 其他任务同机高噪声，只作可运行验证，不跨 macOS/VM 比较。1w/1 流 UDP/TUN TCP/TUN UDP 中位 17.0/7.3/9.7 MiB/s（1.1–19.3 / 0.6–9.1 / 3.5–13.0）；DNS 33.6 (3.8–35.1) kq/s。Linux `ru_maxrss` 可带入 launcher 水位（本轮多个相邻进程同为 58.3 MiB），不据它比较核心内存。
+
+- **TCP_NODELAY：另一个丢弃原型。** 原路径没有设置，临时在 `src/transport/socket/tcp.c:217` 成功 connect、`:556` 成功 accept 两处调用 `uv_tcp_nodelay`（不改保护/绑定）。Linux 1w/1、8、64 流的 TCP Direct、5 对 AB/BA：1.48 [1.45–1.49] → **201 [173–259]**、11.70 [11.56–11.81] → 293 [230–373]、91.95 [88.84–92.62] → 201 [123–383] MiB/s。单流 64 KiB bulk echo 约 42 ms/块 → 0.31 ms/块，与 Nagle 配合 delayed ACK 的典型尾延迟一致（未量 ACK 定时器）；1 KiB RTT p50 104→131 μs，没有小包 RTT 获益。64 流总 CPU 中位反而 91→140 ms，相同字节更密集地提交。macOS 同变体 5 对（1/8/64 流）吞吐中位变动 +4.8%/+14.6%/−19.6%，各格 min–max 均跨零。不是无条件打开的依据；验证非 loopback、拥塞及不同读写尺寸。
+- **Linux mmsg / GSO：真实 syscall，非 Solaris 接线。** `experiments.c` 用 AF_INET loopback、固定 4×1,200 B、都已排队。9 对 `write+read` 4+4 → `sendmmsg+recvmmsg` 1+1，中位 16.58 [10.40–37.76] → 11.88 [8.39–24.74] μs/批（配对约 −21%）；GSO `UDP_SEGMENT` 4+4 → 1+4，不开 GRO，14.23 [10.45–33.11] → 8.95 [6.25–22.05] μs/批（配对约 −33%）。GSO 已有连续、等长/同目的数据，未把组包代价量进去。没有证据说明现有 association 在小 RTT 或分散 socket 上能凑到四包，不把结果乘到生产 PPS。
+- **Linux 实际 syscall 抽查。** `strace -f -c -e trace=read,readv,write,writev,%network,epoll_wait,epoll_pwait -o trace.txt "$H" "$@"` 包进单独的宿主脚本，然后 `relay.py ./trace-host --cases udp --workers 1 --flows 1 --repeats 5`（输出文件按 PID 区分）。每进程 2,048 个计时 echo + 1 暖包 + 128 延迟包，另含启动/关闭：`recvmsg` 8,708（错误/空转 4,354）、`sendmsg` 4,354、`epoll_pwait` 6,554 [6,552–6,554]。仅所列 syscall 中位 **21,852 [21,850–21,852]**，约 **8,771/MiB**（按 2,177 × 1,200 B 归一）；剔除非网络调用后的主要两项合计 **5,243/MiB**，符合 Darwin 的 4 读 + 2 写/echo。`strace` 扰动时间，不取该轮吞吐。`perf stat -e instructions,cycles true` 受 VM `perf_event_paranoid=4` 限制，未测 PMU 指令数。
+
+未测 Windows/MSVC/Wintun、Apple NE 真机、x86/ARM SIMD 对比、公网 RTT/丢包、TLS/route 冷启动、真实 TUN FD、DoH/naive/AnyTLS/Trojan 的完整吞吐，也未测设备能耗。保留 `tests/bench/` 的公开宿主、运行驱动/汇总、计数与同进程实验；丢弃单独编译的本地原型与构建、测量产物。
