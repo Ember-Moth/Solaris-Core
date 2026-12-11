@@ -98,10 +98,12 @@ class Harness:
         time.sleep(0.05)  # let the peer observe the final close/RST before sampling
         stats = peer.stats()
         # A client that correctly rejects a response closes while the peer may
-        # still be writing; that write failure is the peer's, not a fault.
-        closed = ('use of closed network connection', 'broken pipe', 'connection reset by peer')
+        # still be reading or writing; that I/O failure is the peer's, not a
+        # fault. The last two are Winsock's WSAECONNABORTED/WSAECONNRESET.
+        closed = ('use of closed network connection', 'broken pipe', 'connection reset by peer',
+                  'aborted by the software in your host machine.', 'forcibly closed by the remote host.')
         assert not [b for b in stats['bad'] if not b.startswith(tuple(allowed_bad))
-                    and not (b.startswith('write:') and b.endswith(closed))], (specs, stats['bad'])
+                    and not (b.startswith(('read:', 'write:')) and b.endswith(closed))], (specs, stats['bad'])
         if result is not None:
             assert result['callbacks'] == result['accepted'], (specs, result)
             assert result['allocation_failures'] == 0 or any(f.startswith('--fail') or f.startswith('fail-alloc') for f in flags), result
