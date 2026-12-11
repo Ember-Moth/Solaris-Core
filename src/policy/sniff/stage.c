@@ -96,8 +96,8 @@ solaris_status_t solaris_sniff_compile(const solaris_config_view_t *view, solari
     solaris_sniff_config_t **out, const solaris_config_sink_t *diag)
 {
     *out = NULL;
-    int enabled, override;
-    uint64_t timeout, limit;
+    int enabled = 0, override = 0;
+    uint64_t timeout = 0, limit = 0; /* MSVC C4701 cannot follow the rc chain. */
     solaris_status_t rc = solaris_config_bool(view, "sniff", 0, &enabled, diag);
     if (rc == SOLARIS_OK) rc = solaris_config_bool(view, "sniff-override-destination", 0, &override, diag);
     if (rc == SOLARIS_OK) rc = solaris_config_uint(view, "sniff-timeout-ms", 300, 1, 60000, &timeout, diag);
