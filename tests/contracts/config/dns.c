@@ -295,8 +295,16 @@ static void encrypted_contract(void) {
     for (size_t i = 0; i < sizeof(unsupported) / sizeof(*unsupported); ++i)
         invalid(unsupported[i], SOLARIS_ENOTSUP);
 #else
+#if SOLARIS_HAS_DNS_DOT
+    solaris_config_release(valid(ENC "tls://127.0.0.1\n"));
+#else
     invalid(ENC "tls://127.0.0.1\n", SOLARIS_ENOTSUP);
+#endif
+#if SOLARIS_HAS_DNS_DOH
+    solaris_config_release(valid(ENC "https://127.0.0.1\n"));
+#else
     invalid(ENC "https://127.0.0.1\n", SOLARIS_ENOTSUP);
+#endif
 #endif
 #undef ENC
 }

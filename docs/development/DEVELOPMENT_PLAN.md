@@ -1185,13 +1185,15 @@ M4-02 本机验收（macOS arm64、AppleClang 21）：Debug 共享、Debug 静�
 | M5-01 | M5 | 已接入可裁剪 Trojan TCP/UDP，使用共享出站 TLS；`trojan_codec_contract`、`trojan_config_contract` 验证线格式边界与离线配置，`trojan_interop_contract` 经 `.conf` → SDK 对接固定 sing-box v1.12.12，验证双 worker TCP、UDP 多目的/双栈/域名及失败路径。HTTP outbound、VMess 等仍待逐项接入及 G-MODULE/G-INTEROP 验收 |
 | M5-02 | M5 | WS/gRPC/HTTP Upgrade/XHTTP，REALITY/ShadowTLS/Restls/JLS 与额外安全/指纹组合；按 TLS 补丁设计和独立对端逐项验收。已接入严格 ShadowTLS v3 流插件：SS AEAD/2022 TCP 与 UoT v2 经 `.conf` → SDK 对接固定 sing-box，负向用例验证握手失败不发送 SS 数据。共享 TLS REALITY 已接入并可独立裁剪：固定 Xray 验证 VLESS/XUDP 与 Vision 双向 raw，固定 sing-box v1.12.12 验证 AnyTLS/UoT；负向用例确认认证失败不发送代理数据。其余组合仍待逐项接入 |
 | M5-03 | M5 | Windows/Linux/OpenHarmony 宿主接口、绑定与产物；各平台独立构建和设备验收 |
-| M5-04 | M5 | 有明确宿主需求的新协议进入独立模块任务，包括 Snell/SSR/WireGuard/Naive 等需要专门后端的能力；先记录依赖与支持边界 |
+| M5-04 | M5 | 已接入独立可裁剪的 NaiveProxy HTTP/2 出站（不含 HTTP/3/QUIC），复用 TLS、共享 HTTP/2 client、session pool、record filter 和 UoT v2；`naive_config_contract`、`naive_protocol_contract`、`naive_interop_contract` 验证离线配置、线路、多流、fast open 及固定 sing-box v1.12.12 的双向 UoT。共享 client 额外验证明文 h2c、TLS、流控、RST/GOAWAY；下一消费者为 XHTTP。详见 [Naive HTTP/2 基线](TLS_BACKEND.md#naive-http2-connect)。Snell/SSR/WireGuard 等按明确宿主需求另排 |
 | M6-01 | M6 | QUIC backend、Hysteria2/TUIC/DoQ/HTTP3 等按实际需求顺序接入，不能绕过 socket/protect 服务 |
 | M6-02 | M6 | 额外链式代理、更多高级规则与协议组合；不突破公共依赖边界 |
 | M6-03 | M6 | 串行栈瓶颈测量、可隔离/分片栈后端验证及 worker 分配优化 |
 | M6-04 | M6 | 1/2/4 workers、普通/批量 I/O、单流/多流/Mux 性能测量；以数据确定默认值与预算 |
 
 M5-01 Trojan 本机验收（macOS arm64、AppleClang 21）：Debug 共享、Debug 静态及 ASan/UBSan 完整测试各 124 项；Release 构建和三个 Trojan 契约通过。单独关闭 Trojan、关闭 TLS 及 CI 六种模块裁剪均验证；未运行 Windows/MSVC 或 Linux 原生测试。
+
+M5-04 Naive 本机验收（macOS arm64、AppleClang 21）：Debug 共享、Debug 静态、ASan/UBSan 和 Release 均通过 147 项测试。经 `.conf` → SDK 对接未修改的固定 sing-box，覆盖同载体并发 TCP、双向 UoT v2 与错误凭据；受控对端验证每条 CONNECT 都可提前发 DATA，以及 ALPN、截断帧和载体故障。尚无 Windows/MSVC、Linux 原生运行或真实 NaiveProxy/Caddy 的证据。
 
 以上按实际需求与测量结果选取增量任务；未排期的协议、平台与策略不构成当前阶段缺口。没有独立互通证据的组合保持未验证。
 

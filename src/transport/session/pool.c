@@ -2,7 +2,7 @@
 #include <assert.h>
 #include <string.h>
 
-typedef struct session session_t;
+typedef solaris_pooled_session_t session_t;
 typedef struct child child_t;
 enum { REQUEST_CONTROL, REQUEST_OPEN, REQUEST_DATA, REQUEST_END };
 typedef struct request {
@@ -23,14 +23,14 @@ struct solaris_session_pool {
     size_t count;
     int retired, accepted;
 };
-struct session {
+struct solaris_pooled_session {
     session_t *next;
     solaris_session_pool_t *pool;
     solaris_scope_t scope;
     solaris_deferred_t pump;
     solaris_deadline_t *idle;
     solaris_stream_t *carrier;
-    void *codec;
+    void *codec, *native;
     child_t *children;
     size_t child_count, pending_bytes, pending_requests, control_requests;
     request_t *head, *tail;
@@ -41,7 +41,7 @@ struct session {
     uint32_t next_id;
     uint64_t idle_expires;
     solaris_status_t status;
-    int connected, writing, carrier_eof, close_requested, linked, idle_tracked;
+    int connected, writing, carrier_eof, close_requested, linked, idle_tracked, retired;
 };
 struct child {
     child_t *next;
@@ -140,7 +140,7 @@ static void expired(void *context, solaris_status_t status)
 static void idle_expired(void *context, solaris_status_t status)
 {
     session_t *s = context; s->idle = NULL;
-    if (status == SOLARIS_OK && s->children == NULL && s->head == NULL) fail(s, SOLARIS_OK);
+    if (status == SOLARIS_OK && s->child_count == 0u && s->head == NULL) fail(s, SOLARIS_OK);
     else collect_idle(s);
     solaris_scope_release(&s->scope);
 }
@@ -149,18 +149,23 @@ static void cancelled(void *context)
     session_t *s = context;
     if (!s->close_requested) { s->close_requested = 1; s->status = SOLARIS_ECANCELLED; }
     if (s->idle != NULL) solaris_deadline_cancel(s->idle);
-    if (s->carrier != NULL) (void)solaris_stream_close(s->carrier);
-    schedule(s);
+    if (s->pool->options.native != NULL) {
+        if (s->native != NULL) s->pool->options.native->cancel(s->native, s->status);
+    } else {
+        if (s->carrier != NULL) (void)solaris_stream_close(s->carrier);
+        schedule(s);
+    }
 }
 static void destroyed(void *context)
 {
     session_t *s = context; solaris_session_pool_t *pool = s->pool;
-    assert(s->children == NULL && s->head == NULL && s->carrier == NULL);
+    assert(s->child_count == 0u && s->children == NULL && s->head == NULL && s->carrier == NULL);
     if (s->linked) {
         session_t **p = &pool->sessions; while (*p != s) p = &(*p)->next;
         *p = s->next; pool->count--;
     }
     if (s->codec != NULL) pool->options.codec->destroy(s->codec);
+    if (s->native != NULL) pool->options.native->destroy(s->native);
     event_clear(&s->event); solaris_memory_free(s->receive); solaris_memory_free(s);
     if (pool->retired && pool->count == 0u) solaris_scope_cancel(&pool->scope);
     solaris_scope_release(&pool->scope);
@@ -329,8 +334,8 @@ static void schedule(session_t *s)
 }
 static void collect_idle(session_t *s)
 {
-    if (s->children != NULL || s->head != NULL || s->writing || s->close_requested) return;
-    if (s->pool->retired || s->next_id == UINT32_MAX) { fail(s, SOLARIS_OK); return; }
+    if (s->child_count != 0u || s->head != NULL || s->writing || s->close_requested) return;
+    if (s->pool->retired || s->retired || s->next_id == UINT32_MAX) { fail(s, SOLARIS_OK); return; }
     if (s->pool->options.idle_check_interval_ms != 0u) {
         if (!s->idle_tracked) {
             uint64_t now = solaris_executor_now_ns(s->scope.owner), duration = s->pool->options.idle_timeout_ms * UINT64_C(1000000);
@@ -358,7 +363,7 @@ static void idle_checked(void *context, solaris_status_t status)
         size_t retained = 0u;
         /* New sessions are inserted at the head, so this is descending Seq. */
         for (session_t *s = pool->sessions; s != NULL; s = s->next) {
-            if (s->close_requested || !s->idle_tracked || s->children != NULL || s->head != NULL || s->writing) continue;
+            if (s->close_requested || !s->idle_tracked || s->child_count != 0u || s->head != NULL || s->writing) continue;
             if (now >= s->idle_expires) {
                 if (retained >= pool->options.min_idle_sessions) { fail(s, SOLARIS_OK); continue; }
                 if (duration > UINT64_MAX - now) { fail(s, SOLARIS_EOVERFLOW); continue; }
@@ -416,9 +421,12 @@ static solaris_status_t new_session(solaris_session_pool_t *pool, session_t **ou
     session_t *s = solaris_memory_allocate(solaris_executor_budget(owner), sizeof(*s));
     if (s == NULL) return SOLARIS_ENOMEM;
     memset(s, 0, sizeof(*s)); s->pool = pool; s->pump.run = pump; s->pump.context = s;
-    s->capacity = pool->options.codec->frame_limit + 65536u;
-    s->receive = solaris_memory_allocate(solaris_executor_budget(owner), s->capacity);
-    solaris_status_t rc = s->receive == NULL ? SOLARIS_ENOMEM : pool->options.codec->create(pool->options.parameters, solaris_executor_budget(owner), &s->codec);
+    solaris_status_t rc = SOLARIS_OK;
+    if (pool->options.codec != NULL) {
+        s->capacity = pool->options.codec->frame_limit + 65536u;
+        s->receive = solaris_memory_allocate(solaris_executor_budget(owner), s->capacity);
+        rc = s->receive == NULL ? SOLARIS_ENOMEM : pool->options.codec->create(pool->options.parameters, solaris_executor_budget(owner), &s->codec);
+    }
     if (rc == SOLARIS_OK) rc = solaris_scope_init(&s->scope, owner, cancelled, destroyed, s);
     if (rc != SOLARIS_OK) {
         if (s->codec != NULL) pool->options.codec->destroy(s->codec);
@@ -426,6 +434,11 @@ static solaris_status_t new_session(solaris_session_pool_t *pool, session_t **ou
     }
     solaris_scope_retain(&pool->scope);
     s->linked = 1; s->next = pool->sessions; pool->sessions = s; pool->count++;
+    if (pool->options.native != NULL) {
+        rc = pool->options.native->create(pool->options.parameters, s, &s->native);
+        if (rc != SOLARIS_OK) { fail(s, rc); return rc; }
+        *out = s; return SOLARIS_OK;
+    }
     request_t *r = new_request(s, NULL, REQUEST_CONTROL);
     rc = r == NULL ? SOLARIS_ENOMEM : pool->options.codec->start(s->codec, &r->batch);
     if (rc != SOLARIS_OK) {
@@ -440,27 +453,36 @@ static solaris_status_t new_session(solaris_session_pool_t *pool, session_t **ou
     if (rc != SOLARIS_OK) { fail(s, rc); return rc; }
     solaris_scope_retain(&s->scope); *out = s; return SOLARIS_OK;
 }
-solaris_status_t solaris_session_pool_open(solaris_session_pool_t *pool, const solaris_dialer_options_t *options, const solaris_address_t *peer,
-    const solaris_stream_callbacks_t *callbacks, void *context, solaris_stream_t **out)
+static solaris_status_t pool_open(solaris_session_pool_t *pool, const solaris_dialer_options_t *options, const solaris_address_t *peer,
+    const solaris_stream_callbacks_t *callbacks, void *context, void *parameters, int use_native, solaris_stream_t **out)
 {
     if (out == NULL) return SOLARIS_EINVAL;
     *out = NULL;
-    if (pool == NULL || peer == NULL || callbacks == NULL || callbacks->on_open == NULL || callbacks->on_data == NULL || callbacks->on_close == NULL) return SOLARIS_EINVAL;
+    if (pool == NULL || use_native != (pool->options.native != NULL) || peer == NULL || callbacks == NULL || callbacks->on_open == NULL || callbacks->on_data == NULL || callbacks->on_close == NULL) return SOLARIS_EINVAL;
     if (!solaris_executor_is_owner(pool->scope.owner)) return SOLARIS_ETHREAD;
     if (pool->retired || !solaris_executor_accepting(pool->scope.owner)) return SOLARIS_ECLOSED;
     solaris_dialer_options_t limits;
     solaris_status_t normalized = solaris_dialer_options_normalize(options == NULL ? &pool->options.dialer : options, &limits);
     if (normalized != SOLARIS_OK) return normalized;
-    if (limits.pending_byte_limit > pool->options.session_pending_bytes) return SOLARIS_EMSGSIZE;
+    if (!use_native && limits.pending_byte_limit > pool->options.session_pending_bytes) return SOLARIS_EMSGSIZE;
     for (session_t *candidate = pool->options.idle_check_interval_ms == 0u ? pool->sessions : NULL; candidate != NULL; candidate = candidate->next)
-        if (!candidate->close_requested && candidate->children == NULL && candidate->idle != NULL &&
+        if (!candidate->close_requested && candidate->child_count == 0u && candidate->idle != NULL &&
             solaris_executor_now_ns(pool->scope.owner) >= candidate->idle_expires) fail(candidate, SOLARIS_OK);
     session_t *s = pool->sessions;
-    while (s != NULL && (s->close_requested || s->child_count >= pool->options.streams_per_session || s->next_id == UINT32_MAX ||
+    while (s != NULL && (s->close_requested || s->retired || s->child_count >= pool->options.streams_per_session || s->next_id == UINT32_MAX ||
         (s->child_count == 0u && s->head != NULL))) s = s->next;
     if (s == NULL) {
         if (pool->count >= pool->options.session_limit) return SOLARIS_EBUSY;
         solaris_status_t rc = new_session(pool, &s); if (rc != SOLARIS_OK) return rc;
+    }
+    if (use_native) {
+        s->child_count++;
+        solaris_scope_retain(&s->scope);
+        s->idle_tracked = 0;
+        if (s->idle != NULL) solaris_deadline_cancel(s->idle);
+        solaris_status_t rc = pool->options.native->open(s->native, &limits, peer, parameters, callbacks, context, out);
+        if (rc != SOLARIS_OK) solaris_pooled_session_release(s);
+        return rc;
     }
     child_t *c = solaris_memory_allocate(solaris_executor_budget(pool->scope.owner), sizeof(*c));
     if (c == NULL) { collect_idle(s); return SOLARIS_ENOMEM; }
@@ -486,6 +508,22 @@ solaris_status_t solaris_session_pool_open(solaris_session_pool_t *pool, const s
     }
     enqueue(s, r); c->accepted = 1; *out = &c->stream; schedule(s); return SOLARIS_OK;
 }
+solaris_status_t solaris_session_pool_open(solaris_session_pool_t *pool, const solaris_dialer_options_t *options,
+    const solaris_address_t *peer, const solaris_stream_callbacks_t *callbacks, void *context, solaris_stream_t **out)
+{ return pool_open(pool, options, peer, callbacks, context, NULL, 0, out); }
+solaris_status_t solaris_session_pool_open_native(solaris_session_pool_t *pool, const solaris_dialer_options_t *options,
+    const solaris_address_t *peer, void *parameters, const solaris_stream_callbacks_t *callbacks, void *context, solaris_stream_t **out)
+{ return pool_open(pool, options, peer, callbacks, context, parameters, 1, out); }
+solaris_scope_t *solaris_pooled_session_scope(solaris_pooled_session_t *session) { return &session->scope; }
+void solaris_pooled_session_release(solaris_pooled_session_t *session)
+{
+    --session->child_count;
+    collect_idle(session);
+    solaris_scope_release(&session->scope);
+}
+void solaris_pooled_session_fail(solaris_pooled_session_t *session, solaris_status_t status) { fail(session, status); }
+void solaris_pooled_session_retire(solaris_pooled_session_t *session)
+{ session->retired = 1; collect_idle(session); }
 static void pool_cancelled(void *context)
 {
     solaris_session_pool_t *pool = context; pool->retired = 1;
@@ -503,14 +541,18 @@ solaris_status_t solaris_session_pool_create(solaris_executor_t *owner,
 {
     if (out == NULL) return SOLARIS_EINVAL;
     *out = NULL;
-    if (owner == NULL || options == NULL || options->codec == NULL || options->session_limit == 0u || options->session_limit > 1024u ||
+    if (owner == NULL || options == NULL || (options->codec == NULL) == (options->native == NULL) || options->session_limit == 0u || options->session_limit > 1024u ||
         options->streams_per_session == 0u || options->streams_per_session > 1024u || options->idle_timeout_ms == 0u ||
         options->idle_timeout_ms > UINT64_MAX / UINT64_C(1000000) ||
         options->idle_check_interval_ms > UINT64_MAX / UINT64_C(1000000) || options->min_idle_sessions > options->session_limit ||
-        (options->min_idle_sessions != 0u && options->idle_check_interval_ms == 0u) ||
-        options->codec->frame_limit == 0u || options->codec->frame_limit > 1024u * 1024u ||
-        options->codec->create == NULL || options->codec->start == NULL || options->codec->open == NULL ||
-        options->codec->write == NULL || options->codec->end == NULL || options->codec->decode == NULL || options->codec->destroy == NULL) return SOLARIS_EINVAL;
+        (options->min_idle_sessions != 0u && options->idle_check_interval_ms == 0u)) return SOLARIS_EINVAL;
+    const solaris_session_codec_t *codec = options->codec;
+    if (codec != NULL && (codec->frame_limit == 0u || codec->frame_limit > 1024u * 1024u || codec->create == NULL ||
+        codec->start == NULL || codec->open == NULL || codec->write == NULL || codec->end == NULL || codec->decode == NULL ||
+        codec->destroy == NULL)) return SOLARIS_EINVAL;
+    const solaris_session_native_ops_t *native = options->native;
+    if (native != NULL && (native->create == NULL || native->open == NULL || native->cancel == NULL ||
+        native->destroy == NULL)) return SOLARIS_EINVAL;
     if (!solaris_executor_is_owner(owner)) return SOLARIS_ETHREAD;
     solaris_session_pool_t *pool = solaris_memory_allocate(solaris_executor_budget(owner), sizeof(*pool));
     if (pool == NULL) return SOLARIS_ENOMEM;

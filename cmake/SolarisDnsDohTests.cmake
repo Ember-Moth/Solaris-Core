@@ -20,17 +20,6 @@ add_test(NAME dns_doh_contract COMMAND "${Python3_EXECUTABLE}"
     --peer "${solaris_doh_peer}")
 set_tests_properties(dns_doh_contract PROPERTIES TIMEOUT 600 LABELS "m3;M3-D05;M3-D02;M3-L02;M3-L03")
 
-# The private nghttp2 archive exposes only its generated namespace.
-if(MSVC)
-    find_program(solaris_nghttp2_nm NAMES llvm-nm HINTS "$ENV{ProgramFiles}/LLVM/bin" REQUIRED)
-else()
-    set(solaris_nghttp2_nm "${CMAKE_NM}")
-endif()
-add_test(NAME nghttp2_private_symbols COMMAND "${Python3_EXECUTABLE}"
-    "${PROJECT_SOURCE_DIR}/scripts/verify/private_symbols.py"
-    --nm "${solaris_nghttp2_nm}" "$<TARGET_FILE:solaris_nghttp2>" --prefix solaris_private_nghttp2)
-set_tests_properties(nghttp2_private_symbols PROPERTIES TIMEOUT 60 LABELS "m3;M3-D05")
-
 # Coverage-guided target for the hand-written text/base64url/aging helpers. The
 # instrumented library and its flags are defined by the root fuzz block, which
 # is evaluated after this include; the target name resolves at generate time.

@@ -82,7 +82,7 @@ if("llhttp" IN_LIST SOLARIS_DEPENDENCIES)
     list(APPEND SOLARIS_PRIVATE_LIBRARIES solaris_llhttp)
 endif()
 if("nghttp2" IN_LIST SOLARIS_DEPENDENCIES)
-    # Fetched only for builds that contain the DoH client. The release archive is
+    # Fetched only for builds with a registered HTTP/2 consumer. The release archive is
     # hash-pinned here; scripts/dependencies/nghttp2.py then verifies the library
     # tree, license and version against third_party/nghttp2/manifest.json before
     # generating the private-namespace header.

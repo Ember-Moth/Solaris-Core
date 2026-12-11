@@ -31,6 +31,20 @@ typedef struct solaris_session_codec {
     void (*destroy)(void *state);
 } solaris_session_codec_t;
 typedef struct solaris_session_pool solaris_session_pool_t;
+typedef struct solaris_pooled_session solaris_pooled_session_t;
+/* A native multiplexer owns its framing, stream I/O and flow control. The
+ * pool still owns selection, limits, idle expiry and the cancellation scope.
+ * Every accepted open owns one lease until the backend calls release after
+ * the child's last callback. Failed create may publish partial backend state
+ * for cancel/destroy; failed open must not release the unaccepted lease. */
+typedef struct solaris_session_native_ops {
+    solaris_status_t (*create)(void *parameters, solaris_pooled_session_t *session, void **state);
+    solaris_status_t (*open)(void *state, const solaris_dialer_options_t *options,
+        const solaris_address_t *peer, void *parameters, const solaris_stream_callbacks_t *callbacks,
+        void *context, solaris_stream_t **out);
+    void (*cancel)(void *state, solaris_status_t status);
+    void (*destroy)(void *state);
+} solaris_session_native_ops_t;
 typedef struct solaris_session_pool_options {
     solaris_stream_factory_t carrier;
     solaris_address_t peer;
@@ -53,6 +67,8 @@ typedef struct solaris_session_pool_options {
     int ack_timeout_fails_session;
     void (*on_close)(void *context);
     void *context;
+    /* Exactly one of codec or native must be supplied. */
+    const solaris_session_native_ops_t *native;
 } solaris_session_pool_options_t;
 /* Latest eligible session first. A streams_per_session of one implements idle
  * reuse; larger values multiplex. One paused child can block session receive
@@ -64,6 +80,14 @@ solaris_status_t solaris_session_pool_create(solaris_executor_t *owner,
 solaris_status_t solaris_session_pool_open(solaris_session_pool_t *pool,
     const solaris_dialer_options_t *options, const solaris_address_t *peer, const solaris_stream_callbacks_t *callbacks,
     void *context, solaris_stream_t **out);
+solaris_status_t solaris_session_pool_open_native(solaris_session_pool_t *pool,
+    const solaris_dialer_options_t *options, const solaris_address_t *peer, void *parameters,
+    const solaris_stream_callbacks_t *callbacks, void *context, solaris_stream_t **out);
+solaris_scope_t *solaris_pooled_session_scope(solaris_pooled_session_t *session);
+void solaris_pooled_session_release(solaris_pooled_session_t *session);
+void solaris_pooled_session_fail(solaris_pooled_session_t *session, solaris_status_t status);
+/* Stop assigning streams to this session (e.g. after GOAWAY). */
+void solaris_pooled_session_retire(solaris_pooled_session_t *session);
 /* Retire rejects new children, closes idle sessions, and drains active ones. */
 void solaris_session_pool_retire(solaris_session_pool_t *pool);
 #endif

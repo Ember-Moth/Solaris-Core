@@ -248,9 +248,17 @@
       ]
     },
     {
+      "name": "http2",
+      "option": "SOLARIS_ENABLE_HTTP2",
+      "prune_without": true,
+      "sources": ["src/transport/http2/client.c", "src/transport/http2/profile.c"],
+      "dependencies": ["nghttp2"],
+      "requires": ["io", "runtime"]
+    },
+    {
       "name": "dns_doh",
       "option": "SOLARIS_ENABLE_DNS_DOH",
-      "prune_without": ["dns_service", "tls"],
+      "prune_without": ["dns_service", "tls", "http2"],
       "dns_transport": "solaris_dns_https_transport",
       "sources": [
         "src/dns/doh/parse.c",
@@ -259,10 +267,9 @@
         "src/dns/doh/connection.c",
         "src/dns/doh/transport.c"
       ],
-      "dependencies": [
-        "nghttp2"
-      ],
+      "dependencies": [],
       "requires": [
+        "http2",
         "dns_wire",
         "tls",
         "io",
@@ -460,6 +467,19 @@
         "session",
         "uot"
       ]
+    },
+    {
+      "name": "naive",
+      "option": "SOLARIS_ENABLE_NAIVE",
+      "prune_without": ["tls", "proxy_transport", "http2"],
+      "descriptor": "solaris_naive_module",
+      "sources": [
+        "src/adapters/outbound/naive/module.c",
+        "src/adapters/outbound/naive/protocol.c",
+        "src/adapters/outbound/naive/session.c"
+      ],
+      "dependencies": ["boringssl"],
+      "requires": ["registry", "tls", "proxy_transport", "session", "stream_filter", "uot", "http2"]
     },
     {
       "name": "xudp",

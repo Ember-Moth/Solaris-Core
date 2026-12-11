@@ -1,0 +1,248 @@
+#include "solaris_builtin_modules.h"
+#include "support/runtime/event.h"
+#include "support/runtime/files.h"
+#include "transport/http2/profile.h"
+#if SOLARIS_HAS_TLS
+#include "transport/tls/tls.h"
+#endif
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
+#define POST_SIZE 48000u
+#define GET_SIZE 73728u
+
+typedef struct fixture fixture_t;
+typedef struct exchange {
+    fixture_t *test;
+    solaris_stream_t *stream;
+    size_t id, received;
+    unsigned final, informational, trailer, eof, reset;
+    solaris_deferred_t upload;
+    int opened, wrote, shutdown;
+} exchange_t;
+struct fixture {
+    solaris_executor_t *owner;
+    solaris_budget_t *budget;
+    solaris_test_event_t done;
+    solaris_address_t peer;
+    solaris_http2_client_t *client;
+#if SOLARIS_HAS_TLS
+    solaris_tls_context_t *trust;
+#endif
+    exchange_t exchanges[4];
+    size_t completed;
+    uint32_t profile;
+    int goaway;
+};
+
+static const solaris_http2_header_t get[] = {{":path", "/download", 0}, {":method", "GET", 0},
+    {":scheme", "http", 0}, {":authority", "localhost", 0}, {"x-sample", "test", 1}};
+static const solaris_http2_header_t post[] = {{":path", "/upload", 0}, {":method", "POST", 0},
+    {":scheme", "http", 0}, {":authority", "localhost", 0}, {"x-sample", "test", 1}};
+static void shutdown_done(void *context, solaris_status_t status)
+{
+    exchange_t *x = context;
+    CHECK(status == SOLARIS_OK && x->wrote && !x->shutdown); x->shutdown = 1;
+}
+static void write_done(void *context, solaris_status_t status)
+{
+    exchange_t *x = context;
+    CHECK(status == SOLARIS_OK && !x->wrote); x->wrote = 1;
+}
+static void writable(void *context, solaris_stream_t *stream)
+{
+    exchange_t *x = context;
+    CHECK(x->id == 1u && x->wrote);
+    CHECK(solaris_stream_shutdown_write(stream, shutdown_done, x) == SOLARIS_OK);
+}
+static void send_upload(void *context)
+{
+    exchange_t *x = context;
+    if (!x->opened || x->stream == NULL) return;
+    CHECK(x->final == 0u); /* POST body begins before its final response */
+    solaris_buffer_t *buffer = NULL;
+    CHECK(solaris_buffer_allocate(x->test->budget, POST_SIZE, &buffer) == SOLARIS_OK);
+    memset(solaris_buffer_mutable_data(buffer), 'P', POST_SIZE);
+    CHECK(solaris_buffer_set_length(buffer, POST_SIZE) == SOLARIS_OK);
+    solaris_slice_t slice = {buffer, 0u, POST_SIZE};
+    CHECK(solaris_stream_write(x->stream, &slice, write_done, x) == SOLARIS_OK);
+    CHECK(solaris_stream_write(x->stream, &slice, write_done, x) == SOLARIS_EAGAIN);
+    solaris_buffer_release(buffer);
+}
+static void queue_upload(exchange_t *x)
+{
+    if (x->opened && x->informational != 0u && !x->upload.queued)
+        CHECK(solaris_executor_defer(x->test->owner, &x->upload) == SOLARIS_OK);
+}
+static void opened(void *context, solaris_stream_t *stream, solaris_status_t status)
+{
+    exchange_t *x = context;
+    if (x->id >= 2u) { CHECK(status == SOLARIS_EIO); return; }
+    CHECK(status == SOLARIS_OK && x->stream == stream);
+    x->opened = 1;
+    if (x->id == 0u) CHECK(x->final == 200u && solaris_stream_set_reading(stream, 0) == SOLARIS_OK);
+    else { CHECK(x->final == 0u); queue_upload(x); }
+}
+static void data(void *context, solaris_stream_t *stream, const solaris_buffer_t *buffer)
+{
+    exchange_t *x = context;
+    CHECK(x->id <= 1u && x->stream == stream && !x->eof);
+    if (x->id == 0u) CHECK(x->test->exchanges[1].eof); /* A pause does not starve B. */
+    size_t size = solaris_buffer_length(buffer);
+    const uint8_t *bytes = solaris_buffer_data(buffer);
+    const unsigned char expected = x->id == 0u ? 'G' : 'B';
+    for (size_t i = 0u; i < size; ++i) CHECK(bytes[i] == expected);
+    x->received += size;
+}
+static void eof(void *context, solaris_stream_t *stream)
+{
+    exchange_t *x = context;
+    CHECK(x->id <= 1u && x->stream == stream && !x->eof);
+    if (x->id == 0u) CHECK(x->received == GET_SIZE && x->final == 200u);
+    else {
+        CHECK(x->received == 37u && x->wrote && x->shutdown && x->informational == 103u && x->final == 201u && x->trailer == 1u);
+        CHECK(x->test->exchanges[0].received == 0u);
+        CHECK(solaris_stream_set_reading(x->test->exchanges[0].stream, 1) == SOLARIS_OK);
+    }
+    x->eof = 1u;
+}
+static void closed(void *context, solaris_stream_t *stream, solaris_status_t status)
+{
+    exchange_t *x = context;
+    CHECK(x->stream == stream);
+    if (x->id >= 2u) {
+        CHECK(status == SOLARIS_EIO && x->received == 0u && x->final == 0u && !x->eof);
+        CHECK((x->id == 2u && x->reset == 8u) || (x->id == 3u && x->reset == 0u && x->test->goaway));
+    } else CHECK(status == SOLARIS_OK && x->eof);
+    x->stream = NULL; ++x->test->completed;
+}
+static const solaris_stream_callbacks_t callbacks = {opened, data, eof, writable, closed};
+
+static solaris_status_t response_header(void *context, const uint8_t *name, size_t name_length,
+    const uint8_t *value, size_t value_length)
+{
+    exchange_t *x = context;
+    if (name_length == 7u && memcmp(name, "x-final", 7u) == 0) {
+        CHECK(x->id == 1u && value_length == 3u && memcmp(value, "yes", 3u) == 0);
+        ++x->trailer;
+    }
+    return SOLARIS_OK;
+}
+static solaris_status_t response_block(void *context, uint32_t kind, unsigned code, int end)
+{
+    exchange_t *x = context;
+    CHECK(x->id <= 1u);
+    if (kind == SOLARIS_HTTP2_INFORMATIONAL) { CHECK(x->id == 1u && code == 103u && !end); x->informational = code; queue_upload(x); }
+    else if (kind == SOLARIS_HTTP2_FINAL) { CHECK(!end); x->final = code; }
+    else CHECK(kind == SOLARIS_HTTP2_TRAILERS && x->id == 1u && code == 0u && end);
+    return SOLARIS_OK;
+}
+static void reset(void *context, uint32_t error)
+{
+    exchange_t *x = context;
+    CHECK(x->id == 2u && x->reset == 0u); x->reset = error;
+}
+static void peer_goaway(void *context, int32_t last, uint32_t error)
+{
+    fixture_t *f = context;
+    CHECK(!f->goaway && last == 3 && error == 0u); f->goaway = 1;
+    const solaris_http2_request_t request = {.headers = get, .header_count = sizeof(get) / sizeof(*get)};
+    solaris_stream_t *rejected = NULL;
+    CHECK(solaris_http2_request_open(f->client, NULL, &request, &callbacks, NULL, &rejected) == SOLARIS_ECLOSED && !rejected);
+}
+static void client_closed(void *context)
+{
+    fixture_t *f = context;
+    CHECK(f->completed == 4u && f->goaway); f->client = NULL;
+    solaris_test_event_signal(&f->done);
+}
+#if SOLARIS_HAS_TLS
+static solaris_status_t open_tls(void *context, solaris_executor_t *owner, const solaris_dialer_options_t *options,
+    const solaris_address_t *peer, const solaris_stream_callbacks_t *cb, void *data_context, solaris_stream_t **out)
+{
+    fixture_t *f = context;
+    return solaris_tls_open_ex(owner, f->trust, "localhost", SOLARIS_TLS_1_2, NULL, NULL, options, peer, cb, data_context, out);
+}
+static solaris_status_t check_tls(void *context, solaris_stream_t *wire)
+{
+    (void)context;
+    uint8_t alpn[2]; size_t length = 0u;
+    CHECK(solaris_tls_selected_alpn(wire, alpn, sizeof(alpn), &length) == SOLARIS_OK && length == 2u && !memcmp(alpn, "h2", 2u));
+    return SOLARIS_OK;
+}
+#endif
+static void run(void *context, solaris_status_t status)
+{
+    fixture_t *f = context;
+    CHECK(status == SOLARIS_OK);
+    solaris_http2_client_options_t options = {.peer = f->peer, .profile = f->profile, .max_streams = 4u,
+        .on_goaway = peer_goaway, .on_close = client_closed, .context = f};
+    solaris_dialer_options_init(&options.dialer);
+    options.dialer.open_timeout_ms = 5000u; options.dialer.pending_byte_limit = 65536u;
+#if SOLARIS_HAS_TLS
+    if (f->trust != NULL) { options.carrier = (solaris_stream_factory_t){f, open_tls}; options.check_carrier = check_tls; }
+#endif
+    CHECK(solaris_http2_client_open(f->owner, &options, &f->client) == SOLARIS_OK);
+    for (size_t i = 0u; i < sizeof(f->exchanges) / sizeof(*f->exchanges); ++i) {
+        exchange_t *x = &f->exchanges[i]; x->test = f; x->id = i;
+        x->upload = (solaris_deferred_t){.run = send_upload, .context = x};
+        solaris_http2_header_t fields[sizeof(get) / sizeof(*get)];
+        for (size_t j = 0u; j < sizeof(fields) / sizeof(*fields); ++j) fields[j] = i == 1u ? post[j] : get[j];
+        if (f->profile == SOLARIS_HTTP2_CHROME_159) fields[2].value = "https";
+        solaris_http2_request_t request = {.headers = fields, .header_count = sizeof(fields) / sizeof(*fields),
+            .flags = i == 1u ? SOLARIS_HTTP2_REQUEST_BODY | SOLARIS_HTTP2_EARLY_OPEN : 0u,
+            .on_header = response_header, .on_headers = response_block, .on_reset = reset, .context = x};
+        CHECK(solaris_http2_request_open(f->client, NULL, &request, &callbacks, x, &x->stream) == SOLARIS_OK);
+        /* The request no longer refers to this caller-owned array. */
+        memset(fields, 0, sizeof(fields));
+    }
+    const solaris_http2_request_t request = {.headers = get, .header_count = sizeof(get) / sizeof(*get)};
+    solaris_stream_t *rejected = NULL;
+    CHECK(solaris_http2_request_open(f->client, NULL, &request, &callbacks, NULL, &rejected) == SOLARIS_EBUSY && !rejected);
+}
+static void chrome_order(void)
+{
+    const solaris_http2_request_t request = {.headers = get, .header_count = sizeof(get) / sizeof(*get)};
+    nghttp2_nv fields[SOLARIS_HTTP2_HEADER_COUNT];
+    const char *const expected[] = {":method", ":authority", ":scheme", ":path", "x-sample"};
+    CHECK(solaris_http2_profile_headers(SOLARIS_HTTP2_CHROME_159, &request, fields) == SOLARIS_OK);
+    for (size_t i = 0u; i < sizeof(expected) / sizeof(*expected); ++i) CHECK(!strcmp((const char *)fields[i].name, expected[i]));
+    CHECK(fields[4].flags == NGHTTP2_NV_FLAG_NO_INDEX);
+    CHECK(solaris_http2_profile_headers(SOLARIS_HTTP2_DEFAULT, &request, fields) == SOLARIS_OK);
+    CHECK(!strcmp((const char *)fields[0].name, ":path"));
+}
+int main(int argc, char **argv)
+{
+    CHECK(argc == 2 || argc == 3);
+    unsigned long port = strtoul(argv[1], NULL, 10);
+    CHECK(port > 0ul && port <= (unsigned long)UINT16_MAX);
+    chrome_order();
+    fixture_t f = {0};
+    CHECK(solaris_address_parse("127.0.0.1", (uint16_t)port, &f.peer) == SOLARIS_OK);
+    CHECK(solaris_test_event_init(&f.done, 0u) == 0);
+    CHECK(solaris_budget_create(8u * 1024u * 1024u, NULL, &f.budget) == SOLARIS_OK);
+#if SOLARIS_HAS_TLS
+    if (argc == 3) {
+        f.profile = SOLARIS_HTTP2_CHROME_159;
+        FILE *file = solaris_test_fopen(argv[2], "rb"); CHECK(file);
+        char pem[8192]; size_t length = fread(pem, 1u, sizeof(pem), file);
+        CHECK(length > 0u && length < sizeof(pem)); fclose(file);
+        CHECK(solaris_tls_context_create(f.budget, pem, length, &f.trust) == SOLARIS_OK);
+    }
+#else
+    CHECK(argc == 2);
+#endif
+    const solaris_executor_options_t options = {.id = 1u, .queue_capacity = 32u, .resource_limit = 64u, .budget = f.budget};
+    CHECK(solaris_executor_create(&options, &f.owner) == SOLARIS_OK && solaris_executor_activate(f.owner, 1u) == SOLARIS_OK);
+    CHECK(solaris_executor_post(f.owner, run, &f) == SOLARIS_OK);
+    solaris_test_event_wait(&f.done);
+    CHECK(solaris_executor_quiesce(f.owner) == SOLARIS_OK && solaris_executor_destroy(f.owner) == SOLARIS_OK);
+#if SOLARIS_HAS_TLS
+    solaris_tls_context_release(f.trust);
+#endif
+    CHECK(solaris_budget_used(f.budget) == 0u); solaris_budget_release(f.budget);
+    solaris_test_event_destroy(&f.done);
+    return 0;
+}

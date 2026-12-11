@@ -25,7 +25,7 @@ Solaris Conf v1 是当前字节/文件入口的原生格式。下面第 1–2 �
 | 段 | 内容 | 支持状态 |
 | --- | --- | --- |
 | `[General]` | 版本、初始模式、默认认证 profile | 必须出现 |
-| `[Proxy]` | 命名出站记录 | direct、reject、socks5、ss、vless、anytls；受构建裁剪约束 |
+| `[Proxy]` | 命名出站记录 | direct、reject、socks5、ss、vless、anytls、trojan、naive；受构建裁剪约束 |
 | `[Proxy Group]` | 命名策略组 | `select`、`url-test`、`fallback`、`load-balance`，支持无环嵌套及独立裁剪 |
 | `[Rule]` | 有序规则行 | 基础 matcher 与唯一且末尾的 FINAL |
 | `[Listener]` | 命名入站模块实例 | http、socks5、mixed、dns、tun；受构建裁剪约束 |
@@ -58,6 +58,7 @@ Local = direct, udp-relay=true
 Blocked = reject
 Node = ss, proxy.example.com, 443, encrypt-method=aes-128-gcm, password="example-password", udp-relay=true
 Edge = trojan, proxy.example.com, 443, password="example-password", tls-server-name=proxy.example.com, udp-relay=true
+HK = naive, hk.example.com, 443, username=user, password="pass", tls-server-name=hk.example.com, udp-relay=true
 ```
 
 远程协议的前三个位置依次为协议、地址、端口；direct/reject 只有协议位置。地址是数值 IP 或域名，端口 1–65535。
@@ -75,6 +76,7 @@ Edge = trojan, proxy.example.com, 443, password="example-password", tls-server-n
 | vless | 必填 `uuid`，32 位十六进制或标准带连字符格式。`tls` 缺省 false，`encryption` 缺省/`none` 为无协议加密。`flow` 缺省/空为基础 VLESS，可用 `xtls-rprx-vision` 或 `xtls-rprx-vision-udp443`，必须有 TLS 或 VLESS encryption。`tls-server-name` 只在 TLS 开启时接受；`packet-encoding` 缺省或 `xudp` |
 | anytls | 必填 `password`，可选 `tls-server-name`，始终使用 TLS（不接受 `tls` 字段）。`idle-session-timeout-ms` 与 `idle-session-check-interval-ms` 各缺省 30000，范围 1–3600000 毫秒；小值按原值生效，0 拒绝。`min-idle-session` 缺省 0，范围 0–64；每节点会话上限固定为 64 |
 | trojan | 必填 `password`（1–1024 字节），始终使用 TLS（不接受 `tls` 字段）。可选 `tls-server-name`，缺省用节点地址校验证书。`udp-relay` 缺省 `false`，显式设为 `true` 才启用 Trojan UDP |
+| naive | 可选 `username`、`password`，必须成对，分别 1–255 字节；不接受控制字符，用户名另禁止冒号；都省略时不发送 Basic 认证。始终使用 TLS（不接受 `tls` 字段），`tls-server-name` 缺省用节点地址；`udp-relay` 缺省 `false`，设为 `true` 时使用 UoT v2 |
 
 密码与 SS 密钥文本上限 1024 字节，VLESS encryption 文本上限 16383 字节。
 本节之外的字段（包括拨号器的绑定地址、队列与超时）都不是节点字段，按未知字段拒绝。
@@ -85,7 +87,11 @@ Edge = trojan, proxy.example.com, 443, password="example-password", tls-server-n
 **Trojan。** UDP 使用 Trojan 自身的 TLS 流内报文格式，不使用原生 UDP、UoT 或 XUDP；每个 datagram 通道可复用同一条 TLS 流发送不同目的报文，支持 IPv4、IPv6 与域名。协议没有认证确认帧：本地打开通道成功不能证明密码正确，错误凭据可能表现为对端提前关闭。
 `SOLARIS_ENABLE_TROJAN=OFF` 或关闭 TLS 会裁掉该模块。
 
-**出站 TLS + REALITY。** 支持 TLS 的共享出站载体（如 VLESS、AnyTLS）见到下列任一 `reality-*` 字段即选择 REALITY。VLESS 不必另填 `tls=true`，但不得填 `tls=false`；AnyTLS 仍不接受 `tls`。
+**NaiveProxy（`naive`）。** 使用 TLS 上的 HTTP/2 CONNECT，ALPN 提供 `h2,http/1.1` 但只接受 `h2`，不回退到 HTTP/1.1 或 QUIC。每个 owner 的出站实例复用连接（每条最多 100 个 CONNECT 子流、实例最多 4 条连接，空闲 30 秒关闭）。UDP 通过 CONNECT 到 `sp.v2.udp-over-tcp.arpa:0` 的 UoT v2 承载，支持多目的、IPv4/IPv6 和域名，不直接拨号到该特殊域名。
+
+CONNECT 请求进入发送队列即可本地打开（fast open），首批 DATA 无需等 200；这不代表代理已认证或隧道已建立。首次按 sing-box 的 padding 格式发送；此后用该实例最近一次有效 200 的 padding 模式。若有效响应未协商 padding，且尚未编码上行 DATA，本流可切换到直通；若已按不同模式编码，关闭本流，不重放。后续拒绝、复位及连接错误会异步关闭通道，已发送数据可能到达代理，不能当作撤回。`SOLARIS_ENABLE_NAIVE=OFF`，或关闭 TLS、HTTP/2、共享 proxy transport 时裁掉。线格式及对端限制见 [Naive HTTP/2 基线](TLS_BACKEND.md#naive-http2-connect)。
+
+**出站 TLS + REALITY。** 支持 TLS 的共享出站载体（如 VLESS、AnyTLS、Naive）见到下列任一 `reality-*` 字段即选择 REALITY。VLESS 不必另填 `tls=true`，但不得填 `tls=false`；AnyTLS 与 Naive 仍不接受 `tls`。
 
 ```ini
 [Proxy]

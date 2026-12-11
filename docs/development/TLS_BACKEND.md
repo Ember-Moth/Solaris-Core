@@ -39,6 +39,26 @@ BoringSSL 静态链接并使用 `solaris_bssl` 符号前缀，不安装其头文
 
 升级时先核对当前 stable 版本、对应 Chromium 源码和 BoringSSL `DEPS`，从干净状态抓取真实 Chrome 的首个 TCP Hello（域名、无恢复和 ECHConfig），比较套件、组、share、签名、有序 ALPN、ALPS 与无 GREASE 扩展集合；不要依据单次抓包固定扩展顺序或 GREASE 值。更新 `src/transport/tls/tls.c`、版本化的 [抓包基线](../../tests/support/transport/chrome_159.0.8154.59.json) 与 CMake 测试入口，再执行握手及构建矩阵验证。可给 `tests/support/transport/tls_client_hello.py` 传 `--chrome-record <文件>`，额外读取 Chrome 为 `capture.example` 发出的原始 TLS 记录。当前普通基线 JA4：`t13d1517h2_8daaf6152771_cb7bf5808d99`；基线不代表 Chrome 的所有平台、企业策略或 Finch 灰度试验。
 
+## Naive HTTP/2 CONNECT
+
+`naive` 出站使用上节的 Chrome TLS，ALPN 提供 `h2,http/1.1`，选中其他协议（含未选中）时在发送 HTTP/2 preface 前失败。Naive 选择共享 HTTP/2 client 的 Chrome 模板；DoH 仅共享私有 nghttp2 依赖，线路行为不变。基线是 Chromium **159.0.8154.59** 的默认代理 CONNECT 路径：
+
+| 项目 | 线路值 |
+| --- | --- |
+| 连接 preface | 标准 24 字节 magic；非 ACK SETTINGS 依次为 `HEADER_TABLE_SIZE=65536`（1）、`ENABLE_PUSH=0`（2）、`INITIAL_WINDOW_SIZE=6291456`（4）、`MAX_HEADER_LIST_SIZE=262144`（6），随后 stream 0 的 `WINDOW_UPDATE` 增量 `15663105`，连接接收窗口为 15 MiB |
+| CONNECT 字段顺序 | `:method=CONNECT`、`:authority=host:port`（IPv6 加方括号）、`user-agent`（Chrome 159 macOS 缩减 UA）、可选 `proxy-authorization: Basic …`，再附加 `padding`。无 `:scheme`、`:path`、`host`、`proxy-connection` 或 `priority` 字段 |
+| 优先级 | CONNECT HEADERS 带 RFC 7540 五字节优先级：exclusive，初始父流为 0，已有活动 CONNECT 时依附最新的前序活动流；`LOWEST` 映射到权重 147（线路值 146）。无独立 PRIORITY / PRIORITY_UPDATE 帧 |
+
+源代码见 Chromium [HTTP/2 默认参数](https://github.com/chromium/chromium/blob/159.0.8154.59/net/http/http_network_session.cc#L48-L70)、[发送 preface 与连接窗口](https://github.com/chromium/chromium/blob/159.0.8154.59/net/spdy/spdy_session.cc#L2249)、[代理优先级](https://github.com/chromium/chromium/blob/159.0.8154.59/net/http/http_proxy_connect_job.cc#L278)、[依赖关系](https://github.com/chromium/chromium/blob/159.0.8154.59/net/spdy/http2_priority_dependencies.cc#L22-L51) 与 [CONNECT 字段转写](https://github.com/chromium/chromium/blob/159.0.8154.59/net/spdy/spdy_http_utils.cc#L199-L236)。共享模板按 Chrome 顺序排列已知伪字段，保留调用方普通字段的次序。固定 nghttp2 不序列化旧优先级参数，因此模板为单帧请求 HEADERS 补上这五字节，不更改 HPACK 块或 nghttp2 状态。HPACK 索引、动态表利用及编码由 nghttp2 决定；认证与 padding 主动标记为不索引。帧调度、复位流量、窗口更新节奏、TLS record 边界和 Chromium 的其他网络状态不能逐字节等同。`naive_protocol_contract` 检查原始 preface、SETTINGS、WINDOW_UPDATE、优先级及解压后的字段顺序；`http2_client_h2c_contract` / `http2_client_tls_contract` 用独立帧级对端验证多请求、流控、RST/GOAWAY 和实际 TLS 线路上的 Chrome 模板；`naive_interop_contract` 验证多条 CONNECT 提前到达的 DATA。
+
+padding 基础帧见 [NaiveProxy 协议说明](https://github.com/klzgrad/naiveproxy/blob/6acbded5dc48d0c5abcb08364c6bcdbf451329b1/README.md#padding-protocol-an-informal-specification)。请求头使用 sing-box v1.13.0 出站所用的 [`cronet-go::generatePaddingHeader`](https://github.com/SagerNet/cronet-go/blob/17c7ef18afa6/naive_conn.go#L23-L34) 算法：在 30–61 字节均匀取长（不同于 NaiveProxy 请求的 16–32），前 16 字符从 ``!#$()+<>?@[]^`{}`` 的 16 字符集独立选择，其余为 `~`。每个方向独立处理前 8 个帧：2 字节大端有效载荷长度（最多 65535）、1 字节 padding 长度（客户端均匀取 0–255），随后是载荷和 padding（发送全零，接收忽略内容）。其后直通。截断帧关闭子流。200 响应有 `padding` 就启用，缺省直通；若有 `padding-type-reply` 则显式 `0`/`1` 优先，其他值拒绝。
+
+与上游先探测、再 fast open 的时序不同，Solaris 的 sing-box 组合对每条 CONNECT 都允许在其 200 前写入，包括首条流及同一连接的后续流。首条流预设请求的 padding 模式。收到有效 200 后记录模式供后续流使用；已有提前编码数据时模式不一致则关闭本流、不重放。未收到有效 200 不交付来自代理的 DATA。固定 sing-box v1.12.12 的 [`ServeHTTP`](https://github.com/SagerNet/sing-box/blob/v1.12.12/protocol/naive/inbound.go#L139-L175) 在认证成功才发送 200 并进入路由；Go HTTP/2 把提前 DATA 缓冲在 `request.Body`，认证失败不消费或路由该数据。
+
+UoT v2 使用该版本的 [`common/uot/router.go`](https://github.com/SagerNet/sing-box/blob/v1.12.12/common/uot/router.go#L55-L73)。v1.12.12 还没有 Naive 出站；v1.13.0 的 [`naiveDialer.DialContext`](https://github.com/SagerNet/sing-box/blob/v1.13.0/protocol/naive/outbound.go#L269-L275) 把 UoT 委托给同一 `cronet-go` 客户端，后者 [正常生成并消费 padding 字节](https://github.com/SagerNet/cronet-go/blob/17c7ef18afa6/naive_conn.go#L44-L110)。但 v1.12.12 入站的 [`naiveH2Conn.write`](https://github.com/SagerNet/sing-box/blob/v1.12.12/protocol/naive/inbound_conn.go#L280-L299) 在 `Write` 路径声明了随机 padding 长度，却未追加相应字节；[`WriteBuffer`](https://github.com/SagerNet/sing-box/blob/v1.12.12/protocol/naive/inbound_conn.go#L322-L343) 则正确追加。其 UoT [`WritePacket`](https://github.com/SagerNet/sing/blob/v0.7.13/common/uot/conn.go#L125-L149) 通过非向量化的 `Write` 走前一路径。
+
+因此，固定 sing-box 组合中，UoT 子流的旧式 `padding` 回复只按声明的有效载荷长度读取前 8 个帧，忽略第 3 字节的虚报长度。不猜测 HTTP/2 DATA 边界，不放松有效载荷截断的校验。TCP、所有上行写入以及显式 `padding-type-reply=1` 的回复仍用标准 variant 1。未修改的固定 sing-box 验证双向 UoT（IPv4、IPv6、域名及多目的，含 8 帧切换）；另有显式协商的受控回程测试。不把此旧式回程规则外推到未标明版本的其他 sing-box 服务端。未验证真实 NaiveProxy/Caddy，也不实现 TCP TLS 以外的 QUIC/HTTP/3。
+
 ## 已实现的补丁
 
 | 顺序 | 文件 | 能力 |
