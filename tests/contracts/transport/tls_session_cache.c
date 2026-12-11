@@ -1,5 +1,7 @@
-#include "runtime/engine/internal.h"
+/* OpenSSL first: on Windows <uv.h> pulls in <windows.h>/<wincrypt.h>, whose
+ * X509_NAME-style macros break BoringSSL headers included after them. */
 #include "transport/tls/session_cache.h"
+#include "runtime/engine/internal.h"
 #include <solaris/config.h>
 #include <stdio.h>
 #include <time.h>
