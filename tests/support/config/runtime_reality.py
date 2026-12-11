@@ -126,8 +126,10 @@ def check_client_hello(wire, expected_shares):
             entries, trailing = vector(value, 2)
             assert not trailing
             while entries:
-                shares.append(int.from_bytes(entries[:2], 'big'))
+                group = int.from_bytes(entries[:2], 'big')
                 _, entries = vector(entries[2:], 2)
+                if (group & 0x0f0f) != 0x0a0a or (group >> 8) != (group & 0xff):
+                    shares.append(group)
     assert shares == expected_shares, (shares, expected_shares)
 
 

@@ -42,6 +42,14 @@
     ],
     "stage": "Private prefixed TLS/crypto with verified ClientHello, record, peer-auth, key-share and resumption patches; protocol outbounds remain separate"
   },
+  "brotli": {
+    "version": "1.2.1",
+    "revision": "db24a98aed38a16de78cc05ca15cdd8dc2a0d92d",
+    "url": "https://codeload.github.com/google/brotli/tar.gz/db24a98aed38a16de78cc05ca15cdd8dc2a0d92d",
+    "sha256": "113b9685dfc14dd2f3360d077283266eec2fbdfb0fe3e5600f11be151da0d68e",
+    "license": "MIT",
+    "stage": "Private prefixed Brotli common + decoder sources for TLS certificate decompression; pruned with TLS"
+  },
   "yyjson": {
     "version": "0.12.0",
     "repository": "https://github.com/ibireme/yyjson",

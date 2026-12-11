@@ -3,9 +3,11 @@
 #include <limits.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <brotli/decode.h>
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
+#include <openssl/pool.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
@@ -17,6 +19,23 @@ enum { TLS_WRITE, TLS_SHUTDOWN, TLS_RAW };
 
 struct solaris_tls_context { atomic_size_t references; SSL_CTX *native; };
 
+static int decompress_certificate(SSL *ssl, CRYPTO_BUFFER **out, size_t length,
+    const uint8_t *compressed, size_t compressed_length)
+{
+    (void)ssl;
+    if (!length || length > TLS_CERT_BYTES) return 0;
+    uint8_t *data = NULL;
+    CRYPTO_BUFFER *certificate = CRYPTO_BUFFER_alloc(&data, length);
+    if (!certificate) return 0;
+    size_t decoded = length;
+    if (BrotliDecoderDecompress(compressed_length, compressed, &decoded, data) != BROTLI_DECODER_RESULT_SUCCESS ||
+        decoded != length) {
+        CRYPTO_BUFFER_free(certificate); return 0;
+    }
+    *out = certificate;
+    return 1;
+}
+
 static SSL_CTX *client_context(void)
 {
     SSL_CTX *native = SSL_CTX_new(TLS_client_method());
@@ -24,8 +43,61 @@ static SSL_CTX *client_context(void)
         SSL_CTX_set_verify(native, SSL_VERIFY_PEER, NULL);
         SSL_CTX_set_max_cert_list(native, TLS_CERT_BYTES);
         SSL_CTX_set_session_cache_mode(native, SSL_SESS_CACHE_OFF);
+        SSL_CTX_set_grease_enabled(native, 1);
+        if (!SSL_CTX_add_cert_compression_alg(native, TLSEXT_cert_compression_brotli, NULL, decompress_certificate)) {
+            SSL_CTX_free(native); return NULL;
+        }
     }
     return native;
+}
+
+int solaris_tls_set_chrome_verify_prefs(SSL *ssl, int allow_ed25519)
+{
+    static const uint16_t signatures[] = {SSL_SIGN_ML_DSA_44, SSL_SIGN_ML_DSA_65, SSL_SIGN_ML_DSA_87,
+        SSL_SIGN_ECDSA_SECP256R1_SHA256, SSL_SIGN_RSA_PSS_RSAE_SHA256, SSL_SIGN_RSA_PKCS1_SHA256,
+        SSL_SIGN_ECDSA_SECP384R1_SHA384, SSL_SIGN_RSA_PSS_RSAE_SHA384, SSL_SIGN_RSA_PKCS1_SHA384,
+        SSL_SIGN_RSA_PSS_RSAE_SHA512, SSL_SIGN_RSA_PKCS1_SHA512, SSL_SIGN_ED25519};
+    return SSL_set_verify_algorithm_prefs(ssl, signatures,
+        sizeof(signatures) / sizeof(signatures[0]) - (allow_ed25519 ? 0u : 1u));
+}
+
+/* Chrome 159.0.8154.59, with the AES-accelerated order on every host. See
+ * TLS_BACKEND.md for the upstream settings and protocol-specific restrictions. */
+static int configure_chrome(SSL *ssl, const solaris_tls_open_options_t *options)
+{
+    static const uint16_t ciphers[] = {
+        SSL_CIPHER_AES_128_GCM_SHA256, SSL_CIPHER_AES_256_GCM_SHA384, SSL_CIPHER_CHACHA20_POLY1305_SHA256};
+    static const uint16_t groups[] = {SSL_GROUP_X25519_MLKEM768, SSL_GROUP_X25519,
+        SSL_GROUP_SECP256R1, SSL_GROUP_SECP384R1};
+    static const char http2_ciphers[] =
+        "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+        "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+        "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305";
+    static const char chrome_ciphers[] =
+        "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+        "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+        "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
+        "ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA";
+    if (!SSL_set1_tls13_ciphers(ssl, ciphers, NULL, sizeof(ciphers) / sizeof(ciphers[0])) ||
+        !SSL_set_strict_cipher_list(ssl, options->cipher_profile == SOLARIS_TLS_CIPHERS_HTTP2 ? http2_ciphers : chrome_ciphers) ||
+        !SSL_set1_group_ids(ssl, groups, sizeof(groups) / sizeof(groups[0])) ||
+        !SSL_set1_client_key_shares(ssl, groups, 2u) || !solaris_tls_set_chrome_verify_prefs(ssl, 0) ||
+        SSL_set_alpn_protos(ssl, options->alpn, options->alpn_length) != 0) return 0;
+    /* Match the extension without claiming roots from the Chrome Root Store.
+     * Only the caller's trust bundle controls certificate validation. */
+    if (!SSL_set1_requested_trust_anchors(ssl, NULL, 0u)) return 0;
+    SSL_set_permute_extensions(ssl, 1);
+    SSL_set_enable_ech_grease(ssl, 1);
+    SSL_enable_signed_cert_timestamps(ssl);
+    SSL_enable_ocsp_stapling(ssl);
+    SSL_set_alps_use_new_codepoint(ssl, 1);
+    for (size_t offset = 0u; offset < options->alpn_length;) {
+        size_t length = options->alpn[offset++];
+        if (length == 2u && !memcmp(options->alpn + offset, "h2", 2u))
+            return SSL_add_application_settings(ssl, options->alpn + offset, length, NULL, 0u);
+        offset += length;
+    }
+    return 1;
 }
 
 solaris_status_t solaris_tls_context_create(solaris_budget_t *budget,
@@ -611,6 +683,8 @@ solaris_status_t solaris_tls_open_ex(solaris_executor_t *owner,
         if (!count || count > extra.alpn_length - offset) return SOLARIS_EINVAL;
         offset += count;
     }
+    static const uint8_t chrome_alpn[] = {2u, 'h', '2', 8u, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+    if (!extra.alpn_length) { extra.alpn = chrome_alpn; extra.alpn_length = sizeof(chrome_alpn); }
     solaris_address_t name;
     if (solaris_address_parse(identity, 443u, &name) != SOLARIS_OK) return SOLARIS_EINVAL;
     tls_stream_t *tls = solaris_memory_allocate(solaris_executor_budget(owner), sizeof(*tls));
@@ -637,18 +711,9 @@ solaris_status_t solaris_tls_open_ex(solaris_executor_t *owner,
     }
     SSL_set_bio(tls->ssl, internal, internal);
     SSL_set_connect_state(tls->ssl);
-    if (!SSL_set_min_proto_version(tls->ssl, minimum_version)) {
-        destroyed(tls); return SOLARIS_EINVAL;
-    }
-    if (extra.cipher_profile == SOLARIS_TLS_CIPHERS_HTTP2 && !SSL_set_strict_cipher_list(tls->ssl,
-        "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
-        "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
-        "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305")) {
-        destroyed(tls); return SOLARIS_EINVAL;
-    }
-    if (tls->alpn_offer && SSL_set_alpn_protos(tls->ssl,
-        solaris_buffer_data(tls->alpn_offer), solaris_buffer_length(tls->alpn_offer)) != 0) {
-        destroyed(tls); return SOLARIS_EINVAL;
+    if (!SSL_set_min_proto_version(tls->ssl, minimum_version) || !SSL_set_max_proto_version(tls->ssl, TLS1_3_VERSION) ||
+        !configure_chrome(tls->ssl, &extra)) {
+        destroyed(tls); return SOLARIS_EIO;
     }
     int valid = name.family == SOLARIS_ADDRESS_DOMAIN ?
         SSL_set1_host(tls->ssl, identity) && SSL_set_tlsext_host_name(tls->ssl, identity) :
@@ -711,7 +776,9 @@ solaris_status_t solaris_tls_open(solaris_executor_t *owner,
     const solaris_address_t *peer, const solaris_stream_callbacks_t *callbacks,
     void *callback_context, solaris_stream_t **out)
 {
-    return solaris_tls_open_ex(owner, trust, identity, minimum_version, NULL,
+    static const uint8_t http1[] = {8u, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+    const solaris_tls_open_options_t protocol = {.alpn = http1, .alpn_length = sizeof(http1)};
+    return solaris_tls_open_ex(owner, trust, identity, minimum_version, &protocol,
         carrier, options, peer, callbacks, callback_context, out);
 }
 solaris_status_t solaris_tls_selected_alpn(solaris_stream_t *stream, void *out, size_t capacity, size_t *length)

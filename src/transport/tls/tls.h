@@ -35,12 +35,12 @@ typedef struct solaris_tls_auth {
 
 typedef struct solaris_tls_open_options {
     /* TLS wire format: nonempty one-byte-length-prefixed binary protocol names.
-     * Copied before return; zero length disables ALPN. No implicit protocol. */
+     * Copied before return; zero length uses the Chrome h2,http/1.1 offer. */
     const uint8_t *alpn;
     size_t alpn_length;
     int require_alpn;
-    /* Opt-in HTTP/2 profile: TLS 1.2 only ECDHE + AEAD; TLS 1.3 is unchanged.
-     * The default/legacy API does not change its existing cipher policy. */
+    /* An HTTP/2-only caller can require ECDHE + AEAD in TLS 1.2.
+     * This narrows the shared TLS offer and leaves TLS 1.3 unchanged. */
     uint32_t cipher_profile;
     /* Optional absolute owner-clock deadline for TCP connect + TLS handshake.
      * Zero preserves the existing dialer.open_timeout_ms behavior. */
@@ -60,7 +60,8 @@ solaris_status_t solaris_tls_context_create(solaris_budget_t *budget,
 void solaris_tls_context_retain(solaris_tls_context_t *context);
 void solaris_tls_context_release(solaris_tls_context_t *context);
 
-/* identity is a DNS name or numerical IP, never an empty name. The factory,
+/* HTTP/1.1-only convenience entry used by the HTTP probe. identity is a DNS
+ * name or numerical IP, never an empty name. The factory,
  * identity and options are copied/consumed before return; factory.context is
  * borrowed as documented by the carrier contract. A context reference is
  * retained until close. Pending writes count plaintext; wire buffers have
@@ -90,5 +91,8 @@ solaris_status_t solaris_tls_open_ex(solaris_executor_t *owner,
  * Only the actual TLS stream is accepted, not an arbitrary outer wrapper. */
 solaris_status_t solaris_tls_selected_alpn(solaris_stream_t *stream,
     void *out, size_t capacity, size_t *length);
+
+/* REALITY adds Ed25519 for its authenticated certificate. */
+int solaris_tls_set_chrome_verify_prefs(struct ssl_st *ssl, int allow_ed25519);
 
 #endif

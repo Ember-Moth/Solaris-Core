@@ -97,7 +97,11 @@ class Harness:
         result = json.loads(completed.stdout) if expect_exit == 0 else None
         time.sleep(0.05)  # let the peer observe the final close/RST before sampling
         stats = peer.stats()
-        assert not [b for b in stats['bad'] if not b.startswith(tuple(allowed_bad))], (specs, stats['bad'])
+        # A client that correctly rejects a response closes while the peer may
+        # still be writing; that write failure is the peer's, not a fault.
+        closed = ('use of closed network connection', 'broken pipe', 'connection reset by peer')
+        assert not [b for b in stats['bad'] if not b.startswith(tuple(allowed_bad))
+                    and not (b.startswith('write:') and b.endswith(closed))], (specs, stats['bad'])
         if result is not None:
             assert result['callbacks'] == result['accepted'], (specs, result)
             assert result['allocation_failures'] == 0 or any(f.startswith('--fail') or f.startswith('fail-alloc') for f in flags), result
@@ -230,7 +234,9 @@ def run_matrix(h, peer, start, other):
     # ---- status codes; redirects are failures and are never followed ----
     for name, code in (('s404', 404), ('s500', 500), ('s204', 204), ('s206', 206), ('s302', 302), ('s308', 308)):
         for method in ('P', 'G'):
-            result, stats = h.run(peer, [], [f'{name}:{method}']); failed(result, status=EIO, http=code, attempts=1)
+            # Headers alone reject the query; closing while the peer writes its body is valid.
+            result, stats = h.run(peer, [], [f'{name}:{method}'], allowed_bad=('write:',))
+            failed(result, status=EIO, http=code, attempts=1)
             assert stats['connections'] == 1 and len(stats['requests']) == 1, (name, stats)  # no second request anywhere
     # ---- interim responses, trailers ----
     for name in ('info103', 'info100'):

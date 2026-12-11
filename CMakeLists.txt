@@ -20,6 +20,9 @@ endif()
 
 include(cmake/SolarisModules.cmake)
 include(cmake/SolarisDependencies.cmake)
+if("tls" IN_LIST solaris_enabled_modules)
+    include(scripts/dependencies/brotli.cmake)
+endif()
 configure_file(cmake/solaris_build_config.h.in generated/solaris_build_config.h @ONLY)
 
 function(solaris_configure_target target)
@@ -770,6 +773,21 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         add_test(NAME tls_contract COMMAND "${Python3_EXECUTABLE}"
             "${PROJECT_SOURCE_DIR}/tests/support/transport/tls_peers.py" "$<TARGET_FILE:solaris_tls_tests>")
         set_tests_properties(tls_contract PROPERTIES TIMEOUT 30)
+        add_executable(solaris_tls_client_hello_tests tests/contracts/transport/tls_client_hello.c)
+        solaris_configure_target(solaris_tls_client_hello_tests)
+        target_include_directories(solaris_tls_client_hello_tests PRIVATE src tests)
+        target_link_libraries(solaris_tls_client_hello_tests PRIVATE solaris_test_core)
+        set(solaris_tls_client_hello_modes)
+        if("reality" IN_LIST solaris_enabled_modules)
+            list(APPEND solaris_tls_client_hello_modes --reality)
+        endif()
+        if("plugin_shadow_tls" IN_LIST solaris_enabled_modules)
+            list(APPEND solaris_tls_client_hello_modes --shadow)
+        endif()
+        add_test(NAME tls_client_hello_contract COMMAND "${Python3_EXECUTABLE}"
+            "${PROJECT_SOURCE_DIR}/tests/support/transport/tls_client_hello.py" "$<TARGET_FILE:solaris_tls_client_hello_tests>"
+            "${PROJECT_SOURCE_DIR}/tests/support/transport/chrome_159.0.8154.59.json" ${solaris_tls_client_hello_modes})
+        set_tests_properties(tls_client_hello_contract PROPERTIES TIMEOUT 45)
         add_executable(solaris_tls_raw_tests tests/contracts/transport/tls_raw.c)
         solaris_configure_target(solaris_tls_raw_tests)
         target_include_directories(solaris_tls_raw_tests PRIVATE src tests)
@@ -782,6 +800,15 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
             --go "${GO_EXECUTABLE}" --source "${solaris_bssl_SOURCE_DIR}"
             "$<TARGET_FILE:ssl>" "$<TARGET_FILE:crypto>")
         set_tests_properties(crypto_symbols PROPERTIES TIMEOUT 60)
+        if(MSVC)
+            find_program(solaris_brotli_nm NAMES llvm-nm HINTS "$ENV{ProgramFiles}/LLVM/bin" REQUIRED)
+        else()
+            set(solaris_brotli_nm "${CMAKE_NM}")
+        endif()
+        add_test(NAME brotli_private_symbols COMMAND "${Python3_EXECUTABLE}"
+            "${PROJECT_SOURCE_DIR}/scripts/verify/private_symbols.py"
+            --nm "${solaris_brotli_nm}" "$<TARGET_FILE:solaris_brotli>" --prefix solaris_brotli)
+        set_tests_properties(brotli_private_symbols PROPERTIES TIMEOUT 30)
     endif()
     if(SOLARIS_ENABLE_DIRECT AND SOLARIS_ENABLE_BLOCK AND "shadowsocks" IN_LIST solaris_enabled_modules)
         add_executable(solaris_shadow_tls_config_tests tests/sdk/shadow_tls_config.c)
@@ -1223,6 +1250,10 @@ install(FILES "${solaris_uv_SOURCE_DIR}/LICENSE" "${solaris_uv_SOURCE_DIR}/LICEN
 if("boringssl" IN_LIST SOLARIS_DEPENDENCIES)
     install(FILES "${solaris_bssl_SOURCE_DIR}/LICENSE"
         DESTINATION ${CMAKE_INSTALL_DATADIR}/Solaris/licenses/boringssl)
+endif()
+if(TARGET solaris_brotli)
+    install(FILES "${solaris_brotli_SOURCE_DIR}/LICENSE"
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/Solaris/licenses/brotli)
 endif()
 install(FILES THIRD_PARTY_NOTICES.md dependencies/lock.json
     DESTINATION ${CMAKE_INSTALL_DATADIR}/Solaris)

@@ -27,6 +27,11 @@ an upstream prefix-table omission. BoringSSL is pinned to snapshot tag
 The ordered, checksum-verified Solaris patches live in
 `third_party/boringssl/patches/`; they preserve the upstream license and expose
 private, opt-in TLS seams. Protocol authentication is not enabled by ordinary TLS.
+The TLS module also links Brotli 1.2.1 (`db24a98aed38a16de78cc05ca15cdd8dc2a0d92d`,
+MIT) to decompress TLS certificates. Only the decoder and common sources are
+compiled, with a private `solaris_brotli_` symbol prefix; the upstream `LICENSE`
+is installed in `share/Solaris/licenses/brotli/`. The decoder is pruned with TLS.
+
 The Shadowsocks and VLESS encryption modules also link the portable BLAKE3 C backend as a private,
 prefixed static library; SIMD source files remain vendored but are not compiled.
 

@@ -1,6 +1,6 @@
 # TLS 后端与补丁边界
 
-更新日期：2026-11-06。本文描述已实现的私有 TLS 库能力及其调用约束；生产出站/配置接入仍由对应协议模块完成。
+更新日期：2026-12-11。本文描述已实现的私有 TLS 库、共享出站 ClientHello 及其调用约束；生产出站/配置接入仍由对应协议模块完成。
 
 ## 固定基线与构建
 
@@ -16,7 +16,28 @@ FetchContent 校验归档，`scripts/dependencies/boringssl.py` 再验证原始�
 宿主需要 Python 3.9+ 和 Git，交叉编译也在宿主完成这些步骤。
 
 BoringSSL 静态链接并使用 `solaris_bssl` 符号前缀，不安装其头文件，也不在 Solaris 公共 SDK 暴露 `SSL *`。
-新增接口在两套 prefix table 中登记，归档符号和安装消费测试继续检查隔离。
+新增接口在两套 prefix table 中登记，归档符号和安装消费测试继续检查隔离。Brotli **1.2.1**（`db24a98aed38a16de78cc05ca15cdd8dc2a0d92d`）的归档也在 lock 中锁定，只编译 `c/common` 和 `c/dec`，不编译编码器、CLI 或上游测试。符号以 `solaris_brotli_` 私有前缀静态链接；MIT 许可证安装在 `share/Solaris/licenses/brotli/`。裁掉 TLS 时不下载、不编译、不安装 Brotli，即使其他模块仍需要 BoringSSL crypto。
+
+## 固定的出站 ClientHello
+
+基线为 **Chrome 159.0.8154.59**（[macOS stable 版本记录](https://versionhistory.googleapis.com/v1/chrome/platforms/mac/channels/stable/versions/159.0.8154.59/releases)，2026-12-11），以具备 AES 硬件加速、使用域名、首次 TCP TLS 握手且无 ECHConfig 的常规桌面连接为准。在 macOS arm64 的 Chrome for Testing 同版本上用空白 profile、禁用内置 field-trial 测试配置后抓包确认。只固定 TLS，不模拟 HTTP/2 帧、HTTP 请求、QUIC 或流量形态。没有配置项、浏览器选择或兼容指纹。共享 TLS 载体在建立 SSL 时调用 BoringSSL 接口；不重写扩展字节。
+
+| 项目 | 固定值与参考 |
+| --- | --- |
+| 版本及套件 | TLS 1.3/1.2。TLS 1.3 为 AES-128-GCM、AES-256-GCM、ChaCha20-Poly1305；TLS 1.2 为 Chrome 的 `ALL:!aPSK:!ECDSA+SHA1:!3DES` 在 AES 加速机器上的顺序，固定到具体套件以避免跨机器漂移。见 [SSLClientSocketImpl](https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.59/net/socket/ssl_client_socket_impl.cc) 及其 [DEPS](https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.59/DEPS) 锁定的 BoringSSL `7968531b8f882e3ab4c38fac8d8674231f40442e` |
+| 组和首发 share | `X25519MLKEM768, X25519, P-256, P-384`；只为前两个组生成 share。见 [SSLContextConfig](https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.59/net/ssl/ssl_config_service.cc) |
+| 签名 | `ML-DSA-44/65/87`，随后 `ECDSA-P256-SHA256, RSA-PSS-SHA256, RSA-PKCS1-SHA256, ECDSA-P384-SHA384, RSA-PSS-SHA384, RSA-PKCS1-SHA384, RSA-PSS-SHA512, RSA-PKCS1-SHA512`；见 `SSLClientSocketImpl::Init` 的 `kVerifyPrefs` |
+| ALPN / ALPS | ALPN 由协议调用方决定，无专用协议时缺省 `h2,http/1.1`；仅当发送 `h2` 时用空设置开启新 ALPS 码点 `0x44cd`（17613）。见 [HttpNetworkSession](https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.59/net/http/http_network_session.cc) 和 [kUseNewAlpsCodepointHttp2](https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.59/net/base/features.cc) |
+| GREASE、扩展顺序和证书 | 开启 GREASE、扩展置换、ECH GREASE（不提供真实 ECH）、请求 SCT 与 OCSP staple；与 `SSLClientSocketImpl` 一致。只宣告 Brotli 证书解压（RFC 8879 算法 2），回调要求恰好输出声明的长度且不超过现有 256 KiB 证书上限；见 [ConfigureCertificateCompression](https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.59/net/ssl/cert_compression.cc)。SCT/OCSP 广告不新增 CT 或吊销校验策略 |
+| 默认扩展 | 采用 BoringSSL 的 TLS 1.2 空 session ticket、EMS、安全重协商标记及 EC 点格式，TLS 1.3 `psk_dhe_ke`；见 Chrome 所用 BoringSSL 的 [extensions.cc](https://github.com/google/boringssl/blob/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc)。不保存浏览器会话状态，故不发送实际 PSK binder 或 0-RTT；不启用 TLS 重协商、False Start 或试验性服务端 padding |
+| 信任锚 ID | Chrome 使用 Chrome Root Store 的 `trust_anchors`（`0xca34`）。Solaris 使用同一 BoringSSL 接口发送允许的空列表，不声明未受宿主信任的 ID，不采用 Chrome 根证书或信任锚重试；证书验证策略不变。见 `SSLClientSocketImpl::Init`、`SSLContextConfig::ShouldAdvertiseTrustAnchorIDs` 及 [TLS Trust Anchor Identifiers §5.2](https://www.ietf.org/archive/id/draft-ietf-tls-trust-anchor-ids-06.html#section-5.2) |
+
+协议例外：
+
+- DoT 保持 `dot`；DoH 保持仅 `h2`（含 ALPS）与 TLS 1.2 ECDHE+AEAD 子集，避免 HTTP/2 协商到禁用套件；HTTPS 测速只发送 `http/1.1`（无 ALPS），因为它只实现 HTTP/1.1。数字 IP 不发送 SNI。
+- REALITY、ShadowTLS v3 均保留仅 TLS 1.3 与禁用恢复，因此不发送 TLS 1.2 套件/版本/扩展、`psk_key_exchange_modes` 或 `pre_shared_key`。认证回调仍对 BoringSSL 最终序列化的 Hello 执行，覆盖 GREASE 与已置换的扩展。REALITY 额外在签名算法末尾允许 Ed25519（服务端认证证书所需），`hybrid` 只发送混合 share，`x25519` 只保留独立 X25519 组和 share。
+
+升级时先核对当前 stable 版本、对应 Chromium 源码和 BoringSSL `DEPS`，从干净状态抓取真实 Chrome 的首个 TCP Hello（域名、无恢复和 ECHConfig），比较套件、组、share、签名、有序 ALPN、ALPS 与无 GREASE 扩展集合；不要依据单次抓包固定扩展顺序或 GREASE 值。更新 `src/transport/tls/tls.c`、版本化的 [抓包基线](../../tests/support/transport/chrome_159.0.8154.59.json) 与 CMake 测试入口，再执行握手及构建矩阵验证。可给 `tests/support/transport/tls_client_hello.py` 传 `--chrome-record <文件>`，额外读取 Chrome 为 `capture.example` 发出的原始 TLS 记录。当前普通基线 JA4：`t13d1517h2_8daaf6152771_cb7bf5808d99`；基线不代表 Chrome 的所有平台、企业策略或 Finch 灰度试验。
 
 ## 已实现的补丁
 
@@ -45,7 +66,7 @@ Vision 继续使用已实现的分方向 raw 接口，不需要额外修改 Bori
 失败不发送 ClientHello；未知 flags、空回调、握手中重配置均拒绝。
 
 TLS 1.3 要求固定 min/max 为 1.3；TLS 1.2 必须同时启用 eager key share 且固定版本为 1.2。
-ECH、DTLS、QUIC、early data、重协商和 HelloRetryRequest 不与 Hello 认证组合。
+实际 ECH（有 ECHConfig）、DTLS、QUIC、early data、重协商和 HelloRetryRequest 不与 Hello 认证组合。ECH GREASE 没有内层 Hello，可与认证回调组合。
 
 - `SSL_solaris_client_hello_x25519` 使用独立 X25519 share，保持原接口语义。
 - `SSL_solaris_client_hello_x25519_for_group` 显式选择独立 X25519 或 X25519MLKEM768 的 X25519 部分。
@@ -121,7 +142,7 @@ Client Finished 参与首个应用记录认证的情形是 TLS 1.3 和 TLS 1.2 �
 REALITY 在 Hello 回调中以 HKDF-SHA256（`REALITY` 标签）派生认证密钥，以 AES-256-GCM 把版本、秒级时间与 short ID 写入 session ID；关联数据为将 session ID 清零后的 ClientHello。
 服务端证书的 Ed25519 公钥与证书签名处的 HMAC-SHA512 必须匹配；普通 PKI 证书不能作为回退。未完成认证不报告 TLS open 成功；成功后直接暴露现有 TLS carrier（含 Vision 的 raw 能力）。
 
-REALITY 与严格 ShadowTLS v3 已接入[原生配置](CONFIGURATION_AND_SDK.md)；Restls/JLS 仍只有补丁层验证。REALITY 不实现 spider、浏览器指纹或附加 ML-DSA 验证；ShadowTLS 非严格模式与旧版本不支持。
+REALITY 与严格 ShadowTLS v3 已接入[原生配置](CONFIGURATION_AND_SDK.md)；Restls/JLS 仍只有补丁层验证。REALITY 不实现 spider 或附加 ML-DSA 验证；ShadowTLS 非严格模式与旧版本不支持。两者均使用上述共享 ClientHello。
 
 ## 验证入口
 
@@ -132,7 +153,8 @@ REALITY 与严格 ShadowTLS v3 已接入[原生配置](CONFIGURATION_AND_SDK.md)
 - `tls_policy_patch_contract`：参数/输出归零、DTLS/QUIC/ECH、认证模式冲突和外部 PSK 拒绝，失败前不输出 Hello。
 - `tls_profiles_interop_contract`：固定独立 Go 服务端的 53 个场景；包括由真实流量密钥重新生成合法 AEAD 标签的错误 Finished/签名算法。
 - `reality_config_*_contract`、`runtime_vless_reality_contract`、`runtime_anytls_reality_contract`：从原生配置经 SDK 验证 TLS 安全模块、裁剪、TCP/双栈 UDP；Vision 在线路上比对双向内层 raw 记录，失败场景抓取线路数据以确认未发送代理载荷。
-- `tls_recipe_contract`、`crypto_symbols`、`installed_consumer`：补丁完整性、隔离和 SDK 消费。
+- `tls_client_hello_contract`：从独立回环 TCP 监听器抓取 Solaris 首个 Hello，验证 GREASE、顺序、扩展集合、置换、ALPN/ALPS、JA4 及 REALITY 和 ShadowTLS 差异。
+- `tls_recipe_contract`、`crypto_symbols`、`brotli_private_symbols`、`installed_consumer`：补丁完整性、隔离和 SDK 消费。
 - parser fuzz 的 session 入口使用独立握手生成的 ticket，检查扩展后的 session 解析和序列化往返；运行方式见 [测试规范](TESTING.md)。
 
 升级或修改补丁还需运行普通 TLS、Vision raw、现有协议、共享/静态安装消费、ASan/UBSan、TSan 和裁剪检查。

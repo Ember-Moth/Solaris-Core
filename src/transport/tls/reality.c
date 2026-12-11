@@ -174,16 +174,15 @@ static solaris_status_t configure(const solaris_buffer_t *config, solaris_budget
     memset(state, 0, sizeof(*state));
     memcpy(&state->config, solaris_buffer_data(config), sizeof(state->config));
     state->budget = budget; *out = state;
-    static const uint16_t groups[] = {SSL_GROUP_X25519_MLKEM768, SSL_GROUP_X25519};
-    const uint16_t *offered = groups + (state->config.key_share == REALITY_X25519 ? 1u : 0u);
-    size_t groups_count = state->config.key_share == REALITY_X25519 ? 1u : 2u;
-    size_t shares = state->config.key_share == REALITY_DUAL ? 2u : 1u;
-    static const uint16_t signatures[] = {SSL_SIGN_ED25519, SSL_SIGN_ECDSA_SECP256R1_SHA256, SSL_SIGN_RSA_PSS_RSAE_SHA256,
-        SSL_SIGN_ECDSA_SECP384R1_SHA384, SSL_SIGN_RSA_PSS_RSAE_SHA384, SSL_SIGN_RSA_PSS_RSAE_SHA512};
+    if (state->config.key_share == REALITY_HYBRID) {
+        const uint16_t hybrid = SSL_GROUP_X25519_MLKEM768;
+        if (!SSL_set1_client_key_shares(ssl, &hybrid, 1u)) return SOLARIS_EIO;
+    } else if (state->config.key_share == REALITY_X25519) {
+        const uint16_t x25519 = SSL_GROUP_X25519;
+        if (!SSL_set1_group_ids(ssl, &x25519, 1u) || !SSL_set1_client_key_shares(ssl, &x25519, 1u)) return SOLARIS_EIO;
+    }
     if (!SSL_set_min_proto_version(ssl, TLS1_3_VERSION) || !SSL_set_max_proto_version(ssl, TLS1_3_VERSION) ||
-        !SSL_disable_solaris_resumption(ssl) || !SSL_set1_group_ids(ssl, offered, groups_count) ||
-        !SSL_set1_client_key_shares(ssl, offered, shares) ||
-        !SSL_set_verify_algorithm_prefs(ssl, signatures, sizeof(signatures) / sizeof(signatures[0])) ||
+        !SSL_disable_solaris_resumption(ssl) || !solaris_tls_set_chrome_verify_prefs(ssl, 1) ||
         !SSL_set_solaris_client_hello_callback(ssl, SSL_SOLARIS_HELLO_SESSION_ID, authenticate_hello, state) ||
         !SSL_set_app_data(ssl, state)) return SOLARIS_EIO;
     SSL_set_custom_verify(ssl, SSL_VERIFY_PEER, verify);

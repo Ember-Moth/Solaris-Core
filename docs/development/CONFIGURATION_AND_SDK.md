@@ -97,7 +97,7 @@ Edge = vless, proxy.example.com, 443, uuid=00112233-4455-6677-8899-aabbccddeeff,
 | `reality-short-id` | 0–16 位十六进制字符，必须是偶数位（不分大小写）；不足 8 字节时右补零，省略或 `""` 均为全零 |
 | `reality-key-share` | 缺省 `hybrid+x25519`（先发送 X25519MLKEM768，再发送 X25519，用后者做 REALITY 认证）；`hybrid` 仅发送混合 share，并用其中的 X25519 部分认证；`x25519` 仅用于支持独立 X25519 的服务端，当前固定 Xray 不接受此模式 |
 
-REALITY 仅使用 TLS 1.3，禁用会话恢复，不需要宿主 PEM 信任链。公钥、short ID 或客户端时钟不符合服务端要求时，或对端只返回正常站点证书时，连接失败且不发送代理数据，不回退到普通 TLS，也不实现 spider 抓取。浏览器 ClientHello 指纹与 ML-DSA 证书扩展验证未实现。
+REALITY 仅使用 TLS 1.3，禁用会话恢复，不需要宿主 PEM 信任链。公钥、short ID 或客户端时钟不符合服务端要求时，或对端只返回正常站点证书时，连接失败且不发送代理数据，不回退到普通 TLS，也不实现 spider 抓取。ClientHello 使用[固定的共享出站基线](TLS_BACKEND.md#固定的出站-clienthello)，不增加指纹配置字段；不实现附加 ML-DSA 证书扩展验证。
 VLESS 可组合 Vision 与 XUDP，AnyTLS 可使用 UoT；UDP 仍须启用 `udp-relay=true`。`SOLARIS_ENABLE_REALITY=OFF` 或关闭 TLS 会裁掉 REALITY；此时配置该字段，或在不支持 TLS 的出站中填写该字段，编译返回 ENOTSUP。
 
 **SS + ShadowTLS v3。** `shadow-tls-*` 字段启用此流插件；`plugin` / `plugin-opts` 不接受，也不启动外部进程。

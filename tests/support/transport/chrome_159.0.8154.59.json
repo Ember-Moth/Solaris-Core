@@ -1,0 +1,20 @@
+{
+  "chrome": "159.0.8154.59",
+  "baseline": "Captured from Chrome for Testing macOS arm64 with DNS SNI, cold state, no ECHConfig and --disable-field-trial-config; Solaris advertises an empty trust anchor ID list instead of Chrome Root Store IDs",
+  "versions": ["0304", "0303"],
+  "ciphers": ["1301", "1302", "1303", "c02b", "c02f", "c02c", "c030", "cca9", "cca8", "c013", "c014", "009c", "009d", "002f", "0035"],
+  "groups": ["11ec", "001d", "0017", "0018"],
+  "shares": ["11ec", "001d"],
+  "signatures": ["0904", "0905", "0906", "0403", "0804", "0401", "0503", "0805", "0501", "0806", "0601"],
+  "extensions": ["0000", "0005", "000a", "000b", "000d", "0010", "0012", "0017", "001b", "0023", "002b", "002d", "0033", "44cd", "ca34", "fe0d", "ff01"],
+  "alpn": ["h2", "http/1.1"],
+  "alps": "44cd",
+  "ja4": {
+    "chrome": "t13d1517h2_8daaf6152771_cb7bf5808d99",
+    "reality": "t13d0312h2_55b375c5d22e_ad655e07c6b3",
+    "shadow": "t13d0312h2_55b375c5d22e_d801d4ea24f1",
+    "dot": "t13d1516dt_8daaf6152771_5b37b36a67c0",
+    "doh": "t13d0917h2_f91f431d341e_cb7bf5808d99",
+    "http1": "t13d1516h1_8daaf6152771_5b37b36a67c0"
+  }
+}
