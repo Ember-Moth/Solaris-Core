@@ -3,9 +3,11 @@
 import argparse
 import hashlib
 import hmac
+from io import BytesIO
 import json
 from pathlib import Path
 import socket
+import ssl
 import subprocess
 import tempfile
 
@@ -96,7 +98,61 @@ def capture(client, pem, mode):
             return hello
 
 
-def check(hello, fixture, mode, *, browser=False):
+def resume_handshake(peer, wire, record, context):
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    server = context.wrap_bio(incoming, outgoing, server_side=True)
+    incoming.write(record)
+    while True:
+        try:
+            server.do_handshake()
+            break
+        except ssl.SSLWantReadError:
+            peer.sendall(outgoing.read())
+            data = wire.read1(16384)
+            assert data, 'resumption fixture closed during TLS handshake'
+            incoming.write(data)
+    # Send the marker after NewSessionTicket. Solaris reads it before closing.
+    assert server.write(b'!') == 1
+    peer.sendall(outgoing.read())
+    return server.session_reused
+
+
+def capture_resumptions(client, pem, key, fixture):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_3
+    context.load_cert_chain(pem, key)
+    context.set_alpn_protocols(['h2'])
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(1)
+        listener.settimeout(5)
+        tickets = []
+        with subprocess.Popen([client, 'resumption', str(listener.getsockname()[1]), str(pem)],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+            try:
+                for index in range(7):
+                    peer, _ = listener.accept()
+                    with peer, peer.makefile('rb') as wire:
+                        peer.settimeout(4)
+                        header = wire.read(5)
+                        record = header + wire.read(uint(header[3:5]))
+                        mode = 'resumed' if index in (2, 3) else 'chrome'
+                        _, ticket = check(read_hello(BytesIO(record)), fixture, mode)
+                        if ticket:
+                            tickets.append(ticket)
+                        if index in (0, 2, 5):
+                            context.num_tickets = 0 if index == 2 else 2
+                            assert resume_handshake(peer, wire, record, context) == (index == 2)
+                stdout, stderr = process.communicate(timeout=5)
+            except BaseException as exc:
+                process.kill()
+                stdout, stderr = process.communicate(timeout=5)
+                raise RuntimeError(f'resumption: capture failed\n{stdout}{stderr}') from exc
+            assert process.returncode == 0, (stdout, stderr)
+        assert len(tickets) == 2 and tickets[0] != tickets[1], 'TLS 1.3 ticket reused'
+
+
+def check(hello, fixture, mode):
     reality, shadow = mode.startswith('reality-'), mode == 'shadow'
     tls13_only = reality or shadow
     assert hello[4:6] == b'\x03\x03'
@@ -157,16 +213,26 @@ def check(hello, fixture, mode, *, browser=False):
         expected_extensions -= {11, 23, 35, 45, 0xff01}  # TLS 1.2 fields and PSK modes
     if mode in ('dot', 'http1'):
         expected_extensions.remove(alps)
+    ticket = None
+    if mode == 'resumed':
+        expected_extensions.add(41)
+        assert list(extensions)[-1] == 41, 'PSK must be the last extension'
+        identities, binders = vector(extensions[41], 2)
+        ticket, age = vector(identities, 2)
+        assert ticket and len(age) == 4     # exactly one ticket and its obfuscated age
+        binder = only_vector(only_vector(binders, 2), 1)
+        assert len(binder) in (32, 48) and any(binder)
     assert set(order) == expected_extensions, (mode, set(order) ^ expected_extensions)
     assert extensions[0] == b'\x00\x12\x00\x00\x0fcapture.example'
     assert extensions[5] == b'\x01\0\0\0\0'  # OCSP with empty responder ID and request extensions
     assert extensions[18] == b''  # SCT request
     assert extensions[27] == b'\x02\x00\x02'  # Brotli only
     anchors = only_vector(extensions[0xca34], 2)
-    if browser:
-        assert anchors  # Chrome Root Store, not a Solaris trust source.
-    else:
-        assert not anchors
+    anchor_ids = []
+    while anchors:
+        anchor, anchors = vector(anchors, 1)
+        anchor_ids.append(anchor.hex())
+    assert anchor_ids == fixture['trust_anchor_ids'], anchor_ids
     ech = extensions[0xfe0d]
     assert len(ech) > 10 and ech[0] == 0  # ECHOuter, with no supplied ECHConfig
     if not tls13_only:
@@ -183,7 +249,7 @@ def check(hello, fixture, mode, *, browser=False):
         assert extensions[alps] == b'\x00\x03\x02h2'
     fingerprint = ja4(ciphers, order, signatures, versions, alpn)
     assert fingerprint == fixture['ja4']['reality' if reality else mode], (mode, fingerprint)
-    return tuple(order)
+    return tuple(order), ticket
 
 
 def main():
@@ -192,13 +258,15 @@ def main():
     parser.add_argument('fixture', type=Path)
     parser.add_argument('--reality', action='store_true')
     parser.add_argument('--shadow', action='store_true')
-    parser.add_argument('--chrome-record', type=Path, help='also compare raw TLS records captured from Chrome')
+    parser.add_argument('--chrome-record', type=Path, help='also compare a full raw Chrome TLS handshake')
+    parser.add_argument('--chrome-resumed-record', type=Path, help='also compare a resumed raw Chrome TLS handshake')
     args = parser.parse_args()
     fixture = json.loads(args.fixture.read_text(encoding='utf-8'))
     assert args.fixture.name == f"chrome_{fixture['chrome']}.json"
-    if args.chrome_record:
-        with args.chrome_record.open('rb') as wire:
-            check(read_hello(wire), fixture, 'chrome', browser=True)
+    for record, mode in ((args.chrome_record, 'chrome'), (args.chrome_resumed_record, 'resumed')):
+        if record:
+            with record.open('rb') as wire:
+                check(read_hello(wire), fixture, mode)
     modes = ['chrome', 'dot', 'doh', 'http1']
     if args.reality:
         modes.extend(('reality-hybrid+x25519', 'reality-hybrid', 'reality-x25519'))
@@ -211,9 +279,11 @@ def main():
                        check=True, capture_output=True, timeout=10)
         for mode in modes:
             # Ignore the changing GREASE values before testing permutation.
-            orders = {check(capture(args.client, pem, mode), fixture, mode) for _ in range(4)}
+            orders = {check(capture(args.client, pem, mode), fixture, mode)[0] for _ in range(4)}
             assert len(orders) > 1, f'{mode}: extensions were not permuted'
-    print(f"Chrome {fixture['chrome']} / JA4 {fixture['ja4']['chrome']}: verified {', '.join(modes)}")
+        capture_resumptions(args.client, pem, key, fixture)
+    print(f"Chrome {fixture['chrome']} / JA4 {fixture['ja4']['chrome']} and {fixture['ja4']['resumed']}: "
+          f"verified {', '.join(modes)}, resumed")
 
 
 if __name__ == '__main__':

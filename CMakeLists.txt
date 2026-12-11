@@ -815,6 +815,13 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         add_test(NAME tls_resumption_patch_contract COMMAND "${Python3_EXECUTABLE}"
             "${PROJECT_SOURCE_DIR}/tests/support/transport/tls_patch.py" "$<TARGET_FILE:solaris_tls_resumption_patch_tests>")
         set_tests_properties(tls_resumption_patch_contract PROPERTIES TIMEOUT 30)
+        add_executable(solaris_tls_session_cache_tests tests/contracts/transport/tls_session_cache.c)
+        solaris_configure_target(solaris_tls_session_cache_tests)
+        target_include_directories(solaris_tls_session_cache_tests PRIVATE src tests)
+        target_link_libraries(solaris_tls_session_cache_tests PRIVATE solaris_test_core)
+        add_test(NAME tls_session_cache_contract COMMAND "${Python3_EXECUTABLE}"
+            "${PROJECT_SOURCE_DIR}/tests/support/transport/tls_patch.py" "$<TARGET_FILE:solaris_tls_session_cache_tests>" --rsa)
+        set_tests_properties(tls_session_cache_contract PROPERTIES TIMEOUT 30)
         add_executable(solaris_tls_policy_patch_tests tests/contracts/transport/tls_policy_patch.c)
         solaris_configure_target(solaris_tls_policy_patch_tests)
         target_link_libraries(solaris_tls_policy_patch_tests PRIVATE ssl crypto)

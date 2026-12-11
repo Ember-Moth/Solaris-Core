@@ -35,6 +35,7 @@ static solaris_status_t headers(void *context, uint32_t kind, unsigned status, i
     if (status != 200u) return SOLARIS_EACCESS;
     if (!c->padding_reply) c->padding_enabled = c->padding_present;
     c->session->parameters->padding_enabled = c->padding_enabled;
+    c->session->parameters->padding_known = 1;
     /* We may already have irreversibly sent bytes in the other mode. A
      * later CONNECT can use the reply, but this stream must not mix modes. */
     if (c->negotiated->encoded && c->negotiated->enabled != c->padding_enabled) return SOLARIS_EIO;
@@ -62,9 +63,13 @@ static solaris_status_t open_stream(void *state, const solaris_dialer_options_t 
     if (c == NULL) return SOLARIS_ENOMEM;
     *c = (naive_connect_t){.session = s, .negotiated = parameters};
     c->negotiated->enabled = s->parameters->padding_enabled;
+    /* Take the decision when constructing this CONNECT. Streams submitted
+     * before negotiation each wait for their own response; reconnecting to
+     * the same proxy on this owner does not forget the negotiated mode. */
     solaris_http2_request_t request = {
         .headers = fields.fields, .header_count = fields.count,
-        .flags = SOLARIS_HTTP2_REQUEST_BODY | SOLARIS_HTTP2_EARLY_OPEN,
+        .flags = SOLARIS_HTTP2_REQUEST_BODY |
+            (s->parameters->padding_known ? SOLARIS_HTTP2_EARLY_OPEN : 0u),
         .on_header = header, .on_headers = headers, .on_drained = released, .context = c
     };
     rc = solaris_http2_request_open(s->client, options, &request, callbacks, context, out);

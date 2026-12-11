@@ -119,7 +119,6 @@ static solaris_status_t create(const void *compiled, const solaris_module_servic
     solaris_status_t rc = solaris_proxy_transport_init(&config->proxy, services, &n->transport);
     if (rc != SOLARIS_OK) return rc;
     n->parameters.transport = &n->transport; n->parameters.crypto = services->crypto;
-    n->parameters.padding_enabled = 1;
     memcpy(n->parameters.auth, config->auth, sizeof(n->parameters.auth));
     solaris_session_pool_options_t options = {
         .dialer = n->transport.dialer, .native = &solaris_naive_session_ops, .parameters = &n->parameters,

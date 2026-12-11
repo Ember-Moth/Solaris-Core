@@ -17,6 +17,7 @@ struct solaris_executor {
     solaris_budget_t *budget;
     uint32_t id;
     void *owner_context;
+    struct solaris_tls_session_cache *tls_sessions;
     uv_thread_t thread;
     uv_thread_t owner;
     uv_mutex_t mutex;
@@ -95,6 +96,8 @@ uv_loop_t *solaris_executor_loop(solaris_executor_t *executor)
     return &executor->loop;
 }
 solaris_budget_t *solaris_executor_budget(solaris_executor_t *executor) { return executor->budget; }
+struct solaris_tls_session_cache *solaris_executor_tls_sessions(solaris_executor_t *executor)
+{ return executor->tls_sessions; }
 
 static void rearm_deadlines(solaris_executor_t *executor)
 {
@@ -415,6 +418,7 @@ solaris_status_t solaris_executor_create(const solaris_executor_options_t *optio
     executor->budget = options->budget;
     executor->id = options->id;
     executor->owner_context = options->owner_context;
+    executor->tls_sessions = options->tls_sessions;
     executor->capacity = options->queue_capacity;
     executor->resource_limit = options->resource_limit;
     executor->tasks = services.allocate(services.context, executor->capacity * sizeof(*executor->tasks));

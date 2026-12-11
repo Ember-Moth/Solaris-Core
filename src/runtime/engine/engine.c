@@ -2,6 +2,7 @@
 #include "runtime/operation/request.h"
 #include "runtime/operation/ledger.h"
 #include "api/common/error.h"
+#include "transport/tls/tls.h"
 
 #include <assert.h>
 #include <stdlib.h>
@@ -56,6 +57,7 @@ struct solaris_engine {
     uint32_t executor_count;
     uint64_t generation;
     solaris_budget_t *budget;
+    struct solaris_tls_session_cache *tls_sessions;
 };
 static void progress(solaris_engine_t *engine);
 static void *default_allocate(void *context, size_t size)
@@ -177,8 +179,19 @@ static solaris_status_t runtime_error(solaris_error_t *error, int rc)
 {
     return solaris_error_set(error, rc == UV_ENOMEM ? SOLARIS_ENOMEM : SOLARIS_EIO, rc, uv_strerror(rc));
 }
+static uint64_t network_revision(const solaris_network_snapshot_t *network)
+{
+    solaris_network_snapshot_info_t info = {0};
+    return solaris_network_snapshot_get_info(network, &info) == SOLARIS_OK ? info.network_revision : 1u;
+}
+void solaris_runtime_network_committed(solaris_engine_t *engine, const solaris_network_snapshot_t *network)
+{
+    if (engine->tls_sessions)
+        solaris_tls_backend->invalidate_cache(engine->tls_sessions, network_revision(network));
+}
 static void release_storage(solaris_engine_t *engine)
 {
+    if (engine->tls_sessions) solaris_tls_backend->destroy_cache(engine->tls_sessions);
     solaris_runtime_services_t services = engine->services;
     solaris_status_t rc = solaris_operation_ledger_dispose(&engine->ledger);
     assert(rc == SOLARIS_OK);
@@ -367,6 +380,7 @@ static int workers_drained(solaris_engine_t *engine)
     for (uint32_t i = 0; i < engine->executor_count; ++i)
         if (!solaris_executor_is_quiescent(engine->executors[i]))
             return 0;
+    if (engine->tls_sessions) solaris_tls_backend->invalidate_cache(engine->tls_sessions, 0u);
     engine->workers_quiet = 1;
     return 1;
 }
@@ -732,13 +746,17 @@ solaris_status_t solaris_runtime_create(const solaris_engine_options_t *options,
                                   : solaris_budget_create((size_t)buffer_limit, &selected, &engine->budget);
     if (engine->executors != NULL)
         memset(engine->executors, 0, workers * sizeof(*engine->executors));
+    if (status == SOLARIS_OK && solaris_tls_backend)
+        status = solaris_tls_backend->create_cache(engine->control_budget, engine->budget, (size_t)buffer_limit,
+                                                   network_revision(engine->host.network), &engine->tls_sessions);
     for (uint32_t i = 0; status == SOLARIS_OK && i < workers; i++) {
         const solaris_executor_options_t executor_options = {.id = i,
                                                              .owner_context = engine,
                                                              .queue_capacity = io_capacity,
                                                              .resource_limit = resource_limit,
                                                              .budget = engine->budget,
-                                                             .services = &selected};
+                                                             .services = &selected,
+                                                             .tls_sessions = engine->tls_sessions};
         status = solaris_executor_create(&executor_options, &engine->executors[i]);
         if (status == SOLARIS_OK)
             engine->executor_count++;

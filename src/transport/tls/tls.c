@@ -1,4 +1,6 @@
 #include "transport/tls/tls.h"
+#include "transport/tls/chrome_trust_anchor_ids.h"
+#include "transport/tls/session_cache.h"
 #include <assert.h>
 #include <limits.h>
 #include <stdatomic.h>
@@ -8,8 +10,10 @@
 #include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/pool.h>
+#include <openssl/sha.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <uv.h>
 
 #define TLS_RECORD_BYTES 16384u
 #define TLS_BIO_BYTES 32768u
@@ -17,7 +21,25 @@
 #define TLS_PUMP_STEPS 32u
 enum { TLS_WRITE, TLS_SHUTDOWN, TLS_RAW };
 
-struct solaris_tls_context { atomic_size_t references; SSL_CTX *native; };
+struct solaris_tls_context { atomic_size_t references; SSL_CTX *native; uint64_t id; };
+
+static atomic_uint_fast64_t next_trust_id = 1u;
+static uv_once_t session_once = UV_ONCE_INIT;
+static int session_index = -1;
+static int new_session(SSL *ssl, SSL_SESSION *session);
+
+static void init_session_index(void)
+{ session_index = SSL_get_ex_new_index(0, NULL, NULL, NULL, NULL); }
+
+static uint64_t trust_id(void)
+{
+    uint_fast64_t id = atomic_load_explicit(&next_trust_id, memory_order_relaxed);
+    do {
+        if (id == UINT64_MAX) return 0u;
+    } while (!atomic_compare_exchange_weak_explicit(&next_trust_id, &id, id + 1u,
+        memory_order_relaxed, memory_order_relaxed));
+    return (uint64_t)id;
+}
 
 static int decompress_certificate(SSL *ssl, CRYPTO_BUFFER **out, size_t length,
     const uint8_t *compressed, size_t compressed_length)
@@ -83,9 +105,8 @@ static int configure_chrome(SSL *ssl, const solaris_tls_open_options_t *options)
         !SSL_set1_group_ids(ssl, groups, sizeof(groups) / sizeof(groups[0])) ||
         !SSL_set1_client_key_shares(ssl, groups, 2u) || !solaris_tls_set_chrome_verify_prefs(ssl, 0) ||
         SSL_set_alpn_protos(ssl, options->alpn, options->alpn_length) != 0) return 0;
-    /* Match the extension without claiming roots from the Chrome Root Store.
-     * Only the caller's trust bundle controls certificate validation. */
-    if (!SSL_set1_requested_trust_anchors(ssl, NULL, 0u)) return 0;
+    /* This is a wire hint only; verification uses the caller's trust bundle. */
+    if (!SSL_set1_requested_trust_anchors(ssl, chrome_trust_anchor_ids, sizeof(chrome_trust_anchor_ids))) return 0;
     SSL_set_permute_extensions(ssl, 1);
     SSL_set_enable_ech_grease(ssl, 1);
     SSL_enable_signed_cert_timestamps(ssl);
@@ -129,6 +150,14 @@ solaris_status_t solaris_tls_context_create(solaris_budget_t *budget,
     BIO_free(input);
     ERR_clear_error();
     if (count == 0u || !valid) { solaris_tls_context_release(context); return SOLARIS_EINVAL; }
+    context->id = trust_id();
+    uv_once(&session_once, init_session_index);
+    if (context->id && session_index >= 0) {
+        SSL_CTX_set_session_cache_mode(context->native, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL);
+        SSL_CTX_sess_set_new_cb(context->native, new_session);
+        SSL_CTX_set_timeout(context->native, 3600u);
+        SSL_CTX_set_reverify_on_resume(context->native, 1);
+    }
     *out = context;
     return SOLARIS_OK;
 }
@@ -151,6 +180,13 @@ typedef struct tls_write {
     int kind;
 } tls_write_t;
 
+typedef struct tls_resumption {
+    solaris_tls_session_cache_t *cache;
+    solaris_tls_session_key_t key;
+    solaris_address_t physical_peer; /* only used to bind static RSA */
+    uint64_t generation;
+} tls_resumption_t;
+
 typedef struct tls_stream {
     solaris_stream_t stream, *wire;
     solaris_scope_t scope;
@@ -159,6 +195,7 @@ typedef struct tls_stream {
     solaris_deadline_t *deadline;
     uint64_t open_deadline_ns;
     solaris_tls_context_t *trust;
+    tls_resumption_t *resumption;
     solaris_tls_handshake_only_t handshake_only;
     const solaris_tls_auth_t *auth;
     void *auth_state;
@@ -222,6 +259,7 @@ static void destroyed(void *context)
     assert(tls->head == NULL && tls->wire == NULL);
     if (tls->accepted) tls->callbacks.on_close(tls->context, &tls->stream, tls->close_status);
     SSL_free(tls->ssl); BIO_free(tls->bio);
+    solaris_memory_free(tls->resumption);
     if (tls->handshake_only.release) tls->handshake_only.release(tls->handshake_only.context);
     if (tls->auth) tls->auth->destroy(tls->auth_state);
     solaris_tls_context_release(tls->trust);
@@ -250,6 +288,53 @@ static solaris_status_t select_alpn(tls_stream_t *tls)
     return SOLARIS_EIO;
 }
 
+static int new_session(SSL *ssl, SSL_SESSION *session)
+{
+    tls_stream_t *tls = SSL_get_ex_data(ssl, session_index);
+    /* TLS 1.2 can call back inside SSL_do_handshake, before on_open. Both
+     * versions must obey the same identity and ALPN checks as the stream. */
+    if (tls && !tls->scope.cancelled && SSL_get_verify_result(ssl) == X509_V_OK &&
+        select_alpn(tls) == SOLARIS_OK) {
+        tls_resumption_t *r = tls->resumption;
+        solaris_tls_cache_insert(r->cache, r->generation, &r->key, &r->physical_peer, session);
+    }
+    return 0; /* BoringSSL still owns the SSL_SESSION; the cache stores DER. */
+}
+
+/* BoringSSL only reverifies resumed chains through custom verification.
+ * Apply the same store, server purpose and DNS/IP parameters as its normal
+ * X.509 path, also if the peer declines the offered session. */
+static enum ssl_verify_result_t verify_session(SSL *ssl, uint8_t *alert)
+{
+    STACK_OF(X509) *chain = SSL_get_peer_cert_chain(ssl);
+    X509 *leaf = chain ? sk_X509_value(chain, 0) : NULL;
+    X509_STORE_CTX *verify = X509_STORE_CTX_new();
+    X509_STORE *store = SSL_CTX_get_cert_store(SSL_get_SSL_CTX(ssl));
+    int valid = leaf && verify && X509_STORE_CTX_init(verify, store, leaf, chain) &&
+        X509_STORE_CTX_set_default(verify, "ssl_server") &&
+        X509_VERIFY_PARAM_set1(X509_STORE_CTX_get0_param(verify), SSL_get0_param(ssl));
+    if (valid) {
+        valid = X509_verify_cert(verify) == 1;
+        if (!valid) *alert = (uint8_t)SSL_alert_from_verify_result(X509_STORE_CTX_get_error(verify));
+    } else *alert = SSL_AD_INTERNAL_ERROR;
+    X509_STORE_CTX_free(verify);
+    if (valid) ERR_clear_error();
+    return valid ? ssl_verify_ok : ssl_verify_invalid;
+}
+
+static void offer_session(tls_stream_t *tls, solaris_stream_t *wire)
+{
+    tls_resumption_t *r = tls->resumption;
+    if (!r) return;
+    if (solaris_tcp_peer_address(wire, &r->physical_peer) != SOLARIS_OK)
+        r->physical_peer.family = 0u;
+    SSL_SESSION *session = solaris_tls_cache_lookup(r->cache, r->generation, &r->key, &r->physical_peer,
+        SSL_get_SSL_CTX(tls->ssl));
+    if (session && SSL_set_session(tls->ssl, session))
+        SSL_set_custom_verify(tls->ssl, SSL_VERIFY_PEER, verify_session);
+    SSL_SESSION_free(session);
+}
+
 static void fail(tls_stream_t *tls, solaris_status_t status)
 {
     if (tls->close_requested) return;
@@ -274,11 +359,10 @@ static void deadline(void *context, solaris_status_t status)
 
 static void wire_open(void *context, solaris_stream_t *wire, solaris_status_t status)
 {
-    (void)wire;
     tls_stream_t *tls = context;
     if (!tls->scope.cancelled) {
         if (status != SOLARIS_OK) fail(tls, status);
-        else { tls->connected = 1; schedule(tls); }
+        else { offer_session(tls, wire); tls->connected = 1; schedule(tls); }
     }
 }
 
@@ -711,6 +795,7 @@ solaris_status_t solaris_tls_open_ex(solaris_executor_t *owner,
     }
     SSL_set_bio(tls->ssl, internal, internal);
     SSL_set_connect_state(tls->ssl);
+    SSL_set_early_data_enabled(tls->ssl, 0);
     if (!SSL_set_min_proto_version(tls->ssl, minimum_version) || !SSL_set_max_proto_version(tls->ssl, TLS1_3_VERSION) ||
         !configure_chrome(tls->ssl, &extra)) {
         destroyed(tls); return SOLARIS_EIO;
@@ -732,6 +817,21 @@ solaris_status_t solaris_tls_open_ex(solaris_executor_t *owner,
     }
     tls->trust = trust;
     if (trust) solaris_tls_context_retain(trust);
+    if (trust && trust->id && !extra.auth && !extra.handshake_only && session_index >= 0) {
+        solaris_tls_session_cache_t *cache = solaris_executor_tls_sessions(owner);
+        uint64_t generation = solaris_tls_cache_generation(cache, tls->options.lookup_view.network_revision);
+        if (generation) {
+            tls_resumption_t *r = solaris_memory_allocate(solaris_executor_budget(owner), sizeof(*r));
+            if (r && SSL_set_ex_data(tls->ssl, session_index, tls)) {
+                *r = (tls_resumption_t){.cache = cache, .generation = generation,
+                    .key = {.endpoint = *peer, .trust_id = trust->id, .minimum_version = minimum_version,
+                        .cipher_profile = extra.cipher_profile}};
+                memcpy(r->key.identity, identity, strlen(identity) + 1u);
+                (void)SHA256(extra.alpn, extra.alpn_length, r->key.alpn_hash);
+                tls->resumption = r;
+            } else solaris_memory_free(r);
+        }
+    }
     tls->stream = (solaris_stream_t){&operations, tls, owner};
     tls->callbacks = *callbacks; tls->context = callback_context; tls->reading = 1; tls->want_input = 1;
     tls->stats.max_message_bytes = tls->options.pending_byte_limit;
@@ -797,4 +897,6 @@ solaris_status_t solaris_tls_selected_alpn(solaris_stream_t *stream, void *out, 
 
 const solaris_tls_backend_t solaris_builtin_tls_backend = {.create_context = solaris_tls_context_create,
     .retain_context = solaris_tls_context_retain, .release_context = solaris_tls_context_release,
-    .open = solaris_tls_open_ex, .selected_alpn = solaris_tls_selected_alpn};
+    .open = solaris_tls_open_ex, .selected_alpn = solaris_tls_selected_alpn,
+    .create_cache = solaris_tls_cache_create, .invalidate_cache = solaris_tls_cache_invalidate,
+    .destroy_cache = solaris_tls_cache_destroy};

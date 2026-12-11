@@ -1,6 +1,13 @@
 {
   "chrome": "159.0.8154.59",
-  "baseline": "Captured from Chrome for Testing macOS arm64 with DNS SNI, cold state, no ECHConfig and --disable-field-trial-config; Solaris advertises an empty trust anchor ID list instead of Chrome Root Store IDs",
+  "baseline": "Captured from Chrome for Testing macOS arm64 with DNS SNI, a clean profile, no ECHConfig and --disable-field-trial-config",
+  "trust_anchor_ids": [
+    "82df130201", "82df130206", "82df13020d", "82df13020e", "82df13020f", "82df130212", "82df130213", "82df130214",
+    "839a648c9b2d0107", "839a648c9b2d0108", "839a648c9b2d0109", "839a648c9b2d010a", "839a648c9b2d010b",
+    "839a648c9b2d010c", "839a648c9b2d010d", "839a648c9b2d0112", "839a648c9b2d0113",
+    "d6790901", "d6790904", "d6790905", "d6790906", "d6790907", "d6790908", "d679090a", "d679090b",
+    "d679090c", "d679090d", "d679090f"
+  ],
   "versions": ["0304", "0303"],
   "ciphers": ["1301", "1302", "1303", "c02b", "c02f", "c02c", "c030", "cca9", "cca8", "c013", "c014", "009c", "009d", "002f", "0035"],
   "groups": ["11ec", "001d", "0017", "0018"],
@@ -11,6 +18,7 @@
   "alps": "44cd",
   "ja4": {
     "chrome": "t13d1517h2_8daaf6152771_cb7bf5808d99",
+    "resumed": "t13d1518h2_8daaf6152771_e2d80978ab2e",
     "reality": "t13d0312h2_55b375c5d22e_ad655e07c6b3",
     "shadow": "t13d0312h2_55b375c5d22e_d801d4ea24f1",
     "dot": "t13d1516dt_8daaf6152771_5b37b36a67c0",

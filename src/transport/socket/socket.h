@@ -63,6 +63,9 @@ solaris_status_t solaris_dialer_open_stream(solaris_executor_t *executor,
                                             const solaris_address_t *destination,
                                             const solaris_stream_callbacks_t *callbacks,
                                             void *context, solaris_stream_t **out);
+/* Owner-only query on a connected physical TCP stream. Wrappers need not
+ * expose (or even have) a physical peer. */
+solaris_status_t solaris_tcp_peer_address(solaris_stream_t *stream, solaris_address_t *out);
 /* UDP is unconnected and supports many numeric destinations of this family.
  * Domain-to-endpoint mapping belongs to the resolver/association layer. */
 solaris_status_t solaris_dialer_open_datagram(solaris_executor_t *executor,

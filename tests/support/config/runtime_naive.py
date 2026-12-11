@@ -42,7 +42,7 @@ def padded(data):
     return struct.pack('!HB', len(data), 4) + data + b'\0' * 4
 
 
-def controlled_peer(context, evidence):
+def controlled_peer(context, evidence, reconnect):
     def handler(conn):
         with context.wrap_socket(conn, server_side=True) as secure:
             assert secure.selected_alpn_protocol() == 'h2'
@@ -50,8 +50,56 @@ def controlled_peer(context, evidence):
             assert read_frame(secure) == (4, 0, 0, struct.pack('!HIHIHIHI', 1, 65536, 2, 0, 4, 6291456, 6, 262144))
             assert read_frame(secure) == (8, 0, 0, struct.pack('!I', 15663105))
             secure.sendall(frame(4, 0, 0))
-            for i in range(3):
-                stream = 2 * i + 1
+            if reconnect.is_set():
+                # The first CONNECT on the replacement carrier uses the mode
+                # already learned for this proxy, before this carrier's 200.
+                wire = bytearray()
+                while True:
+                    kind, _, sid, data = read_frame(secure)
+                    if kind == 0:
+                        assert sid == 1
+                        wire.extend(data)
+                        if len(wire) >= 3 and len(wire) >= 3 + len(EARLY) + wire[2]:
+                            assert wire[3:3 + len(EARLY)] == EARLY
+                            break
+                secure.sendall(frame(1, 4, 1, b'\x88\x00\x07padding\x01~') + frame(0, 1, 1, padded(BANNER)))
+                return
+            streams = set()
+            while streams != {1, 3}:
+                kind, _, sid, data = read_frame(secure)
+                assert kind != 0, ('DATA before first 200', sid, data)
+                if kind == 1:
+                    streams.add(sid)
+            # Both local clients pipelined DATA with their SOCKS requests.
+            # Wait for a prohibited early frame before replying to either.
+            timeout = secure.gettimeout()
+            secure.settimeout(.25)
+            try:
+                while True:
+                    kind, _, sid, data = read_frame(secure)
+                    assert kind != 0, ('DATA before first 200', sid, data)
+            except socket.timeout:
+                pass
+            finally:
+                secure.settimeout(timeout)
+            for stream in (1, 3):
+                secure.sendall(frame(1, 4, stream, b'\x88\x00\x07padding\x01~'))
+                wire = bytearray()
+                while True:
+                    kind, _, sid, data = read_frame(secure)
+                    if kind == 0:
+                        assert sid == stream, ('DATA before this stream\'s 200', sid, data)
+                        wire.extend(data)
+                        if len(wire) >= 3 and len(wire) >= 3 + len(EARLY) + wire[2]:
+                            assert wire[3:3 + len(EARLY)] == EARLY
+                            break
+                secure.sendall(frame(0, 1, stream, padded(BANNER)))
+            while streams:
+                kind, flags, sid, _ = read_frame(secure)
+                if kind == 3 or (kind == 0 and flags & 1):
+                    streams.discard(sid)
+            for i in (1, 2):
+                stream = 2 * i + 3
                 wire = bytearray()
                 while True:
                     kind, flags, sid, data = read_frame(secure)
@@ -74,10 +122,9 @@ def controlled_peer(context, evidence):
                 # The peer cannot reach this line before receiving application
                 # DATA. In particular no 200 has been written to TLS yet.
                 evidence.put(i)
-                headers = b'\x88' + (b'\x00\x07padding\x01~' if i == 0 else b'')
-                secure.sendall(frame(1, 4, stream, headers))
+                secure.sendall(frame(1, 4, stream, b'\x88'))
                 if i != 1:
-                    secure.sendall(frame(0, 1, stream, padded(BANNER) if i == 0 else BANNER))
+                    secure.sendall(frame(0, 1, stream, BANNER))
                 # Wait for the local half close or reset before the next
                 # exchange, so the next CONNECT starts at root priority.
                 while True:
@@ -89,15 +136,17 @@ def controlled_peer(context, evidence):
                         break
             while True:
                 kind, _, stream, _ = read_frame(secure)
-                if kind == 1 and stream == 7:
+                if kind == 1 and stream == 9:
                     break
             # With no early write, this valid 200 can switch from the cached
             # raw mode to padding. An END_STREAM with truncated DATA is then
             # a protocol failure, not a short deliverable application write.
-            secure.sendall(frame(1, 4, 7, b'\x88\x00\x07padding\x01~') + frame(0, 1, 7, b'\0\x06\x02ab'))
+            reconnect.set()
+            secure.sendall(frame(1, 4, 9, b'\x88\x00\x07padding\x01~') +
+                           frame(7, 0, 0, struct.pack('!II', 9, 0)) + frame(0, 1, 9, b'\0\x06\x02ab'))
             evidence.put(3)
             try:
-                while read_frame(secure)[:3] != (3, 0, 7):
+                while read_frame(secure)[:3] != (3, 0, 9):
                     pass
             except EOFError:
                 pass  # Runtime stop may race the final RST.
@@ -285,7 +334,9 @@ def run(args, root, cleanup):
             failed = [x for x in runtime.command('L', b'\1')['connections']
                       if x['revision'] == bad_revision and x['state'] == 3]
             if failed:
-                assert failed[0]['status'] in (-13, -8), failed  # 407 (EACCESS) or peer RST (EIO)
+                # Depending on the platform the denial arrives as 407, RST,
+                # or a closed carrier. The origin must never receive a dial.
+                assert all(item['status'] in (-13, -8, -5) for item in failed), failed
                 break
             assert time.monotonic() < deadline, 'no asynchronous failure for denied CONNECT'
             time.sleep(.01)
@@ -293,11 +344,21 @@ def run(args, root, cleanup):
 
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key); context.set_alpn_protocols(['h2'])
-        evidence = queue.Queue()
-        controlled = controlled_peer(context, evidence)
+        evidence, reconnect = queue.Queue(), threading.Event()
+        controlled = controlled_peer(context, evidence, reconnect)
         cleanup.callback(controlled.s.close)
         socks = activate(port=controlled.port)
-        for i in range(3):
+        with socks_greet(socks) as first, socks_greet(socks) as second:
+            request = b'\x05\x01\x00' + address(tcp.host, tcp.port) + EARLY
+            first.sendall(request)
+            second.sendall(request)
+            # The inbound's two flows may reach HTTP/2 in either order.
+            for client in (first, second):
+                assert exact(client, 3) == b'\x05\x00\x00'
+                read_address(client)
+            for client in (first, second):
+                assert exact(client, len(BANNER)) == BANNER
+        for i in (1, 2):
             with socks_tcp(socks, tcp) as client:
                 client.sendall(EARLY)
                 try:
@@ -315,6 +376,9 @@ def run(args, root, cleanup):
         with socks_tcp(socks, tcp) as client:
             assert evidence.get(timeout=4) == 3
             expect_closed(client)
+        with socks_tcp(socks, tcp) as client:
+            client.sendall(EARLY)
+            assert exact(client, len(BANNER)) == BANNER
 
         bad_alpn = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         # In TLS 1.2 the server observes client Finished before sending its
@@ -349,8 +413,6 @@ def run(args, root, cleanup):
             http1.check()
             raise
 
-        released = threading.Event()
-
         def fail_carrier(conn):
             with context.wrap_socket(conn, server_side=True) as secure:
                 assert exact(secure, 24) == H2_PREFACE
@@ -361,15 +423,22 @@ def run(args, root, cleanup):
                     if kind == 1:
                         ids.append(sid)
                 assert ids == [1, 3], ids
-                assert released.wait(timeout=4)
 
         failed_peer = Peer(fail_carrier)
         cleanup.callback(failed_peer.s.close)
         socks = activate(port=failed_peer.port)
-        with socks_tcp(socks, tcp) as first, socks_tcp(socks, tcp) as second:
-            released.set()
-            expect_closed(first)
-            expect_closed(second)
+        with socks_greet(socks) as first, socks_greet(socks) as second:
+            request = b'\x05\x01\x00' + address(tcp.host, tcp.port)
+            first.sendall(request)
+            second.sendall(request)
+            for client in (first, second):
+                try:
+                    result = exact(client, 3)
+                    assert result[0] == 5 and result[1] != 0, result
+                    read_address(client)
+                    expect_closed(client)
+                except (EOFError, ConnectionResetError, ConnectionAbortedError):
+                    pass
 
         complete = queue.Queue()
         datagrams = [(1, udp4.host, udp4.port, b'A'), (1, udp4b.host, udp4b.port, UPLOAD[:8191]),
@@ -387,7 +456,7 @@ def run(args, root, cleanup):
         runtime.finish()
         for endpoint in (tcp, udp4, udp4b, udp6, counter, controlled, http1, failed_peer, udp_peer):
             endpoint.check()
-        print('Naive HTTPS: early padded and unpadded CONNECT; four bidirectional TCP streams and UoT reuse one TLS carrier')
+        print('Naive HTTPS: probe, concurrent CONNECT, fast open and reconnect; TCP and UoT reuse one TLS carrier')
     except Exception:
         log.seek(0)
         print(log.read(), flush=True)

@@ -81,7 +81,7 @@ HK = naive, hk.example.com, 443, username=user, password="pass", tls-server-name
 密码与 SS 密钥文本上限 1024 字节，VLESS encryption 文本上限 16383 字节。
 本节之外的字段（包括拨号器的绑定地址、队列与超时）都不是节点字段，按未知字段拒绝。
 字段诊断的路径为 `Proxy[序号].字段名`，行列号指向出错的 token；同一记录的多个错误一并报告；未知字段的路径为 `Proxy[序号].unknown-field`。
-普通 TLS 的根证书由宿主 prepare 的 PEM 参数注入；配置不读取证书、私钥或系统信任，不接受关闭证书验证的开关。
+普通 TLS 的根证书由宿主 prepare 的 PEM 参数注入；配置不读取证书、私钥或系统信任，不接受关闭证书验证的开关。普通 TLS 出站和 DoT/DoH 可使用 engine 内存中的会话票据恢复连接，但不发送 0-RTT。stop 或提交不同的 `network_revision` 会清空票据；新的 PEM 信任对象不沿用旧票据。Chrome 线路上的信任锚 ID 仅供对端选择证书链，不改变 PEM 验证；如果对端选择的链不受宿主信任，连接失败，不移除扩展重试。没有额外配置项。
 协议组合和独立对端范围见 [能力矩阵](COMPATIBILITY.md)。
 
 **Trojan。** UDP 使用 Trojan 自身的 TLS 流内报文格式，不使用原生 UDP、UoT 或 XUDP；每个 datagram 通道可复用同一条 TLS 流发送不同目的报文，支持 IPv4、IPv6 与域名。协议没有认证确认帧：本地打开通道成功不能证明密码正确，错误凭据可能表现为对端提前关闭。
@@ -89,7 +89,7 @@ HK = naive, hk.example.com, 443, username=user, password="pass", tls-server-name
 
 **NaiveProxy（`naive`）。** 使用 TLS 上的 HTTP/2 CONNECT，ALPN 提供 `h2,http/1.1` 但只接受 `h2`，不回退到 HTTP/1.1 或 QUIC。每个 owner 的出站实例复用连接（每条最多 100 个 CONNECT 子流、实例最多 4 条连接，空闲 30 秒关闭）。UDP 通过 CONNECT 到 `sp.v2.udp-over-tcp.arpa:0` 的 UoT v2 承载，支持多目的、IPv4/IPv6 和域名，不直接拨号到该特殊域名。
 
-CONNECT 请求进入发送队列即可本地打开（fast open），首批 DATA 无需等 200；这不代表代理已认证或隧道已建立。首次按 sing-box 的 padding 格式发送；此后用该实例最近一次有效 200 的 padding 模式。若有效响应未协商 padding，且尚未编码上行 DATA，本流可切换到直通；若已按不同模式编码，关闭本流，不重放。后续拒绝、复位及连接错误会异步关闭通道，已发送数据可能到达代理，不能当作撤回。`SOLARIS_ENABLE_NAIVE=OFF`，或关闭 TLS、HTTP/2、共享 proxy transport 时裁掉。线格式及对端限制见 [Naive HTTP/2 基线](TLS_BACKEND.md#naive-http2-connect)。
+首次有效 200 前提交的 CONNECT 分别等待自己的 200，之后才发送 DATA。探测完成后，新 CONNECT 用该执行器此代理最近一次有效 200 的 padding 模式，可在自己的 200 前写入（fast open）；仅重连不重新探测。这不代表代理已认证或隧道已建立。若响应模式与提前编码的上行 DATA 不同，关闭本流，不重放；尚未编码时可切换模式。后续拒绝、复位及连接错误会异步关闭通道，已发送数据可能到达代理，不能当作撤回。`SOLARIS_ENABLE_NAIVE=OFF`，或关闭 TLS、HTTP/2、共享 proxy transport 时裁掉。线格式及对端限制见 [Naive HTTP/2 基线](TLS_BACKEND.md#naive-http2-connect)。
 
 **出站 TLS + REALITY。** 支持 TLS 的共享出站载体（如 VLESS、AnyTLS、Naive）见到下列任一 `reality-*` 字段即选择 REALITY。VLESS 不必另填 `tls=true`，但不得填 `tls=false`；AnyTLS 与 Naive 仍不接受 `tls`。
 

@@ -196,6 +196,7 @@ static solaris_status_t owner_create_worker(solaris_config_owner_t *owner)
                                                .context = owner};
     options.services.replay = bundle->manager->replay;
     options.services.dialer.traffic = bundle->manager->traffic;
+    options.services.dialer.lookup_view.network_revision = 1u; /* no host network view */
     if (bundle->network) {
         solaris_network_snapshot_info_t info;
         (void)solaris_network_snapshot_get_info(bundle->network, &info);
@@ -692,6 +693,7 @@ static solaris_status_t commit_publish(void *context, uint64_t *revision)
     uint64_t actual;
     solaris_status_t rc = solaris_publication_publish(manager->publication, bundle->base_revision, &next, &actual);
     if (rc == SOLARIS_OK) {
+        solaris_runtime_network_committed(manager->engine, bundle->network);
         manager->selection_serial++;
         services_commit(SOLARIS_SERVICE_PUBLISHED, request);
         bundle->state = BUNDLE_ACTIVE;

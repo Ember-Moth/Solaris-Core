@@ -108,6 +108,10 @@ typedef struct solaris_tls_backend {
         const solaris_address_t *peer, const solaris_stream_callbacks_t *callbacks,
         void *callback_context, solaris_stream_t **out);
     solaris_status_t (*selected_alpn)(solaris_stream_t *stream, void *out, size_t capacity, size_t *length);
+    solaris_status_t (*create_cache)(solaris_budget_t *control, solaris_budget_t *budget,
+        size_t buffer_limit, uint64_t network_revision, struct solaris_tls_session_cache **out);
+    void (*invalidate_cache)(struct solaris_tls_session_cache *cache, uint64_t network_revision);
+    void (*destroy_cache)(struct solaris_tls_session_cache *cache);
 } solaris_tls_backend_t;
 extern const solaris_tls_backend_t *const solaris_tls_backend;
 

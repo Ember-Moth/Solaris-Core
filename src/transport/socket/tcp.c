@@ -431,6 +431,19 @@ static const solaris_stream_ops_t stream_ops = {
     write_stream, shutdown_write, set_reading, close_stream, snapshot, NULL
 };
 
+solaris_status_t solaris_tcp_peer_address(solaris_stream_t *stream, solaris_address_t *out)
+{
+    if (!stream || !out) return SOLARIS_EINVAL;
+    if (stream->ops != &stream_ops) return SOLARIS_ENOTSUP;
+    if (!solaris_executor_is_owner(stream->owner)) return SOLARIS_ETHREAD;
+    solaris_tcp_t *tcp = stream->state;
+    if (!tcp->connected || tcp->scope.cancelled) return SOLARIS_ECLOSED;
+    struct sockaddr_storage address;
+    int length = (int)sizeof(address);
+    int rc = uv_tcp_getpeername(&tcp->native, (struct sockaddr *)&address, &length);
+    return rc == 0 ? solaris_address_from_sockaddr((struct sockaddr *)&address, out) : solaris_socket_status(rc);
+}
+
 solaris_status_t solaris_dialer_open_stream(solaris_executor_t *executor,
                                             const solaris_dialer_options_t *options,
                                             const solaris_address_t *destination,

@@ -6,6 +6,7 @@
 
 typedef struct solaris_executor solaris_executor_t;
 typedef struct solaris_deadline solaris_deadline_t;
+struct solaris_tls_session_cache;
 typedef void (*solaris_task_fn)(void *context, solaris_status_t status);
 
 /* A reserved completion node is embedded in an accepted request. It may be
@@ -39,6 +40,7 @@ typedef struct solaris_executor_options {
     size_t resource_limit;
     solaris_budget_t *budget;
     const solaris_runtime_services_t *services;
+    struct solaris_tls_session_cache *tls_sessions; /* borrowed from engine, optional */
 } solaris_executor_options_t;
 
 /* Executors start parked. activate/quiesce/destroy are serialized lifecycle
@@ -63,6 +65,7 @@ uint32_t solaris_executor_id(const solaris_executor_t *executor);
 uint64_t solaris_executor_generation(solaris_executor_t *executor);
 uint64_t solaris_executor_now_ns(solaris_executor_t *executor);
 solaris_budget_t *solaris_executor_budget(solaris_executor_t *executor);
+struct solaris_tls_session_cache *solaris_executor_tls_sessions(solaris_executor_t *executor);
 
 /* Scope operations are owner-only. Initial reference is released by cancel;
  * native handles/requests hold extra references until their callbacks finish.

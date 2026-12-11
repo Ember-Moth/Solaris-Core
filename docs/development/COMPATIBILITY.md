@@ -22,7 +22,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | SS UoT | 原生 `udp-over-tcp=true` 使用共享 UoT v2，并要求显式 `udp-over-tcp-version=2`；六种 cipher 的内部和 `.conf` → SDK 路径已互通，无 v1/connect 模式 | M1-06g / M2-01 / G-UDP U06 |
 | AnyTLS/session/UoT | AnyTLS v1/v2 协商、TLS、padding 更新、session 空闲策略与共享 UoT 已接入；本机双 worker/双栈/域名互通；协议无半关闭 | M1-06g/h / G-INTEROP |
 | Trojan TCP/UDP | 使用共享出站 TLS；TCP 支持域名与半关闭，Trojan UDP 帧在 TLS 流上传输，支持多目的、IPv4/IPv6/域名。固定 sing-box v1.12.12 经 `.conf` → SDK 验证双 worker TCP、UDP 及错误密码/证书名称失败。`SOLARIS_ENABLE_TROJAN=OFF` 或 TLS 关闭时裁掉 | M5-01 / G-MODULE/G-INTEROP |
-| NaiveProxy HTTP/2 CONNECT / UoT v2 | 共享 Chrome TLS、HTTP/2 多路复用、Basic、fast open 与 padding。固定的未修改 sing-box v1.12.12 验证并发双向 TCP、认证拒绝和多目的双向 UoT（IPv4/IPv6/域名）；UDP 回程按该版本实际上线的无 padding 字节变体解码。不含 HTTP/3/QUIC，未验证真实 NaiveProxy/Caddy | M5-04 / G-MODULE/G-INTEROP，[线格式与版本限制](TLS_BACKEND.md#naive-http2-connect) |
+| NaiveProxy HTTP/2 CONNECT / UoT v2 | 共享 Chrome TLS、HTTP/2 多路复用、Basic、padding 探测及探测后的 fast open。固定的未修改 sing-box v1.12.12 验证并发双向 TCP、认证拒绝和多目的双向 UoT（IPv4/IPv6/域名）；UDP 回程按该版本实际上线的无 padding 字节变体解码。不含 HTTP/3/QUIC，未验证真实 NaiveProxy/Caddy | M5-04 / G-MODULE/G-INTEROP，[线格式与版本限制](TLS_BACKEND.md#naive-http2-connect) |
 | SOCKS5 outbound 扩展试验 | 已实现 CONNECT/UDP ASSOCIATE、无认证或用户名密码、双栈/domain、控制连接生命周期、select/测速/观测；无 BIND、UDP 分片或 TLS 配置入口 | M1-08 / G-MODULE/G-INTEROP |
 | Solaris Conf `.conf` | 已接原生 lexer/AST、严格字段编译、C SDK、样例、配置发布与安装宿主；字节/文件入口唯一格式 | CFG-01–04 / 原生 G-CONFIG |
 | 旧 mihomo YAML 入口 | 已移除；历史参考工具独立归档，不在默认构建/CI/安装中 | [历史证据](../../tests/archive/yaml/README.md) |
@@ -43,7 +43,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | HTTP(S) 单次测速 | 公开节点/组目标的 HEAD 请求，完整响应头与写入完成才成功；复制输入、显式 HTTPS 信任/身份验证、整体 deadline、取消与完整回收 | M1-07 / M2-05d / G-INTEROP |
 | SS + ShadowTLS v3 | 已接入可裁剪的流插件；严格 TLS 1.3、宿主信任与证书身份校验。固定 sing-box v1.12.12 通过 `.conf` → SDK 验证 SS AEAD/2022 TCP、UoT v2、原生 UDP 旁路及失败无 SS 数据；无旧版本与非严格模式 | M5-02 / G-INTEROP 子项 |
 | REALITY | 已接入可独立裁剪的共享出站 TLS 安全模块；固定 Xray 验证 VLESS 与 Vision（仅 hybrid share、hybrid 加 X25519）及 XUDP；固定 sing-box v1.12.12 验证 AnyTLS TCP/UoT。错误公钥、short ID、过期时间及伪装站点证书均拒绝，且不发送代理数据；不支持 spider 及附加 ML-DSA 验证 | M5-02 / G-INTEROP 子项 |
-| 出站 TLS ClientHello 指纹 | 固定 [Chrome 159.0.8154.59](TLS_BACKEND.md#固定的出站-clienthello) 基线；无配置选项。保留协议 ALPN、DoH 套件限制及 REALITY/ShadowTLS v3 认证与版本限制；不涉及 HTTP/2 指纹或流量形态 | `tls_client_hello_contract` / G-INTEROP |
+| 出站 TLS ClientHello 指纹 | 固定 [Chrome 159.0.8154.59](TLS_BACKEND.md#固定的出站-clienthello) 首次与 TLS 1.3 恢复基线；信任锚 ID 不替代宿主 PEM。普通 TLS（含 DoT/DoH）可恢复，无 0-RTT；REALITY/ShadowTLS v3 不恢复。保留协议 ALPN、DoH 套件及认证与版本限制；无配置选项，不涉及 HTTP/2 指纹或流量形态 | `tls_client_hello_contract` / G-INTEROP |
 | Restls/JLS/实际 ECH/XHTTP 等额外组合 | 生产出站/配置尚未接入；[TLS 库补丁](TLS_BACKEND.md) 的 Restls/JLS 认证握手经独立对端验证 | M2-03/M5-02 / G-INTEROP |
 | Windows/Linux/OpenHarmony | M0 Windows/Linux CI 已通过；本批 Windows MinGW 32/64 位基础库与 C 宿主交叉链接通过，x64 DLL 仅导出 56 个公开 API；本批无 Windows/Linux 原生运行或远端 CI | M0-05/M5-03 / G-BUILD/G-DEVICE |
 | QUIC/Hysteria2/TUIC/DoQ/HTTP3 | 尚未实现 | M6-01 / G-INTEROP |

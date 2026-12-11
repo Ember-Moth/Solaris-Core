@@ -1,4 +1,5 @@
 #include "contracts/io/plugin.h"
+#include "runtime/engine/internal.h"
 #include "support/runtime/event.h"
 #include "support/runtime/files.h"
 #include "transport/tls/security.h"
@@ -14,14 +15,26 @@ typedef struct capture {
     solaris_address_t peer;
     solaris_tls_context_t *trust;
     const char *mode;
+    int expect_open, got_marker;
 } capture_t;
 
 static void opened(void *context, solaris_stream_t *stream, solaris_status_t status)
-{ (void)context; (void)stream; CHECK(status != SOLARIS_OK); }
+{ (void)stream; CHECK((status == SOLARIS_OK) == ((capture_t *)context)->expect_open); }
 static void data(void *context, solaris_stream_t *stream, const solaris_buffer_t *buffer)
-{ (void)context; (void)stream; (void)buffer; CHECK(0); }
+{
+    capture_t *capture = context;
+    CHECK(capture->expect_open && solaris_buffer_length(buffer) == 1u &&
+        *solaris_buffer_data(buffer) == '!');
+    capture->got_marker = 1;
+    CHECK(solaris_stream_close(stream) == SOLARIS_OK);
+}
 static void closed(void *context, solaris_stream_t *stream, solaris_status_t status)
-{ (void)stream; (void)status; solaris_test_event_signal(&((capture_t *)context)->done); }
+{
+    (void)stream; (void)status;
+    capture_t *capture = context;
+    CHECK(capture->got_marker == capture->expect_open);
+    solaris_test_event_signal(&capture->done);
+}
 static const solaris_stream_callbacks_t callbacks = {opened, data, NULL, NULL, closed};
 
 static solaris_config_view_t field_value(const char *text)
@@ -81,6 +94,47 @@ static void start(void *context, solaris_status_t status)
     CHECK(stream);
 }
 
+static void open_capture(capture_t *capture, solaris_executor_t *owner, solaris_tls_context_t *trust, int expect_open)
+{
+    capture->trust = trust;
+    capture->expect_open = expect_open; capture->got_marker = 0;
+    CHECK(solaris_executor_post(owner, start, capture) == SOLARIS_OK);
+    solaris_test_event_wait(&capture->done);
+}
+
+static void resumption(capture_t *capture, const char *pem, size_t length)
+{
+    solaris_engine_options_t options; solaris_engine_options_init(&options);
+    options.io_workers = 2u;
+    solaris_engine_t *engine = NULL;
+    CHECK(solaris_engine_create(&options, NULL, &engine, NULL) == SOLARIS_OK);
+    solaris_budget_t *budget = solaris_runtime_budget(engine);
+    solaris_tls_context_t *trust = NULL, *other_trust = NULL;
+    CHECK(solaris_tls_context_create(budget, pem, length, &trust) == SOLARIS_OK);
+    CHECK(solaris_tls_context_create(budget, pem, length, &other_trust) == SOLARIS_OK);
+    uint64_t operation;
+    CHECK(solaris_engine_start(engine, &operation, NULL) == SOLARIS_OK);
+    CHECK(solaris_engine_flush(engine, 5000u, NULL) == SOLARIS_OK);
+    solaris_executor_t *first = solaris_runtime_executor(engine, 0u), *second = solaris_runtime_executor(engine, 1u);
+    capture->mode = "chrome";
+    open_capture(capture, first, trust, 1);        /* Two TLS 1.3 tickets. */
+    open_capture(capture, second, other_trust, 0); /* No PSK under another trust context. */
+    open_capture(capture, second, trust, 1);       /* Resume on another worker, no new ticket. */
+    open_capture(capture, first, trust, 0);        /* Offer the other ticket, even if peer closes. */
+    open_capture(capture, second, trust, 0);       /* Both single-use tickets have been consumed. */
+    open_capture(capture, first, trust, 1);        /* Repopulate before stopping. */
+    CHECK(solaris_engine_stop(engine, &operation, NULL) == SOLARIS_OK);
+    CHECK(solaris_engine_flush(engine, 5000u, NULL) == SOLARIS_OK);
+    CHECK(solaris_engine_start(engine, &operation, NULL) == SOLARIS_OK);
+    CHECK(solaris_engine_flush(engine, 5000u, NULL) == SOLARIS_OK);
+    open_capture(capture, second, trust, 0);       /* Previous generation was flushed. */
+    solaris_tls_context_release(other_trust); solaris_tls_context_release(trust);
+    CHECK(solaris_engine_stop(engine, &operation, NULL) == SOLARIS_OK);
+    CHECK(solaris_engine_flush(engine, 5000u, NULL) == SOLARIS_OK);
+    CHECK(solaris_budget_used(budget) == 0u);
+    CHECK(solaris_engine_destroy(engine, NULL) == SOLARIS_OK);
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 4);
@@ -92,6 +146,11 @@ int main(int argc, char **argv)
     capture_t capture = {.mode = argv[1]};
     CHECK(solaris_address_parse("127.0.0.1", (uint16_t)port, &capture.peer) == SOLARIS_OK);
     CHECK(solaris_test_event_init(&capture.done, 0u) == 0);
+    if (!strcmp(capture.mode, "resumption")) {
+        resumption(&capture, pem, length);
+        solaris_test_event_destroy(&capture.done);
+        return 0;
+    }
     solaris_budget_t *budget = NULL;
     CHECK(solaris_budget_create(1024u * 1024u, NULL, &budget) == SOLARIS_OK);
     CHECK(solaris_tls_context_create(budget, pem, length, &capture.trust) == SOLARIS_OK);

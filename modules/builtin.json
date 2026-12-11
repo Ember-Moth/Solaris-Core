@@ -201,7 +201,8 @@
       "option": "SOLARIS_ENABLE_TLS",
       "tls_backend": "solaris_builtin_tls_backend",
       "sources": [
-        "src/transport/tls/tls.c"
+        "src/transport/tls/tls.c",
+        "src/transport/tls/session_cache.c"
       ],
       "dependencies": [
         "boringssl"
