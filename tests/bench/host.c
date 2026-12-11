@@ -2,10 +2,12 @@
 #include <solaris/core.h>
 #include <dlfcn.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 #define OK(x) do { solaris_status_t s_ = (x); if (s_ != SOLARIS_OK) { \
@@ -58,7 +60,7 @@ static uint64_t micros(struct timeval t)
     return (uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_usec;
 }
 
-static void measure(solaris_engine_t *engine)
+static void measure(solaris_engine_t *engine, uint64_t packet_posts, uint64_t packets)
 {
     solaris_error_t error = {0};
     solaris_engine_snapshot_t snapshot;
@@ -80,9 +82,9 @@ static void measure(solaris_engine_t *engine)
 #endif
     char text[256];
     int n = snprintf(text, sizeof(text), "%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%d,"
-                     "%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64,
+                     "%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64,
                      micros(usage.ru_utime), micros(usage.ru_stime), rss, snapshot.io_buffer_peak_bytes, symbol != NULL,
-                     counts[0], counts[1], counts[2], counts[3], counts[4], counts[5]);
+                     counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], packet_posts, packets);
     CHECK(n > 0 && (size_t)n < sizeof(text));
     frame('M', text, (size_t)n);
 }
@@ -120,6 +122,13 @@ int main(int argc, char **argv)
     OK(solaris_config_get_snapshot(image, &snapshot));
     solaris_config_bind_override_t binds[4];
     solaris_config_packet_source_t device = {.kind = SOLARIS_PACKET_SOURCE_IO, .emit = emit};
+    const char *fd_text = getenv("SOLARIS_BENCH_TUN_FD");
+    if (fd_text) {
+        char *end = NULL;
+        long fd = strtol(fd_text, &end, 10);
+        CHECK(end != fd_text && !*end && fd >= 0 && fd <= INT_MAX);
+        device = (solaris_config_packet_source_t){.kind = SOLARIS_PACKET_SOURCE_FD, .fd = (int)fd};
+    }
     size_t bind_count = 0, tun_index = 0;
     for (size_t i = 0; i < snapshot.listener_count; ++i) {
         solaris_config_listener_info_t info;
@@ -144,6 +153,7 @@ int main(int argc, char **argv)
     prepare.trust_length = trust_file(argc == 4 ? argv[3] : NULL, trust, sizeof(trust));
     struct completion completion = {0};
     OK(solaris_engine_prepare_config(engine, image, &prepare, prepared, &completion, &op, &error));
+    if (fd_text) CHECK(device.listener_id && close(device.fd) == 0);
     solaris_config_release(image);
     OK(solaris_engine_flush(engine, 10000, &error));
     error = completion.error;
@@ -166,15 +176,33 @@ int main(int argc, char **argv)
     }
     frame('R', NULL, 0);
 
+    uint64_t packet_posts = 0, packets = 0;
     uint8_t header[5], input[65535];
     while (fread(header, 1, sizeof(header), stdin) == sizeof(header)) {
         size_t n = (size_t)header[1] << 24 | (size_t)header[2] << 16 | (size_t)header[3] << 8 | header[4];
         CHECK(n <= sizeof(input) && fread(input, 1, n, stdin) == n);
         if (header[0] == 'Q') break;
-        if (header[0] == 'M') measure(engine);
+        if (header[0] == 'M') measure(engine, packet_posts, packets);
         else {
-            CHECK(header[0] == 'P' && generation && n);
-            OK(solaris_engine_input_packet(engine, device.listener_id, generation, input, n));
+            CHECK(generation && n);
+            solaris_packet_view_t views[SOLARIS_PACKET_INPUT_MAX];
+            size_t count = 0, accepted = 0;
+            if (header[0] == 'P') views[count++] = (solaris_packet_view_t){input, n};
+            else {
+                CHECK(header[0] == 'B');
+                for (size_t offset = 0; offset < n;) {
+                    CHECK(n - offset >= 2 && count < SOLARIS_PACKET_INPUT_MAX);
+                    size_t length = ((size_t)input[offset] << 8) | input[offset + 1];
+                    offset += 2;
+                    CHECK(length && length <= n - offset);
+                    views[count++] = (solaris_packet_view_t){input + offset, length};
+                    offset += length;
+                }
+            }
+            OK(solaris_engine_input_packets(engine, device.listener_id, generation, views, count, &accepted));
+            CHECK(accepted == count);
+            ++packet_posts; /* This host is never on the source owner. */
+            packets += accepted;
         }
     }
     OK(solaris_engine_destroy(engine, &error));

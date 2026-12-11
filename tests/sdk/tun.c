@@ -56,10 +56,15 @@ static solaris_status_t emit(void *context, const uint8_t *packet, size_t length
         solaris_config_listener_info_t listener;
         CHECK(solaris_engine_get_config_snapshot(f->engine, &active, NULL) == SOLARIS_OK);
         CHECK(solaris_engine_get_bound_listener(f->engine, active.active_revision, 0, &listener, NULL) == SOLARIS_OK);
-        CHECK(solaris_engine_input_packet(f->engine, listener.id, listener.source_generation, packet, length) ==
-              SOLARIS_EBUSY);
+        solaris_packet_view_t views[2] = {{packet, length}, {packet, length}};
+        size_t accepted = 2;
+        CHECK(solaris_engine_input_packets(f->engine, listener.id, listener.source_generation, views, 2, &accepted) ==
+              SOLARIS_EBUSY && accepted == 0);
         f->checked_reentry = 1;
     }
+    /* One test-only ICMP echo ID makes synchronous packet output congested. */
+    if (length == 28 && packet[0] == 0x45 && packet[9] == 1 && packet[24] == 0xca && packet[25] == 0xfe)
+        return SOLARIS_EAGAIN;
     event('P', packet, length);
     return SOLARIS_OK;
 }
@@ -72,7 +77,10 @@ static void prepared(void *context, solaris_status_t status, solaris_prepared_co
     f->error = *error;
     /* An API that can wait on an I/O worker cannot run on a control callback. */
     uint8_t byte = 0;
-    CHECK(solaris_engine_input_packet(f->engine, f->id, 1, &byte, 1) == SOLARIS_EDEADLOCK);
+    solaris_packet_view_t view = {&byte, 1};
+    size_t accepted = 1;
+    CHECK(solaris_engine_input_packets(f->engine, f->id, 1, &view, 1, &accepted) == SOLARIS_EDEADLOCK &&
+          accepted == 0);
 }
 
 static void query_routes(fixture_t *f)
@@ -218,6 +226,31 @@ static solaris_status_t commit(fixture_t *f, solaris_prepared_config_t *candidat
     return SOLARIS_OK;
 }
 
+static solaris_status_t batch(fixture_t *f, const uint8_t *input, size_t n, size_t *accepted, size_t *count)
+{
+    CHECK(n >= 8);
+    uint64_t generation = (uint64_t)get32(input) << 32u | get32(input + 4);
+    solaris_packet_view_t views[SOLARIS_PACKET_INPUT_MAX];
+    size_t offset = 8;
+    *count = 0;
+    while (offset < n) {
+        CHECK(*count < SOLARIS_PACKET_INPUT_MAX && n - offset >= 4);
+        size_t length = get32(input + offset);
+        offset += 4;
+        CHECK(length <= n - offset);
+        views[(*count)++] = (solaris_packet_view_t){input + offset, length};
+        offset += length;
+    }
+    return solaris_engine_input_packets(f->engine, f->id, generation, views, *count, accepted);
+}
+
+static void prefix_event(size_t accepted)
+{
+    uint8_t prefix[4];
+    put32(prefix, (uint32_t)accepted);
+    event('V', prefix, sizeof(prefix));
+}
+
 int main(int argc, char **argv)
 {
     fixture_t f = {.fd = -1};
@@ -268,7 +301,14 @@ int main(int argc, char **argv)
                 generation = (uint64_t)get32(input) << 32u | get32(input + 4);
                 offset = 8;
             }
-            rc = solaris_engine_input_packet(f.engine, f.id, generation, input + offset, n - offset);
+            solaris_packet_view_t view = {input + offset, n - offset};
+            size_t accepted = 1;
+            rc = solaris_engine_input_packets(f.engine, f.id, generation, &view, 1, &accepted);
+            CHECK(accepted == (size_t)(rc == SOLARIS_OK));
+        } else if (header[0] == 'V') {
+            size_t count = 0, accepted = 0;
+            rc = batch(&f, input, n, &accepted, &count);
+            prefix_event(accepted);
         } else if (header[0] == 'K') {
             CHECK(f.saved);
             rc = commit(&f, f.saved);
@@ -284,6 +324,11 @@ int main(int argc, char **argv)
             solaris_prepared_config_release(f.saved);
             f.saved = NULL;
             CHECK(solaris_engine_stop(f.engine, &op, NULL) == SOLARIS_OK);
+            size_t count = 0, accepted = 0;
+            rc = batch(&f, input, n, &accepted, &count);
+            if (rc == SOLARIS_OK) CHECK(accepted == count);
+            else CHECK(accepted < count && (rc == SOLARIS_EAGAIN || rc == SOLARIS_ECLOSED || rc == SOLARIS_ECANCELLED));
+            prefix_event(accepted);
             CHECK(solaris_engine_flush(f.engine, 5000, NULL) == SOLARIS_OK);
             CHECK(f.status == SOLARIS_OK || f.status == SOLARIS_ECANCELLED || f.status == SOLARIS_ECLOSED);
             solaris_active_config_snapshot_t active;
@@ -302,7 +347,7 @@ int main(int argc, char **argv)
             } else if (rc == SOLARIS_OK) rc = commit(&f, f.prepared);
             f.prepared = NULL;
         }
-        if (rc != SOLARIS_OK && header[0] != 'P' && header[0] != 'p')
+        if (rc != SOLARIS_OK && header[0] != 'P' && header[0] != 'p' && header[0] != 'V')
             event('E', f.error.message, strlen(f.error.message));
         uint8_t status[8];
         put32(status, header[0]); put32(status + 4, (uint32_t)rc);

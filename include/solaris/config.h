@@ -220,12 +220,23 @@ SOLARIS_API solaris_status_t solaris_engine_get_bound_listener(solaris_engine_t 
     solaris_error_t *error);
 SOLARIS_API solaris_status_t solaris_config_get_listener(const solaris_config_t *config,
     size_t index, solaris_config_listener_info_t *out);
-/* Synchronous owner-safe input to an active I/O-mode packet source. Use its
- * source_generation from get_bound_listener; a stale generation is EAGAIN.
- * The buffer is borrowed until return. Returns EBUSY for reentrancy, a full
- * owner queue or a foreign I/O owner, and EDEADLOCK on the control thread. */
-SOLARIS_API solaris_status_t solaris_engine_input_packet(solaris_engine_t *engine, uint64_t listener_id,
-    uint64_t source_generation, const uint8_t *packet, size_t length);
+typedef struct solaris_packet_view {
+    const uint8_t *data;
+    size_t length;
+} solaris_packet_view_t;
+
+#define SOLARIS_PACKET_INPUT_MAX 32u
+/* Synchronous input of 1..SOLARIS_PACKET_INPUT_MAX already-arrived packets
+ * to one active I/O-mode packet source. Use its source_generation from
+ * get_bound_listener; stale submission returns EAGAIN. Descriptors and bytes
+ * are borrowed until return. *accepted (required) is set to the number of
+ * consecutive successful submissions; the return value is OK if all succeeded,
+ * otherwise the first failure, and no later packets are submitted. This is
+ * admission, not a guarantee of transmission. On a call-level failure the
+ * count is zero. Returns EBUSY for reentrancy, a full owner queue or a foreign
+ * I/O owner, and EDEADLOCK on the control thread. */
+SOLARIS_API solaris_status_t solaris_engine_input_packets(solaris_engine_t *engine, uint64_t listener_id,
+    uint64_t source_generation, const solaris_packet_view_t *packets, size_t count, size_t *accepted);
 
 /* These entry points accept Solaris Conf v1 only, with config-version = 1
  * in [General]. Syntax/static checks perform no network or resource I/O.

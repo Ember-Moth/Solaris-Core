@@ -944,7 +944,7 @@
     "solaris_socket_policy_complete",
     "solaris_platform_get_capabilities",
     "solaris_platform_find_utun",
-    "solaris_engine_input_packet",
+    "solaris_engine_input_packets",
     "solaris_network_options_init",
     "solaris_network_snapshot_create",
     "solaris_network_snapshot_retain",

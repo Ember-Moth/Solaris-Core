@@ -8,7 +8,7 @@ import threading
 import time
 
 from inbound import take_udp, udp
-from lwip import Harness, Peer, decode
+from lwip import Harness, Peer, checksum, decode
 
 CLIENT = '10.12.0.2'
 DNS = '198.19.0.2'
@@ -89,6 +89,22 @@ def expect_rejection(h, port):
         time.sleep(.01)
 
 
+def icmp(local, ident):
+    ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 28, 0, 0, 64, 1, 0,
+                     socket.inet_aton(CLIENT), socket.inet_aton(local))
+    echo = struct.pack('!BBHHH', 8, 0, 0, ident, 1)
+    return ip[:10] + struct.pack('!H', checksum(ip)) + ip[12:] + echo[:2] + struct.pack('!H', checksum(echo)) + echo[4:]
+
+
+def batch_wire(generation, packets):
+    return struct.pack('!Q', generation) + b''.join(struct.pack('!I', len(p)) + p for p in packets)
+
+
+def submit_batch(h, generation, packets, accepted, expected=0):
+    h.command('V', batch_wire(generation, packets), expected)
+    assert h.take('V') == struct.pack('!I', accepted)
+
+
 def metadata(h, kind='G'):
     return struct.unpack('!QQI', h.take(kind))
 
@@ -113,6 +129,16 @@ def main(binary, stack, system_enabled='0'):
         generation, revision, interrupted = metadata(h)
         assert not interrupted
         h.command('p', struct.pack('!Q', generation + 1) + b'invalid', expected=-11)
+        local = '198.19.0.1' if stack == 'lwip' else '127.0.0.1'
+        probes = [icmp(local, i) for i in (1, 0xcafe, 2)]
+        submit_batch(h, generation + 1, probes, 0, -11)  # stale generation
+        submit_batch(h, generation, [], 0, -1)           # count validation
+        submit_batch(h, generation, [probes[0], b'', probes[2]], 1, -1)
+        submit_batch(h, generation, probes, 1, -11)      # output backpressure
+        submit_batch(h, generation, [probes[2], probes[0]], 2)
+        for ident in (1, 1, 2, 1):
+            reply = h.take('P')
+            assert len(reply) == 28 and reply[20] == 0 and struct.unpack_from('!H', reply, 24)[0] == ident
         h.command('P', udp(CLIENT, DNS, 41001, 53, QUERY))
         ip = answer(take_udp(h, 4, 53, 41001, DNS))
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as echo, \
@@ -174,7 +200,7 @@ def main(binary, stack, system_enabled='0'):
                     h.command('N', resize)
                     resized_generation, _, resized_interruption = metadata(h)
                     assert resized_generation != generation and resized_interruption == 1
-                    h.command('p', struct.pack('!Q', generation) + udp(CLIENT, DNS, 41001, 53, QUERY), expected=-11)
+                    submit_batch(h, generation, probes, 0, -11)
                     for thread in threads:
                         thread.join(5)  # No peer FIN: rebuilding interrupts both live flows.
                     assert not any(thread.is_alive() for thread in threads) and not errors, errors
@@ -228,7 +254,15 @@ def main(binary, stack, system_enabled='0'):
             expect_rejection(h, 41011)
             h.command('S', profile(stack, mtu=1300))
             assert metadata(h, 'S')[2] == 1
-            h.command('J')  # Queue stop immediately after the structural commit.
+            # Race one full batch against both structural commit and stop.
+            current_generation = resized_generation if stack == 'lwip' else new_generation
+            ids = list(range(100, 132))
+            h.command('J', batch_wire(current_generation, [icmp(local, ident) for ident in ids]))
+            accepted, = struct.unpack('!I', h.take('V'))
+            replies = [struct.unpack_from('!H', wire, 24)[0] for kind, wire in h.events
+                       if kind == 'P' and len(wire) == 28 and wire[0] == 0x45 and wire[9] == 1 and wire[20] == 0]
+            assert replies == ids[:accepted], (replies, accepted)
+            submit_batch(h, current_generation, probes, 0, -5)
         h.stop()
     except BaseException:
         h.process.kill()

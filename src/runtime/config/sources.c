@@ -341,8 +341,8 @@ void solaris_config_source_switch_owner(void *context)
 
 typedef struct input_task {
     solaris_config_source_t *source;
-    const uint8_t *packet;
-    size_t length;
+    const solaris_packet_view_t *packets;
+    size_t count, accepted;
     solaris_status_t status;
     int done;
     uv_mutex_t mutex;
@@ -355,7 +355,17 @@ static solaris_status_t input(input_task_t *task)
     if (!active(source)) return SOLARIS_EAGAIN;
     solaris_inbound_instance_t *instance = &source->instance;
     if (!instance->state) return SOLARIS_ECLOSED;
-    return instance->ops->input ? instance->ops->input(instance->state, task->packet, task->length) : SOLARIS_ENOTSUP;
+    if (!instance->ops->input) return SOLARIS_ENOTSUP;
+    for (; task->accepted < task->count; ++task->accepted) {
+        const solaris_packet_view_t *packet = &task->packets[task->accepted];
+        if (!packet->data || !packet->length) return SOLARIS_EINVAL;
+        if (packet->length > UINT16_MAX) return SOLARIS_EMSGSIZE;
+        /* The source stays on this owner throughout the admission; its input
+         * still checks publication, reentrancy and backpressure per packet. */
+        solaris_status_t rc = instance->ops->input(instance->state, packet->data, packet->length);
+        if (rc != SOLARIS_OK) return rc;
+    }
+    return SOLARIS_OK;
 }
 
 static void posted_input(void *context, solaris_status_t status)
@@ -369,11 +379,13 @@ static void posted_input(void *context, solaris_status_t status)
     uv_mutex_unlock(&task->mutex);
 }
 
-solaris_status_t solaris_engine_input_packet(solaris_engine_t *engine, uint64_t listener_id, uint64_t generation,
-    const uint8_t *packet, size_t length)
+solaris_status_t solaris_engine_input_packets(solaris_engine_t *engine, uint64_t listener_id, uint64_t generation,
+    const solaris_packet_view_t *packets, size_t count, size_t *accepted)
 {
-    if (!engine || !listener_id || !generation || !packet || !length) return SOLARIS_EINVAL;
-    if (length > UINT16_MAX) return SOLARIS_EMSGSIZE;
+    if (!accepted) return SOLARIS_EINVAL;
+    *accepted = 0;
+    if (!engine || !listener_id || !generation || !packets || !count || count > SOLARIS_PACKET_INPUT_MAX)
+        return SOLARIS_EINVAL;
     if (solaris_runtime_control_loop(engine)) return SOLARIS_EDEADLOCK;
     solaris_config_manager_t *manager = solaris_config_manager_find(engine);
     if (!manager) return SOLARIS_ECLOSED;
@@ -387,7 +399,7 @@ solaris_status_t solaris_engine_input_packet(solaris_engine_t *engine, uint64_t 
     else if (source->generation != generation) rc = SOLARIS_EAGAIN;
     else if (source->input.attachment.kind != SOLARIS_PACKET_SOURCE_IO) rc = SOLARIS_ENOTSUP;
     else {
-        input_task_t task = {.source = source, .packet = packet, .length = length};
+        input_task_t task = {.source = source, .packets = packets, .count = count};
         if (solaris_executor_is_owner(source->owner)) rc = input(&task);
         else if (solaris_executor_current()) rc = SOLARIS_EBUSY;
         else if (uv_mutex_init(&task.mutex) != 0) rc = SOLARIS_EIO;
@@ -409,6 +421,7 @@ solaris_status_t solaris_engine_input_packet(solaris_engine_t *engine, uint64_t 
             uv_cond_destroy(&task.condition);
             uv_mutex_destroy(&task.mutex);
         }
+        *accepted = task.accepted;
     }
     solaris_snapshot_ref_release(&snapshot);
     return rc;
