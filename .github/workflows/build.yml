@@ -40,6 +40,16 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_SHARED_LIBS=${{ matrix.shared }}
       - name: Build
         run: cmake --build build --config Debug --parallel
+      - name: Make crashing tests fail fast on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        # abort() and crashes otherwise go through Windows Error Reporting,
+        # which can hold a test until its CTest timeout and hide its output.
+        run: |
+          $key = 'HKCU:\Software\Microsoft\Windows\Windows Error Reporting'
+          New-Item -Path $key -Force | Out-Null
+          Set-ItemProperty -Path $key -Name DontShowUI -Value 1 -Type DWord
+          Set-ItemProperty -Path $key -Name Disabled -Value 1 -Type DWord
       - name: Verify SDK and lifecycle
         run: ctest --test-dir build --build-config Debug --output-on-failure
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
