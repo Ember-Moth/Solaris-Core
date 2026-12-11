@@ -29,7 +29,13 @@ jobs:
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: "1.27.0"
-          cache: false
+          # Cache Go modules and builds: test peers otherwise download every
+          # dependency per run and fail on proxy.golang.org/sum.golang.org hiccups.
+          # sing-box/Xray are `go install`ed at versions pinned in lock.json.
+          cache: true
+          cache-dependency-path: |
+            **/go.sum
+            dependencies/lock.json
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_SHARED_LIBS=${{ matrix.shared }}
       - name: Build
@@ -55,7 +61,13 @@ jobs:
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: "1.27.0"
-          cache: false
+          # Cache Go modules and builds: test peers otherwise download every
+          # dependency per run and fail on proxy.golang.org/sum.golang.org hiccups.
+          # sing-box/Xray are `go install`ed at versions pinned in lock.json.
+          cache: true
+          cache-dependency-path: |
+            **/go.sum
+            dependencies/lock.json
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DSOLARIS_SANITIZER=${{ matrix.sanitizer }}
       - name: Build
@@ -98,7 +110,13 @@ jobs:
         if: matrix.shadowsocks == 'ON'
         with:
           go-version: "1.27.0"
-          cache: false
+          # Cache Go modules and builds: test peers otherwise download every
+          # dependency per run and fail on proxy.golang.org/sum.golang.org hiccups.
+          # sing-box/Xray are `go install`ed at versions pinned in lock.json.
+          cache: true
+          cache-dependency-path: |
+            **/go.sum
+            dependencies/lock.json
       - name: Configure module subset
         run: >-
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_SHARED_LIBS=OFF
@@ -126,7 +144,13 @@ jobs:
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: "1.27.0"
-          cache: false
+          # Cache Go modules and builds: test peers otherwise download every
+          # dependency per run and fail on proxy.golang.org/sum.golang.org hiccups.
+          # sing-box/Xray are `go install`ed at versions pinned in lock.json.
+          cache: true
+          cache-dependency-path: |
+            **/go.sum
+            dependencies/lock.json
       - name: Configure instrumented parser target
         run: >-
           cmake -S . -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=Debug
