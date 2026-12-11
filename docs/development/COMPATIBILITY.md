@@ -21,6 +21,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | SS AEAD/2022 TCP/native UDP | 三种 AEAD、两种 2022 AES 与 2022 ChaCha 已接入；AES EIH/多用户最多 8 层身份链，独立对端验证 | M1-06f / G-INTEROP 子项 |
 | SS UoT | 原生 `udp-over-tcp=true` 使用共享 UoT v2，并要求显式 `udp-over-tcp-version=2`；六种 cipher 的内部和 `.conf` → SDK 路径已互通，无 v1/connect 模式 | M1-06g / M2-01 / G-UDP U06 |
 | AnyTLS/session/UoT | AnyTLS v1/v2 协商、TLS、padding 更新、session 空闲策略与共享 UoT 已接入；本机双 worker/双栈/域名互通；协议无半关闭 | M1-06g/h / G-INTEROP |
+| Trojan TCP/UDP | 使用共享出站 TLS；TCP 支持域名与半关闭，Trojan UDP 帧在 TLS 流上传输，支持多目的、IPv4/IPv6/域名。固定 sing-box v1.12.12 经 `.conf` → SDK 验证双 worker TCP、UDP 及错误密码/证书名称失败。`SOLARIS_ENABLE_TROJAN=OFF` 或 TLS 关闭时裁掉 | M5-01 / G-MODULE/G-INTEROP |
 | SOCKS5 outbound 扩展试验 | 已实现 CONNECT/UDP ASSOCIATE、无认证或用户名密码、双栈/domain、控制连接生命周期、select/测速/观测；无 BIND、UDP 分片或 TLS 配置入口 | M1-08 / G-MODULE/G-INTEROP |
 | Solaris Conf `.conf` | 已接原生 lexer/AST、严格字段编译、C SDK、样例、配置发布与安装宿主；字节/文件入口唯一格式 | CFG-01–04 / 原生 G-CONFIG |
 | 旧 mihomo YAML 入口 | 已移除；历史参考工具独立归档，不在默认构建/CI/安装中 | [历史证据](../../tests/archive/yaml/README.md) |

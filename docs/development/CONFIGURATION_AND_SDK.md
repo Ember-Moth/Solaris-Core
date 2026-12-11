@@ -57,6 +57,7 @@ reload 保留当前模式：若提交时仍为 rule 而候选没有规则，提�
 Local = direct, udp-relay=true
 Blocked = reject
 Node = ss, proxy.example.com, 443, encrypt-method=aes-128-gcm, password="example-password", udp-relay=true
+Edge = trojan, proxy.example.com, 443, password="example-password", tls-server-name=proxy.example.com, udp-relay=true
 ```
 
 远程协议的前三个位置依次为协议、地址、端口；direct/reject 只有协议位置。地址是数值 IP 或域名，端口 1–65535。
@@ -71,12 +72,16 @@ Node = ss, proxy.example.com, 443, encrypt-method=aes-128-gcm, password="example
 | ss | 必填 `encrypt-method`、`password`；支持现有 AEAD/2022 密钥校验。`udp-over-tcp` 缺省 false；启用时必须显式 `udp-over-tcp-version=2`，无 v1 |
 | vless | 必填 `uuid`，32 位十六进制或标准带连字符格式。`tls` 缺省 false，`encryption` 缺省/`none` 为无协议加密。`flow` 缺省/空为基础 VLESS，可用 `xtls-rprx-vision` 或 `xtls-rprx-vision-udp443`，必须有 TLS 或 VLESS encryption。`tls-server-name` 只在 TLS 开启时接受；`packet-encoding` 缺省或 `xudp` |
 | anytls | 必填 `password`，可选 `tls-server-name`，始终使用 TLS（不接受 `tls` 字段）。`idle-session-timeout-ms` 与 `idle-session-check-interval-ms` 各缺省 30000，范围 1–3600000 毫秒；小值按原值生效，0 拒绝。`min-idle-session` 缺省 0，范围 0–64；每节点会话上限固定为 64 |
+| trojan | 必填 `password`（1–1024 字节），始终使用 TLS（不接受 `tls` 字段）。可选 `tls-server-name`，缺省用节点地址校验证书。`udp-relay` 缺省 `false`，显式设为 `true` 才启用 Trojan UDP |
 
 密码与 SS 密钥文本上限 1024 字节，VLESS encryption 文本上限 16383 字节。
 本节之外的字段（包括拨号器的绑定地址、队列与超时）都不是节点字段，按未知字段拒绝。
 字段诊断的路径为 `Proxy[序号].字段名`，行列号指向出错的 token；同一记录的多个错误一并报告；未知字段的路径为 `Proxy[序号].unknown-field`。
 TLS 根证书由宿主 prepare 的 PEM 参数注入；配置不读取证书、私钥或系统信任，不接受关闭证书验证的开关。
 协议组合和独立对端范围见 [能力矩阵](COMPATIBILITY.md)。
+
+**Trojan。** UDP 使用 Trojan 自身的 TLS 流内报文格式，不使用原生 UDP、UoT 或 XUDP；每个 datagram 通道可复用同一条 TLS 流发送不同目的报文，支持 IPv4、IPv6 与域名。协议没有认证确认帧：本地打开通道成功不能证明密码正确，错误凭据可能表现为对端提前关闭。
+`SOLARIS_ENABLE_TROJAN=OFF` 或关闭 TLS 会裁掉该模块。
 
 **SS + ShadowTLS v3。** `shadow-tls-*` 字段启用此流插件；`plugin` / `plugin-opts` 不接受，也不启动外部进程。
 

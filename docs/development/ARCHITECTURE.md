@@ -213,6 +213,7 @@ Shadowsocks 和 VLESS 分别在 `src/adapters/outbound/shadowsocks/`、`src/adap
 | VLESS | 基础请求/响应、VLESS encryption、`xtls-rprx-vision` 分开实现；encryption、flow、底层载体分别校验 | XUDP；由 VLESS 模块建立承载并接入共享 framing，不以 UoT 替代 |
 | Shadowsocks | 配置/密钥、AEAD TCP、原生 UDP packet codec 与 socket 生命周期分开 | 原生 UDP 或显式选择 UoT；UoT 经过 SS 的加密 stream |
 | AnyTLS | 协议握手/帧与 session 调度分开 | 通过 session 子流接入共享 UoT |
+| Trojan | `src/adapters/outbound/trojan/` 内编译凭据并实现请求、分帧；复用共享出站 TLS | Trojan 帧保留在协议模块；共享流式 datagram 后端管理队列、背压与关闭 |
 
 裸 VLESS 指没有 VLESS encryption、没有 Vision flow 的基础协议，可使用已声明的 plain/TLS carrier。VLESS encryption 是协议自身的加密层，Vision 是 flow 行为，两者不能用普通 TLS 的实现代替；允许的组合分别声明和验证。Vision 所需的 raw 切换由中立 transport 的窄能力接口提供，禁止访问 TLS 后端私有结构。协议依据见 [Project X 的 encryption/flow 定义](https://xtls.github.io/config/outbounds/vless.html)。
 
@@ -245,7 +246,7 @@ src/runtime/config/health.c         engine 健康调度、不可变结果与控�
 src/flow/udp/                       association、mapping、reply endpoint
 src/dns/system/                     异步系统 resolver
 src/codec/address/                  共享地址线格式
-src/adapters/outbound/{block,direct,shadowsocks,vless,anytls}/  协议家族模块
+src/adapters/outbound/{block,direct,shadowsocks,vless,anytls,trojan}/  协议家族模块
 src/transport/socket/               物理 socket、TCP/UDP 与平台策略
 src/transport/stream/               carrier 组合与 record filter
 src/transport/tls/                  TLS 通道与信任上下文

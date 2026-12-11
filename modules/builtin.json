@@ -283,6 +283,18 @@
       "requires": ["registry", "io", "runtime"]
     },
     {
+      "name": "trojan",
+      "prune_without": ["tls"],
+      "option": "SOLARIS_ENABLE_TROJAN",
+      "descriptor": "solaris_trojan_module",
+      "sources": [
+        "src/adapters/outbound/trojan/module.c",
+        "src/adapters/outbound/trojan/codec.c"
+      ],
+      "dependencies": ["boringssl"],
+      "requires": ["registry", "tls", "proxy_transport", "stream_filter", "datagram_stream"]
+    },
+    {
       "name": "vless",
       "prune_without": ["tls"],
       "option": "SOLARIS_ENABLE_VLESS",

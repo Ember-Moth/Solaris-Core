@@ -1162,7 +1162,7 @@ M4-02 本机验收（macOS arm64、AppleClang 21）：Debug 共享、Debug 静�
 
 | 任务 | 阶段 | 交付与验收 |
 | --- | --- | --- |
-| M5-01 | M5 | HTTP outbound、Trojan、VMess 等增量模块；每个模块经过 G-MODULE/G-INTEROP |
+| M5-01 | M5 | 已接入可裁剪 Trojan TCP/UDP，使用共享出站 TLS；`trojan_codec_contract`、`trojan_config_contract` 验证线格式边界与离线配置，`trojan_interop_contract` 经 `.conf` → SDK 对接固定 sing-box v1.12.12，验证双 worker TCP、UDP 多目的/双栈/域名及失败路径。HTTP outbound、VMess 等仍待逐项接入及 G-MODULE/G-INTEROP 验收 |
 | M5-02 | M5 | WS/gRPC/HTTP Upgrade/XHTTP，REALITY/ShadowTLS/Restls/JLS 与额外安全/指纹组合；按 TLS 补丁设计和独立对端逐项验收。已接入严格 ShadowTLS v3 流插件：SS AEAD/2022 TCP 与 UoT v2 经 `.conf` → SDK 对接固定 sing-box，负向用例验证握手失败不发送 SS 数据；其余组合仍待逐项接入 |
 | M5-03 | M5 | Windows/Linux/OpenHarmony 宿主接口、绑定与产物；各平台独立构建和设备验收 |
 | M5-04 | M5 | 有明确宿主需求的新协议进入独立模块任务，包括 Snell/SSR/WireGuard/Naive 等需要专门后端的能力；先记录依赖与支持边界 |
@@ -1170,6 +1170,8 @@ M4-02 本机验收（macOS arm64、AppleClang 21）：Debug 共享、Debug 静�
 | M6-02 | M6 | 额外链式代理、更多高级规则与协议组合；不突破公共依赖边界 |
 | M6-03 | M6 | 串行栈瓶颈测量、可隔离/分片栈后端验证及 worker 分配优化 |
 | M6-04 | M6 | 1/2/4 workers、普通/批量 I/O、单流/多流/Mux 性能测量；以数据确定默认值与预算 |
+
+M5-01 Trojan 本机验收（macOS arm64、AppleClang 21）：Debug 共享、Debug 静态及 ASan/UBSan 完整测试各 124 项；Release 构建和三个 Trojan 契约通过。单独关闭 Trojan、关闭 TLS 及 CI 六种模块裁剪均验证；未运行 Windows/MSVC 或 Linux 原生测试。
 
 以上按实际需求与测量结果选取增量任务；未排期的协议、平台与策略不构成当前阶段缺口。没有独立互通证据的组合保持未验证。
 
