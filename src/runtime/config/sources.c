@@ -248,10 +248,15 @@ static solaris_status_t source_open(solaris_config_source_t *source, solaris_sco
         if (rc != SOLARIS_OK) return rc;
         source_retain(source);
         source->initialized = 1;
+        solaris_executor_t *workers[SOLARIS_MAX_IO_WORKERS];
+        uint32_t worker_count = solaris_runtime_worker_count(source->manager->engine);
+        for (uint32_t i = 0; i < worker_count; ++i)
+            workers[i] = solaris_runtime_executor(source->manager->engine, i);
         const solaris_inbound_services_t services = {
             .owner = source->owner, .scope = &source->scope, .id = source->definition->id,
             .tracker = source->manager->tracker, .traffic = source->manager->traffic, .context = source,
             .route = solaris_config_route, .attachment = &source->input.attachment,
+            .workers = workers, .worker_count = worker_count,
             .source_generation = source->generation, .active = active, .capture = capture
         };
         rc = source->definition->module->create(source->definition->config, &services, &source->instance, error);

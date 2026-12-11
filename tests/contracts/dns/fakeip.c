@@ -134,7 +134,7 @@ static void restart(fixture_t *f)
     CHECK(solaris_fakeip_acquire(s, "other.example", 4, &b) == SOLARIS_ECLOSED);
     CHECK(solaris_fakeip_destroy(s) == SOLARIS_EBUSY);
     solaris_buffer_t *snapshot = NULL;
-    CHECK(solaris_fakeip_seal(s, 1, &snapshot) == SOLARIS_EBUSY && !snapshot);
+    CHECK(solaris_fakeip_seal(s, 1, &snapshot, NULL) == SOLARIS_EBUSY && !snapshot);
     solaris_fakeip_lease_release(a);
     CHECK(solaris_fakeip_start(s, 1, 1) == SOLARIS_EACCESS);
     CHECK(solaris_fakeip_start(s, 0, 1) == SOLARIS_OK);
@@ -158,7 +158,8 @@ static solaris_buffer_t *checkpoint(fixture_t *f, solaris_fakeip_options_t *o)
     CHECK(solaris_fakeip_mark_visible(s, a, 1000) == SOLARIS_OK);
     CHECK(solaris_fakeip_mark_visible(s, b, 2000) == SOLARIS_OK);
     solaris_fakeip_lease_release(a); solaris_fakeip_lease_release(b); CHECK(solaris_fakeip_stop(s) == SOLARIS_OK);
-    solaris_buffer_t *buffer = NULL; CHECK(solaris_fakeip_seal(s, 7u, &buffer) == SOLARIS_OK);
+    solaris_buffer_t *buffer = NULL; CHECK(solaris_fakeip_seal(s, 7u, &buffer, NULL) == SOLARIS_OK);
+    solaris_fakeip_commit_seal(s, 7u);
     CHECK(solaris_fakeip_destroy(s) == SOLARIS_OK); return buffer;
 }
 static void snapshots(fixture_t *f)
@@ -172,8 +173,8 @@ static void snapshots(fixture_t *f)
     CHECK(bytes[419] == 4 && !strcmp((const char *)bytes + 448, "a.example"));
     time_ms(f, 10u); /* New monotonic epoch; no wall-clock-derived expiry. */
     solaris_fakeip_store_t *s = make(f, &o, 0);
-    solaris_fakeip_manifest_t manifest = {42u, 7u, 7u, 1};
-    solaris_fakeip_manifest_t bad = manifest; bad.clean = 0;
+    solaris_fakeip_checkpoint_manifest_t manifest = {42u, 7u, 7u, 1};
+    solaris_fakeip_checkpoint_manifest_t bad = manifest; bad.clean = 0;
     CHECK(solaris_fakeip_import(s, bytes, n, &bad) == SOLARIS_EACCESS);
     bad = manifest; bad.latest_seal_id = 8u; CHECK(solaris_fakeip_import(s, bytes, n, &bad) == SOLARIS_EACCESS);
     bad = manifest; bad.pool_epoch++; CHECK(solaris_fakeip_import(s, bytes, n, &bad) == SOLARIS_EACCESS);
@@ -203,7 +204,7 @@ static void snapshots(fixture_t *f)
     CHECK(solaris_fakeip_import(s, mutated, n + 1u, &manifest) == SOLARIS_EINVAL);
     CHECK(solaris_fakeip_import(s, bytes, n, &manifest) == SOLARIS_OK);
     CHECK(solaris_fakeip_import(s, bytes, n, &manifest) == SOLARIS_EBUSY);
-    solaris_buffer_t *next = NULL; CHECK(solaris_fakeip_seal(s, 7, &next) == SOLARIS_EACCESS && !next);
+    solaris_buffer_t *next = NULL; CHECK(solaris_fakeip_seal(s, 7, &next, NULL) == SOLARIS_EACCESS && !next);
     CHECK(solaris_fakeip_start(s, 0, 1) == SOLARIS_OK);
     solaris_fakeip_lease_t *a = get(s, "a.example", 4); CHECK(solaris_fakeip_lease_address(a)->ip[3] == 1);
     solaris_fakeip_lease_release(a); size_t removed;
@@ -213,7 +214,7 @@ static void snapshots(fixture_t *f)
     time_ms(f, 2020); CHECK(solaris_fakeip_collect(s, &removed) == SOLARIS_OK && removed == 1);
     CHECK(solaris_fakeip_stop(s) == SOLARIS_OK);
     CHECK(solaris_fakeip_import(s, bytes, n, &manifest) == SOLARIS_EBUSY); /* empty but used */
-    CHECK(solaris_fakeip_seal(s, 8, &next) == SOLARIS_OK); solaris_buffer_release(next);
+    CHECK(solaris_fakeip_seal(s, 8, &next, NULL) == SOLARIS_OK); solaris_buffer_release(next);
     drop(s); solaris_buffer_release(buffer); f->cases++;
 }
 static void allocation_failures(fixture_t *f)
@@ -232,11 +233,11 @@ static void allocation_failures(fixture_t *f)
     CHECK(solaris_fakeip_acquire(s, "FAIL.example.", 4, &other) == SOLARIS_ENOMEM && !other); fail_nth(f, 0);
     solaris_fakeip_lease_release(a); CHECK(solaris_fakeip_stop(s) == SOLARIS_OK);
     solaris_buffer_t *buffer = NULL; fail_nth(f, 1);
-    CHECK(solaris_fakeip_seal(s, 1, &buffer) == SOLARIS_ENOMEM && !buffer); fail_nth(f, 0);
-    CHECK(solaris_fakeip_seal(s, 1, &buffer) == SOLARIS_OK); solaris_buffer_release(buffer); drop(s);
+    CHECK(solaris_fakeip_seal(s, 1, &buffer, NULL) == SOLARIS_ENOMEM && !buffer); fail_nth(f, 0);
+    CHECK(solaris_fakeip_seal(s, 1, &buffer, NULL) == SOLARIS_OK); solaris_buffer_release(buffer); drop(s);
     CHECK(solaris_budget_used(f->budget) == baseline);
     buffer = checkpoint(f, &o); s = make(f, &o, 0); empty = solaris_budget_used(f->budget);
-    solaris_fakeip_manifest_t manifest = {42, 7, 7, 1};
+    solaris_fakeip_checkpoint_manifest_t manifest = {42, 7, 7, 1};
     for (size_t i = 1; i <= 3; i++) {
         fail_nth(f, i);
         CHECK(solaris_fakeip_import(s, solaris_buffer_data(buffer), solaris_buffer_length(buffer), &manifest) == SOLARIS_ENOMEM);

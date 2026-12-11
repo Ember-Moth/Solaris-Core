@@ -138,10 +138,16 @@ prepare 必须在已启动的 runtime 上执行。它可提前绑定并 listen�
 加密 DNS 上游使用同一 PEM：每次 prepare 创建一个共享的不可变 trust 对象，新候选的加密连接不会复用以旧 trust 校验过的连接。
 库不自动读取系统根证书，不关闭验证。Solaris Conf 外部证书资源、客户端证书以及额外 TLS 组合仍按兼容矩阵逐项接入。
 
-启用 Fake-IP 的配置在地址池需要启动时（engine 内第一次启用，以及每次 stop/start 后的第一次）检查 `fakeip_flags`：
-必须设置 `SOLARIS_FAKEIP_HOST_DIRTY_RECORDED`，表示宿主已在运行前持久化 dirty 标记；engine 生命周期内第一次启动还必须设置
-`SOLARIS_FAKEIP_HOST_FRESH_POOL`，表示宿主确认该数值范围没有仍可能被客户端使用的旧映射。缺少声明时 prepare 以 EACCESS 失败，不分配地址。
-这两项是宿主声明，核心无法独立验证；地址池已运行时忽略。
+**Fake-IP 停止与检查点。** 首次启用及同一 engine stop/start 后首次启用，都须设置 `SOLARIS_FAKEIP_HOST_DIRTY_RECORDED`，表示宿主已在运行前持久化 dirty 标记。首次启用另须二选一：
+
+- `SOLARIS_FAKEIP_HOST_FRESH_POOL`：宿主确认该数值范围没有客户端仍可能使用的旧预约。不确定就不能声明 fresh。
+- `solaris_config_prepare_options_t.fakeip_checkpoint`：提供版本化检查点字节及宿主独立保存的最新 clean manifest（`pool_epoch`、`seal_id`、`latest_seal_id`、`clean`）。字节在接纳前复制，仅新 engine 尚未发布的 pool 可导入。prepare 私下校验与构建，commit 成功才发布；失败、过期候选与放弃均不会替换或固定 pool。相同 engine stop/start 保留内存里的预约、可见期、隔离期与分配位置，不导入文件。
+
+宿主先停止设备生产、执行 engine stop 并等待排空，然后用 `solaris_engine_export_fakeip_checkpoint` 排队导出。成功 typed callback 转移 owned checkpoint 引用，先于 `SOLARIS_OPERATION_FAKEIP_EXPORT`；`solaris_fakeip_checkpoint_bytes` 借出字节与元数据，`solaris_fakeip_checkpoint_release` 释放。导出和 start 按操作顺序串行；已导入或导出的 seal ID 只能递增。输出包含剩余持续时间和完整性校验，不含 wall clock 或文件路径。
+
+库不读写检查点文件。宿主须先把字节及新 manifest 写入持久存储，再原子发布 latest clean 指针；写入失败或进程非正常退出时不得用旧合法文件冒充最新 clean。冷启动导入前先取得独立可信的 latest clean manifest，再持久化本次运行的 dirty 标记；两者不同。导入比对 epoch/seal/latest 与范围，重新按本地单调时间保守计时；校验和只检测损坏，不能验证真实性，也不能单靠 wall clock 或修改 epoch 证明新鲜性。无法证明 clean 且不能确认不重叠范围时拒绝启用。
+
+状态：`EINVAL` 拒绝损坏、错误版本、重复记录和不完整输入；`EOVERFLOW` 拒绝超过 `SOLARIS_FAKEIP_CHECKPOINT_MAX_BYTES` 的输入；`EACCESS` 拒绝缺失声明、dirty/过期或不匹配的 manifest/范围、非递增 seal；`EBUSY` 表示已有 pool 的重复导入或运行时导出，`ECLOSED` 表示没有已发布的 pool 可导出。预算不足返回 `ENOMEM`。
 
 `solaris_config_prepare_options_t.network` 可提供新的不可变网络快照。未提供时继承当前活动配置的快照；没有活动配置时使用 `solaris_host_t.network`。
 快照随配置事务生效，换网（如 Wi-Fi 切到蜂窝）不需要 stop/start。prepare 不影响运行中的 DNS 服务；commit 发布不同 `network_revision` 的快照时，
@@ -193,7 +199,8 @@ TCP 在接纳时固定控制视图，包含仍在协议握手或 DNS 阶段的�
 记录覆盖 TCP 接纳、握手和等待路由的阶段，以及 UDP association；尚未选路时 node/目标可能尚未确定。
 SOCKS5 UDP 控制 TCP 保留自身零业务字节记录，UDP association 单独计数，以便关闭全部也能撤销空闲控制连接。
 
-记录包含配置/选择 revision、实际叶节点、规则索引、owner、源/原目标/拨号目标、状态、字节包数及待处理队列。
+记录包含配置/选择 revision、实际叶节点、规则索引、flow owner 的 `worker_id`、目标、状态、字节包数及待处理队列。TUN 监听快照的 `worker_id` 是 stack owner，可能与连接记录不同。
+`original_target` 是接纳时的客户端目标；`logical_target` 是规则采用的目标；`sniffed_target` 只记录采用的嗅探名称；`dial_target` 是交给出站的目标，不保证已做出站 DNS 解析。`domain_source` 区分无域名、显式名称、Fake-IP 恢复和嗅探；数字目标不因嗅探或 Fake-IP 而被覆盖。
 `rule_index=UINT64_MAX` 表示模式选择或默认 DIRECT，没有匹配规则；未完成路由的字段不能解释为已选路证据。
 公开信息不包含认证密码或用户名。
 

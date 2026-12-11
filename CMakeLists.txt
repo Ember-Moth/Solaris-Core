@@ -255,6 +255,17 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
     set_property(TEST dns_wire_contract APPEND PROPERTY LABELS "M3-D01;M3-C02")
     set_property(TEST dns_lookup_contract APPEND PROPERTY LABELS "M3-D06;M3-L02")
     set_property(TEST fakeip_pool_contract APPEND PROPERTY LABELS "M3-F01;M3-F03;M3-F04;M3-C02")
+    if(SOLARIS_ENABLE_DIRECT AND SOLARIS_ENABLE_BLOCK AND SOLARIS_ENABLE_DNS_LISTENER AND
+       "dns_udp" IN_LIST solaris_enabled_modules)
+        add_executable(solaris_fakeip_checkpoint_sdk_tests tests/sdk/fakeip_checkpoint.c)
+        solaris_configure_target(solaris_fakeip_checkpoint_sdk_tests)
+        target_link_libraries(solaris_fakeip_checkpoint_sdk_tests PRIVATE Solaris::core)
+        if(WIN32)
+            target_link_libraries(solaris_fakeip_checkpoint_sdk_tests PRIVATE ws2_32)
+        endif()
+        add_test(NAME fakeip_checkpoint_sdk_contract COMMAND solaris_fakeip_checkpoint_sdk_tests)
+        set_tests_properties(fakeip_checkpoint_sdk_contract PROPERTIES TIMEOUT 35 LABELS "m3;M3-F04")
+    endif()
     set_property(TEST stream_bridge_contract APPEND PROPERTY LABELS "M3-T02;M3-L03;M3-C02")
     if("dns_dot" IN_LIST solaris_enabled_modules)
         include(cmake/SolarisDnsDotTests.cmake)
@@ -262,6 +273,13 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
     if("dns_doh" IN_LIST solaris_enabled_modules)
         include(cmake/SolarisDnsDohTests.cmake)
     endif()
+    add_executable(solaris_sniff_tests tests/contracts/policy/sniff.c)
+    solaris_configure_target(solaris_sniff_tests)
+    target_include_directories(solaris_sniff_tests PRIVATE src tests "${PROJECT_BINARY_DIR}/generated")
+    target_link_libraries(solaris_sniff_tests PRIVATE solaris_test_core)
+    add_test(NAME sniff_parser_contract COMMAND solaris_sniff_tests
+        "${PROJECT_SOURCE_DIR}/tests/support/inbound/tun/quic_vectors")
+    set_tests_properties(sniff_parser_contract PROPERTIES TIMEOUT 30 LABELS "m3;M3-T04")
     add_executable(solaris_route_tests tests/contracts/policy/route.c)
     solaris_configure_target(solaris_route_tests)
     target_include_directories(solaris_route_tests PRIVATE src tests "${PROJECT_BINARY_DIR}/generated")
@@ -588,9 +606,21 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
                 add_test(NAME tun_sdk_${backend}_contract COMMAND "${Python3_EXECUTABLE}"
                     "${PROJECT_SOURCE_DIR}/tests/support/inbound/tun/sdk.py" "$<TARGET_FILE:solaris_tun_sdk_tests>"
                     ${backend} "$<BOOL:${SOLARIS_ENABLE_TUN_SYSTEM}>")
-                set_tests_properties(tun_sdk_${backend}_contract PROPERTIES TIMEOUT 60 LABELS "m3;M3-C01;M3-T01;M3-T03")
+                set_tests_properties(tun_sdk_${backend}_contract PROPERTIES TIMEOUT 60 LABELS "m3;M3-C01;M3-T01;M3-T02;M3-T03")
             endif()
         endforeach()
+        if("tun_lwip" IN_LIST solaris_enabled_modules AND SOLARIS_ENABLE_RULE_CIDR AND
+           SOLARIS_ENABLE_SNIFF_HTTP AND SOLARIS_ENABLE_SNIFF_TLS)
+            add_test(NAME tun_sdk_sniff_contract COMMAND "${Python3_EXECUTABLE}"
+                "${PROJECT_SOURCE_DIR}/tests/support/inbound/tun/sniff.py" "$<TARGET_FILE:solaris_tun_sdk_tests>")
+            set_tests_properties(tun_sdk_sniff_contract PROPERTIES TIMEOUT 45 LABELS "m3;M3-T04")
+        endif()
+        if("tun_lwip" IN_LIST solaris_enabled_modules AND "sniff_quic" IN_LIST solaris_enabled_modules AND
+           SOLARIS_ENABLE_RULE_CIDR)
+            add_test(NAME tun_sdk_quic_sniff_contract COMMAND "${Python3_EXECUTABLE}"
+                "${PROJECT_SOURCE_DIR}/tests/support/inbound/tun/quic.py" "$<TARGET_FILE:solaris_tun_sdk_tests>")
+            set_tests_properties(tun_sdk_quic_sniff_contract PROPERTIES TIMEOUT 30 LABELS "m3;M3-T04")
+        endif()
         if(UNIX AND "tun_lwip" IN_LIST solaris_enabled_modules)
             add_test(NAME tun_sdk_fd_contract COMMAND "${Python3_EXECUTABLE}"
                 "${PROJECT_SOURCE_DIR}/tests/support/inbound/tun/sdk_fd.py" "$<TARGET_FILE:solaris_tun_sdk_tests>")
@@ -598,8 +628,9 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         endif()
         if("tun_lwip" IN_LIST solaris_enabled_modules AND "tun_system" IN_LIST solaris_enabled_modules)
             add_test(NAME tun_linux_real_contract COMMAND "${Python3_EXECUTABLE}"
-                "${PROJECT_SOURCE_DIR}/tests/support/inbound/tun/linux_real.py" "$<TARGET_FILE:solaris_tun_sdk_tests>")
-            set_tests_properties(tun_linux_real_contract PROPERTIES TIMEOUT 90 LABELS "m3;M3-T01;M3-T03")
+                "${PROJECT_SOURCE_DIR}/tests/support/inbound/tun/linux_real.py" "$<TARGET_FILE:solaris_tun_sdk_tests>"
+                "$<BOOL:${SOLARIS_ENABLE_SNIFF_TLS}>")
+            set_tests_properties(tun_linux_real_contract PROPERTIES TIMEOUT 90 LABELS "m3;M3-T01;M3-T02;M3-T03;M3-T04")
         endif()
         if(NOT SOLARIS_ENABLE_TUN)
             add_test(NAME tun_sdk_trim_contract COMMAND "${Python3_EXECUTABLE}"
@@ -608,6 +639,14 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         endif()
     endif()
     if("tun" IN_LIST solaris_enabled_modules)
+        if("tun_lwip" IN_LIST solaris_enabled_modules)
+            add_executable(solaris_tun_udp_bridge_tests tests/contracts/inbound/tun/udp_bridge.c)
+            solaris_configure_target(solaris_tun_udp_bridge_tests)
+            target_include_directories(solaris_tun_udp_bridge_tests PRIVATE src tests)
+            target_link_libraries(solaris_tun_udp_bridge_tests PRIVATE solaris_test_core)
+            add_test(NAME tun_udp_bridge_contract COMMAND solaris_tun_udp_bridge_tests)
+            set_tests_properties(tun_udp_bridge_contract PROPERTIES TIMEOUT 30 LABELS "m3;M3-T02;M3-L03")
+        endif()
         if("tun_system" IN_LIST solaris_enabled_modules)
             add_executable(solaris_tun_system_tests tests/contracts/inbound/tun/system.c)
             solaris_configure_target(solaris_tun_system_tests)
@@ -772,8 +811,9 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         else()
             set(solaris_peer "${SOLARIS_REFERENCE_PEER}")
         endif()
-        if(TARGET solaris_runtime_proxy_tests AND SOLARIS_ENABLE_PROXY_INBOUND AND SOLARIS_ENABLE_VLESS AND
-           SOLARIS_ENABLE_SHADOWSOCKS AND SOLARIS_ENABLE_ANYTLS AND SOLARIS_ENABLE_SOCKS5 AND SOLARIS_ENABLE_TLS)
+        if(TARGET solaris_runtime_proxy_tests AND "proxy_inbound" IN_LIST solaris_enabled_modules AND
+           "vless" IN_LIST solaris_enabled_modules AND "shadowsocks" IN_LIST solaris_enabled_modules AND
+           "anytls" IN_LIST solaris_enabled_modules AND "socks5" IN_LIST solaris_enabled_modules)
             add_test(NAME runtime_protocol_contract COMMAND "${Python3_EXECUTABLE}"
                 "${PROJECT_SOURCE_DIR}/tests/support/config/runtime_protocol.py"
                 "$<TARGET_FILE:solaris_runtime_proxy_tests>"
@@ -792,6 +832,18 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         solaris_configure_target(solaris_proxy_association_tests)
         target_include_directories(solaris_proxy_association_tests PRIVATE src tests "${PROJECT_BINARY_DIR}/generated")
         target_link_libraries(solaris_proxy_association_tests PRIVATE solaris_test_core)
+        foreach(case ss_native ss_uot vless_xudp anytls_uot socks5)
+            if(case MATCHES "^ss_" AND NOT "shadowsocks" IN_LIST solaris_enabled_modules OR
+               case STREQUAL "vless_xudp" AND NOT "vless" IN_LIST solaris_enabled_modules OR
+               case STREQUAL "anytls_uot" AND NOT "anytls" IN_LIST solaris_enabled_modules OR
+               case STREQUAL "socks5" AND NOT "socks5" IN_LIST solaris_enabled_modules)
+                continue()
+            endif()
+            add_test(NAME fakeip_${case}_contract COMMAND "${Python3_EXECUTABLE}"
+                "${PROJECT_SOURCE_DIR}/tests/support/outbound/fakeip.py"
+                "$<TARGET_FILE:solaris_proxy_association_tests>" "${solaris_peer}" "${case}")
+            set_tests_properties(fakeip_${case}_contract PROPERTIES TIMEOUT 35 LABELS "m3;M3-F02")
+        endforeach()
         if("socks5" IN_LIST solaris_enabled_modules)
             add_executable(solaris_socks5_codec_tests tests/contracts/outbound/socks5/codec.c)
             solaris_configure_target(solaris_socks5_codec_tests)
@@ -958,8 +1010,9 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
             endif()
         endif()
     endif()
-    if(TARGET solaris_runtime_proxy_tests AND SOLARIS_ENABLE_PROXY_INBOUND AND SOLARIS_ENABLE_VLESS AND
-       SOLARIS_ENABLE_SHADOWSOCKS AND SOLARIS_ENABLE_TLS)
+    if(TARGET solaris_runtime_proxy_tests AND "proxy_inbound" IN_LIST solaris_enabled_modules AND
+       "vless" IN_LIST solaris_enabled_modules AND "shadowsocks" IN_LIST solaris_enabled_modules AND
+       "tls" IN_LIST solaris_enabled_modules)
         add_test(NAME runtime_advanced_contract COMMAND "${Python3_EXECUTABLE}"
             "${PROJECT_SOURCE_DIR}/tests/support/config/runtime_advanced.py" "$<TARGET_FILE:solaris_runtime_proxy_tests>"
             --xray "${solaris_xray_peer}" --xray-version "${solaris_xray_version}"

@@ -121,6 +121,7 @@ static void owner_done_control(void *context)
 static void owner_done(void *context)
 {
     solaris_config_owner_t *owner = context;
+    if (owner->index == 0) solaris_config_fakeip_discard(owner->bundle);
     solaris_memory_free(owner->group_sequence);
     solaris_status_t rc = solaris_runtime_control_post(owner->bundle->manager->engine, &owner->done_node);
     assert(rc == SOLARIS_OK);
@@ -187,7 +188,7 @@ static void owner_prepare(void *context, solaris_status_t status)
         status = owner_create_worker(owner);
     }
     if (status == SOLARIS_OK && owner->index == 0)
-        status = solaris_config_fakeip_activate(bundle, owner->owner, &owner->error);
+        status = solaris_config_fakeip_prepare(bundle, owner->owner, &owner->error);
     if (status == SOLARIS_OK)
         status = solaris_config_owner_bind_listeners(owner);
     owner->status = status;
@@ -449,7 +450,7 @@ static solaris_status_t bundle_allocate(solaris_config_request_t *request, solar
     request->dns_view = NULL;
     bundle->dns_egress = request->dns_egress;
     request->dns_egress = NULL;
-    bundle->fakeip_flags = request->fakeip_flags;
+    atomic_init(&bundle->fakeip_candidate, 0);
     bundle->dns_lookup_view = request->dns_lookup_view;
     atomic_init(&bundle->references, 1);
     bundle->owner_count = owner_count;
@@ -647,6 +648,7 @@ static solaris_status_t commit_publish(void *context, uint64_t *revision)
     solaris_status_t rc = solaris_publication_publish(manager->publication, bundle->base_revision, &next, &actual);
     if (rc == SOLARIS_OK) {
         manager->selection_serial++;
+        solaris_config_fakeip_publish(bundle);
         solaris_config_dns_follow(request);
         bundle->state = BUNDLE_ACTIVE;
         bundle->request = NULL;
@@ -838,6 +840,7 @@ static void request_dispose(void *context)
             ((volatile uint8_t *)request->trust)[i] = 0;
     }
     solaris_memory_free(request->trust);
+    solaris_buffer_release(request->fakeip_checkpoint);
     solaris_memory_free(request->overrides);
     solaris_memory_free(request->override_addresses);
     solaris_config_dispose_sources(request);
@@ -937,6 +940,8 @@ solaris_status_t solaris_config_manager_ensure(solaris_engine_t *engine, solaris
     if (!manager)
         return SOLARIS_ENOMEM;
     atomic_init(&manager->references, 1);
+    atomic_init(&manager->fakeip_published, 0);
+    atomic_init(&manager->fakeip_authorized, 0);
     if (uv_mutex_init(&manager->mutex)) {
         free(manager);
         return SOLARIS_EIO;
@@ -1006,6 +1011,15 @@ solaris_status_t solaris_engine_prepare_config(solaris_engine_t *engine, solaris
                      (options->fakeip_flags &
                       ~(uint32_t)(SOLARIS_FAKEIP_HOST_DIRTY_RECORDED | SOLARIS_FAKEIP_HOST_FRESH_POOL)))))
         return solaris_error_set(error, SOLARIS_EINVAL, 0, "invalid configuration prepare inputs");
+    const solaris_fakeip_checkpoint_input_t *checkpoint = options ? options->fakeip_checkpoint : NULL;
+    if (checkpoint) {
+        if (checkpoint->length > SOLARIS_FAKEIP_CHECKPOINT_MAX_BYTES)
+            return solaris_error_set(error, SOLARIS_EOVERFLOW, 0, "Fake-IP checkpoint exceeds the size limit");
+        const solaris_config_dns_t *dns = solaris_config_dns(image);
+        if (!checkpoint->bytes || !checkpoint->length || !dns || !dns->fakeip ||
+            (options->fakeip_flags & SOLARIS_FAKEIP_HOST_FRESH_POOL))
+            return solaris_error_set(error, SOLARIS_EINVAL, 0, "Fake-IP import requires bytes and an enabled non-fresh pool");
+    }
     size_t count;
     const solaris_config_listener_t *listeners = solaris_config_listeners(image, &count);
     size_t overrides = options ? options->binding_count : 0;
@@ -1037,6 +1051,11 @@ solaris_status_t solaris_engine_prepare_config(solaris_engine_t *engine, solaris
     if (rc != SOLARIS_OK)
         goto rejected;
     request->fakeip_flags = options ? options->fakeip_flags : 0;
+    if (checkpoint) {
+        request->fakeip_manifest = checkpoint->manifest;
+        rc = solaris_buffer_copy(manager->budget, checkpoint->bytes, checkpoint->length, &request->fakeip_checkpoint);
+        if (rc != SOLARIS_OK) goto rejected;
+    }
     request->trust_length = options ? options->trust_length : 0;
     if (request->trust_length) {
         request->trust = solaris_memory_allocate(manager->budget, request->trust_length);

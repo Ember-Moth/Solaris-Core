@@ -168,12 +168,15 @@ static solaris_status_t select_plan(void *context, solaris_executor_t *owner, co
 static void retain_reply(void *context) { atomic_fetch_add(&((environment_t *)context)->references, 1u); }
 static void release_reply(void *context) { CHECK(atomic_fetch_sub(&((environment_t *)context)->references, 1u) > 1u); }
 static solaris_status_t reply(void *context, uint64_t generation, const solaris_udp_key_t *key,
-                               const solaris_address_t *peer, const solaris_buffer_t *payload)
+                               const solaris_address_t *peer, const solaris_buffer_t *payload,
+                               solaris_io_done_fn done, void *user)
 {
     environment_t *environment = context;
     CHECK(generation == 1u && key->inbound_id == 1u && solaris_buffer_length(payload) == 0u);
     CHECK(solaris_executor_is_owner(environment->owner)); environment->last_peer = *peer;
-    return environment->mode == IDLE ? SOLARIS_EAGAIN : SOLARIS_OK;
+    if (environment->mode == IDLE) return SOLARIS_EAGAIN;
+    done(user, SOLARIS_OK);
+    return SOLARIS_OK;
 }
 static void sent(void *context, solaris_status_t status)
 {

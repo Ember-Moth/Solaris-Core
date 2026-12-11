@@ -36,6 +36,15 @@ def main():
             for size in (0, 1, 1200):
                 seed(20, ip_module.packet(version, protocol, bytes(i % 251 for i in range(size))), name="ip")
 
+    for vector in sorted(ip_path.with_name("quic_vectors").glob("*.hex")):
+        seed(24, bytes.fromhex(vector.read_text()), name=f"sniff-quic-{vector.stem}")
+    seed(24, b"GET / HTTP/1.1\r\nHost: Example.COM.:443\r\n\r\n", name="sniff-http")
+    sni = b"\x00\x0e\x00\x00\x0bexample.com"
+    ext = b"\x00\x00\x00\x10" + sni
+    body = b"\x03\x03" + bytes(32) + b"\x00\x00\x02\x13\x01\x01\x00" + struct.pack("!H", len(ext)) + ext
+    hello = b"\x01" + len(body).to_bytes(3, "big") + body
+    seed(24, b"\x16\x03\x01" + struct.pack("!H", len(hello)) + hello, name="sniff-tls")
+
     address = b"\x01\x7f\0\0\1\0\x35"
     vmess = b"\0\x35\1\x7f\0\0\1"
     for raw in [address, b"\3\x09localhost\1\xbb", b"\4" + bytes(15) + b"\1\1\xbb", b"\3\0\0\0"]:

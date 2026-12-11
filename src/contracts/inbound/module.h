@@ -42,6 +42,7 @@ typedef struct solaris_inbound_compile_context {
 
 typedef struct solaris_inbound_config_info {
     const solaris_inbound_auth_t *auth;
+    const struct solaris_sniff_config *sniff; /* Optional and image-owned. */
     int udp_relay; /* May admit routed UDP associations, independent of listening sockets. */
     /* Optional structural equality for a module-owned packet source. */
     int (*source_equal)(const void *a, const void *b);
@@ -64,6 +65,8 @@ typedef struct solaris_inbound_services {
     /* Only for a module-owned packet source. The attachment stays alive until
      * instance drain. Active runs on owner and is false before publication. */
     const solaris_config_packet_source_t *attachment;
+    solaris_executor_t *const *workers; /* Array borrowed during create; workers outlive the instance. */
+    size_t worker_count;
     uint64_t source_generation;
     int (*active)(void *context);
     solaris_status_t (*capture)(void *context, solaris_inbound_admission_t *out);

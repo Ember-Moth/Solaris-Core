@@ -36,7 +36,8 @@ typedef struct ticket { slot_t *slot; solaris_status_t expected; } ticket_t;
 static void retain_reply(void *context) { atomic_fetch_add(&((slot_t *)context)->references, 1u); }
 static void release_reply(void *context) { CHECK(atomic_fetch_sub(&((slot_t *)context)->references, 1u) > 1u); }
 static solaris_status_t reply(void *context, uint64_t generation, const solaris_udp_key_t *key,
-                              const solaris_address_t *peer, const solaris_buffer_t *payload)
+                              const solaris_address_t *peer, const solaris_buffer_t *payload,
+                              solaris_io_done_fn done, void *user)
 {
     slot_t *slot = context;
     CHECK(generation == slot->reply.generation && key->inbound_id == slot->key.inbound_id);
@@ -54,6 +55,7 @@ static solaris_status_t reply(void *context, uint64_t generation, const solaris_
         if (length == 0u) slot->empty4++;
     }
     slot->replies++;
+    done(user, SOLARIS_OK);
     solaris_test_event_signal(&slot->received);
     return SOLARIS_OK;
 }

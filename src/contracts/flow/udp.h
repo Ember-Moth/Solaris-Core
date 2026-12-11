@@ -13,16 +13,19 @@ typedef struct solaris_udp_key {
     solaris_address_t source;
 } solaris_udp_key_t;
 
-/* References are thread-safe. send runs on the association owner, borrows its
- * arguments and must return without blocking. A foreign inbound owner needs
- * its own bounded message bridge. The endpoint stays fixed for this key. */
+/* Optional reference hooks are thread-safe. send runs on the association
+ * owner and borrows its arguments. Acceptance promises exactly one done on
+ * that owner (possibly inline); rejection promises none. The association and
+ * mapping leases stay live through done. Foreign inbound owners need a bounded
+ * message bridge. The endpoint stays fixed for this key. */
 typedef struct solaris_udp_reply_endpoint {
     void *context;
     uint64_t generation;
     void (*retain)(void *context);
     void (*release)(void *context);
     solaris_status_t (*send)(void *context, uint64_t generation, const solaris_udp_key_t *key,
-                             const solaris_address_t *peer, const solaris_buffer_t *payload);
+                             const solaris_address_t *peer, const solaris_buffer_t *payload,
+                             solaris_io_done_fn done, void *user);
 } solaris_udp_reply_endpoint_t;
 
 /* select returns one owned lease, without network I/O. It fixes the effective
@@ -59,6 +62,9 @@ typedef struct solaris_udp_dispatcher_options {
                                const solaris_address_t *first_target, solaris_udp_plan_t *out);
     void (*on_close)(void *context, const solaris_udp_key_t *key, const solaris_udp_snapshot_t *snapshot,
                      solaris_status_t status);
+    /* Optional final acknowledgment on the caller of close or the last
+     * association owner. All association callbacks and releases have drained. */
+    void (*on_drained)(void *context);
     /* Optional pair; defaults to the system resolver. Same asynchronous,
      * exactly-once and borrowed-result contract as solaris_resolve_start. */
     solaris_status_t (*resolve)(void *context, solaris_executor_t *owner, const solaris_address_t *target,
@@ -74,6 +80,8 @@ solaris_status_t solaris_udp_dispatcher_create(const solaris_udp_dispatcher_opti
                                                solaris_udp_dispatcher_t **out);
 solaris_status_t solaris_udp_dispatcher_set_workers(solaris_udp_dispatcher_t *dispatcher,
                                                     solaris_executor_t *const *workers, size_t count);
+/* Returns the existing key's owner or the owner a new entry would use. */
+solaris_executor_t *solaris_udp_dispatcher_owner(solaris_udp_dispatcher_t *dispatcher, const solaris_udp_key_t *key);
 solaris_status_t solaris_udp_submit(solaris_udp_dispatcher_t *dispatcher, const solaris_udp_key_t *key,
                                     const solaris_address_t *target, const solaris_slice_t *payload,
                                     const solaris_udp_reply_endpoint_t *reply, solaris_io_done_fn done, void *context,

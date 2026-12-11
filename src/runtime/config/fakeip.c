@@ -15,14 +15,25 @@ static void manager_release_hook(void *context)
 {
     solaris_config_manager_release(context);
 }
+static solaris_status_t ensure_running(solaris_config_manager_t *manager, solaris_executor_t *owner)
+{
+    if (!atomic_load_explicit(&manager->fakeip_authorized, memory_order_acquire) || owner != manager->fakeip_owner)
+        return SOLARIS_ECLOSED;
+    if (!manager->fakeip_running) {
+        solaris_status_t rc = solaris_fakeip_start(manager->fakeip_store, 0, 1);
+        if (rc != SOLARIS_OK) return rc;
+        manager->fakeip_running = 1;
+    }
+    return SOLARIS_OK;
+}
 static solaris_status_t fakeip_synthesize(void *context, solaris_executor_t *owner, const char *name, uint32_t family,
                                           uint64_t ttl_ms, solaris_address_t *out)
 {
     solaris_config_manager_t *manager = context;
-    if (owner != manager->fakeip_owner || !manager->fakeip_store || manager->fakeip_state != FAKEIP_RUNNING)
-        return SOLARIS_ECLOSED;
+    solaris_status_t rc = ensure_running(manager, owner);
+    if (rc != SOLARIS_OK) return rc;
     solaris_fakeip_lease_t *lease = NULL;
-    solaris_status_t rc = solaris_fakeip_acquire(manager->fakeip_store, name, family, &lease);
+    rc = solaris_fakeip_acquire(manager->fakeip_store, name, family, &lease);
     if (rc == SOLARIS_OK)
         rc = solaris_fakeip_mark_visible(manager->fakeip_store, lease, ttl_ms);
     if (rc == SOLARIS_OK)
@@ -88,8 +99,8 @@ static void fakeip_restore_on_pool(void *context)
 {
     fakeip_restore_t *request = context;
     solaris_config_manager_t *manager = request->manager;
-    if (atomic_load_explicit(&request->cancelled, memory_order_acquire) || !manager->fakeip_store ||
-        manager->fakeip_state != FAKEIP_RUNNING)
+    if (atomic_load_explicit(&request->cancelled, memory_order_acquire) ||
+        ensure_running(manager, solaris_executor_current()) != SOLARIS_OK)
         request->status = SOLARIS_ECANCELLED;
     else {
         request->status = solaris_fakeip_reverse(manager->fakeip_store, &request->address, &request->lease);
@@ -154,11 +165,20 @@ void solaris_config_fakeip_wire_route(solaris_config_manager_t *manager, solaris
         out->cancel_restore = fakeip_cancel_hook;
     }
 }
-static solaris_status_t fakeip_create_pool(solaris_config_manager_t *manager, solaris_executor_t *owner,
+static solaris_status_t fakeip_create_pool(solaris_config_bundle_t *bundle, solaris_executor_t *owner,
                                            const solaris_config_dns_t *dns, solaris_error_t *error)
 {
-    solaris_fakeip_options_t options = {
-        .owner = owner, .budget = manager->budget, .quarantine_ms = 60000, .pool_epoch = uv_hrtime() | 1u};
+    const solaris_config_request_t *request = bundle->request;
+    const solaris_buffer_t *checkpoint = request->fakeip_checkpoint;
+    const solaris_fakeip_checkpoint_manifest_t *manifest = &request->fakeip_manifest;
+    int fresh = (request->fakeip_flags & SOLARIS_FAKEIP_HOST_FRESH_POOL) != 0;
+    if (!fresh && !checkpoint)
+        return solaris_error_set(error, SOLARIS_EACCESS, 0, "Fake-IP pool needs a clean checkpoint or a fresh range");
+    if (checkpoint && (manifest->clean != 1u || !manifest->pool_epoch || !manifest->seal_id ||
+                       manifest->latest_seal_id != manifest->seal_id))
+        return solaris_error_set(error, SOLARIS_EACCESS, 0, "Fake-IP checkpoint manifest is dirty, missing or stale");
+    solaris_fakeip_options_t options = {.owner = owner, .budget = bundle->manager->budget, .quarantine_ms = 60000,
+        .pool_epoch = checkpoint ? manifest->pool_epoch : (uv_hrtime() | 1u)};
     uint64_t total = 0;
     for (size_t i = 0; i < 2; ++i) {
         if (!dns->fakeip_prefix[i])
@@ -174,50 +194,82 @@ static solaris_status_t fakeip_create_pool(solaris_config_manager_t *manager, so
         total += range->count;
     }
     options.entry_limit = total > 65536 ? 65536u : (uint32_t)total;
-    solaris_status_t rc = solaris_fakeip_create(&options, &manager->fakeip_store);
-    if (rc != SOLARIS_OK)
-        return solaris_error_set(error, rc, 0, "Fake-IP pool creation failed");
-    memcpy(manager->fakeip_prefix, dns->fakeip_prefix, sizeof(manager->fakeip_prefix));
-    memcpy(manager->fakeip_network, dns->fakeip_network, sizeof(manager->fakeip_network));
-    manager->fakeip_owner = owner;
-    atomic_store_explicit(&manager->fakeip_published, 1, memory_order_release);
+    solaris_fakeip_store_t *pool;
+    solaris_status_t rc = solaris_fakeip_create(&options, &pool);
+    if (rc != SOLARIS_OK) return solaris_error_set(error, rc, 0, "Fake-IP pool creation failed");
+    if (checkpoint)
+        rc = solaris_fakeip_import(pool, solaris_buffer_data(checkpoint), solaris_buffer_length(checkpoint), manifest);
+    else {
+        rc = solaris_fakeip_start(pool, 1, 1);
+        if (rc == SOLARIS_OK) rc = solaris_fakeip_stop(pool);
+    }
+    if (rc != SOLARIS_OK) {
+        (void)solaris_fakeip_destroy(pool);
+        const char *message = rc == SOLARIS_EINVAL ? "malformed, duplicate or corrupt Fake-IP checkpoint" :
+            rc == SOLARIS_EACCESS ? "Fake-IP checkpoint does not match the pool or latest clean manifest" :
+            "Fake-IP checkpoint preparation failed";
+        return solaris_error_set(error, rc, 0, message);
+    }
+    atomic_store_explicit(&bundle->fakeip_candidate, (uintptr_t)pool, memory_order_release);
     return SOLARIS_OK;
 }
-/* Worker 0 during prepare: create the engine pool once, keep its CIDRs fixed,
- * and (re)start it under the host's durable-state attestations. */
-solaris_status_t solaris_config_fakeip_activate(solaris_config_bundle_t *bundle, solaris_executor_t *owner,
-                                                solaris_error_t *error)
+
+/* A fresh/imported pool is prepared privately on worker 0 and remains stopped.
+ * The old pool, if any, retains its reservations through this transaction. */
+solaris_status_t solaris_config_fakeip_prepare(solaris_config_bundle_t *bundle, solaris_executor_t *owner,
+                                               solaris_error_t *error)
 {
     const solaris_config_dns_t *dns = solaris_config_dns(solaris_config_module_set_image(bundle->set));
     solaris_config_manager_t *manager = bundle->manager;
-    if (!dns || !dns->fakeip)
-        return SOLARIS_OK;
-    if (!manager->fakeip_store) {
-        solaris_status_t rc = fakeip_create_pool(manager, owner, dns, error);
-        if (rc != SOLARIS_OK)
-            return rc;
-    } else if (memcmp(manager->fakeip_prefix, dns->fakeip_prefix, sizeof(manager->fakeip_prefix)) ||
-               (dns->fakeip_prefix[0] && memcmp(manager->fakeip_network[0].ip, dns->fakeip_network[0].ip, 4)) ||
-               (dns->fakeip_prefix[1] && memcmp(manager->fakeip_network[1].ip, dns->fakeip_network[1].ip, 16)))
+    if (!dns || !dns->fakeip) return SOLARIS_OK;
+    bundle->fakeip_enable = 1;
+    const solaris_config_request_t *request = bundle->request;
+    int published = atomic_load_explicit(&manager->fakeip_published, memory_order_acquire);
+    if (published && request->fakeip_checkpoint)
+        return solaris_error_set(error, SOLARIS_EBUSY, 0, "cannot import into a previously published Fake-IP pool");
+    if (!atomic_load_explicit(&manager->fakeip_authorized, memory_order_acquire) &&
+        !(request->fakeip_flags & SOLARIS_FAKEIP_HOST_DIRTY_RECORDED))
+        return solaris_error_set(error, SOLARIS_EACCESS, 0, "Fake-IP pool start requires a durable dirty marker");
+    if (!published) return fakeip_create_pool(bundle, owner, dns, error);
+    if (memcmp(manager->fakeip_prefix, dns->fakeip_prefix, sizeof(manager->fakeip_prefix)) ||
+        (dns->fakeip_prefix[0] && memcmp(manager->fakeip_network[0].ip, dns->fakeip_network[0].ip, 4)) ||
+        (dns->fakeip_prefix[1] && memcmp(manager->fakeip_network[1].ip, dns->fakeip_network[1].ip, 16)))
         return solaris_error_set(error, SOLARIS_ENOTSUP, 0,
-                                 "Fake-IP pool ranges are fixed for this engine; changing them requires a new engine");
-    if (manager->fakeip_state != FAKEIP_RUNNING) {
-        int fresh = manager->fakeip_state == FAKEIP_IDLE && (bundle->fakeip_flags & SOLARIS_FAKEIP_HOST_FRESH_POOL);
-        int dirty = (bundle->fakeip_flags & SOLARIS_FAKEIP_HOST_DIRTY_RECORDED) ? 1 : 0;
-        solaris_status_t rc = solaris_fakeip_start(manager->fakeip_store, fresh, dirty);
-        if (rc != SOLARIS_OK)
-            return solaris_error_set(error, rc, 0,
-                                     "Fake-IP pool start requires host dirty-marker and first-start fresh-pool flags");
-        manager->fakeip_state = FAKEIP_RUNNING;
-    }
+            "Fake-IP pool ranges are fixed for this engine; changing them requires a new engine");
     return SOLARIS_OK;
+}
+void solaris_config_fakeip_publish(solaris_config_bundle_t *bundle)
+{
+    if (!bundle->fakeip_enable) return;
+    solaris_config_manager_t *manager = bundle->manager;
+    uintptr_t pool = atomic_exchange_explicit(&bundle->fakeip_candidate, 0, memory_order_acq_rel);
+    if (pool) {
+        assert(!manager->fakeip_store);
+        const solaris_config_dns_t *dns = solaris_config_dns(solaris_config_module_set_image(bundle->set));
+        memcpy(manager->fakeip_prefix, dns->fakeip_prefix, sizeof(manager->fakeip_prefix));
+        memcpy(manager->fakeip_network, dns->fakeip_network, sizeof(manager->fakeip_network));
+        manager->fakeip_store = (solaris_fakeip_store_t *)pool;
+        manager->fakeip_owner = bundle->owners[0].owner;
+        atomic_store_explicit(&manager->fakeip_published, 1, memory_order_release);
+    }
+    atomic_store_explicit(&manager->fakeip_authorized, 1, memory_order_release);
+}
+void solaris_config_fakeip_discard(solaris_config_bundle_t *bundle)
+{
+    uintptr_t pool = atomic_exchange_explicit(&bundle->fakeip_candidate, 0, memory_order_acq_rel);
+    if (pool) {
+        solaris_status_t rc = solaris_fakeip_destroy((solaris_fakeip_store_t *)pool);
+        assert(rc == SOLARIS_OK); (void)rc;
+    }
 }
 void solaris_config_fakeip_stop_owner(solaris_config_manager_t *manager, solaris_executor_t *owner)
 {
-    if (manager->fakeip_store && manager->fakeip_state == FAKEIP_RUNNING && manager->fakeip_owner == owner) {
-        /* Engine stop: close Fake-IP admission; mappings and leases remain. */
-        (void)solaris_fakeip_stop(manager->fakeip_store);
-        manager->fakeip_state = FAKEIP_STOPPED;
+    if (atomic_load_explicit(&manager->fakeip_published, memory_order_acquire) && manager->fakeip_owner == owner) {
+        atomic_store_explicit(&manager->fakeip_authorized, 0, memory_order_release);
+        if (manager->fakeip_running) {
+            (void)solaris_fakeip_stop(manager->fakeip_store);
+            manager->fakeip_running = 0;
+        }
     }
 }
 void solaris_config_fakeip_destroy(solaris_config_manager_t *manager)

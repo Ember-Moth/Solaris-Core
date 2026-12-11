@@ -10,6 +10,7 @@ from pathlib import Path
 
 from lwip import Harness
 from sdk import DNS, QUERY, answer, metadata, profile, tcp_echo
+from sniff import HOST as SNI, REMOTE as SNI_TARGET, tls_records
 
 DEVICE = 'solaris0'
 LOCAL = '198.19.0.1/30'  # The system stack's default peer, .2, uses this route.
@@ -30,6 +31,7 @@ def open_tun():
         ip('addr', 'add', LOCAL, 'dev', DEVICE)
         ip('route', 'add', '198.18.10.0/24', 'dev', DEVICE)
         ip('route', 'add', f'{REACHABLE_DNS}/32', 'dev', DEVICE)
+        ip('route', 'add', f'{SNI_TARGET}/32', 'dev', DEVICE)
         return fd
     except BaseException:
         os.close(fd)
@@ -86,7 +88,35 @@ def traffic():
         assert not echo.is_alive() and not errors, errors
 
 
-def run(binary, stack):
+def sniff_traffic():
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        listener.settimeout(5)
+        wire = tls_records(SNI)
+        errors = []
+        # Adjacent local ports exercise both affinity choices in the SDK's
+        # two-worker engine. Only domain routing can reach this echo peer.
+        for sport in (45000, 45001):
+            echo = threading.Thread(target=tcp_echo, args=(listener, errors), daemon=True)
+            echo.start()
+            # Both stacks run in one namespace: the previous stack's close
+            # leaves these fixed ports in TIME_WAIT.
+            with socket.socket() as client:
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                client.settimeout(5)
+                client.bind((LOCAL.split('/')[0], sport))
+                client.connect((SNI_TARGET, listener.getsockname()[1]))
+                client.sendall(wire[:11])
+                client.sendall(wire[11:])
+                assert read_exact(client, len(wire)) == wire
+                client.shutdown(socket.SHUT_WR)
+                assert client.recv(1) == b''
+            echo.join(5)
+            assert not echo.is_alive() and not errors, errors
+
+
+def run(binary, stack, sniff):
     fd = open_tun()
     try:
         h = Harness(binary, (str(fd), 'ip'), (fd,))
@@ -95,19 +125,26 @@ def run(binary, stack):
     try:
         config = profile(stack).replace(b'198.19.0.1/16', LOCAL.encode()).replace(b'127.0.0.1/8', LOCAL.encode())
         config = config.replace(DNS.encode(), REACHABLE_DNS.encode())
+        if sniff:
+            config = config.replace(b'mtu=1500,', b'mtu=1500, sniff=true, sniff-tls-ports=*, sniff-override-destination=true,')
+            config = config.replace(b'[Host]\n', f'[Host]\n{SNI}=127.0.0.1\n'.encode())
+            config = config.replace(b'FINAL,REJECT', f'DOMAIN,{SNI},DIRECT\nFINAL,REJECT'.encode())
         h.command('N', config)
         metadata(h)
         traffic()
+        if sniff:
+            sniff_traffic()
         h.stop()
     except BaseException:
         h.process.kill()
         h.process.wait()
         print(h.process.stderr.read().decode(), file=sys.stderr)
         raise
-    print(f'{stack}: Linux TUN fd, TCP/UDP DNS hijack, Fake-IP and real TCP/UDP echo passed', flush=True)
+    suffix = ', numeric TCP with TLS SNI routing' if sniff else ''
+    print(f'{stack}: two-worker Linux TUN fd, TCP/UDP DNS hijack, Fake-IP and real TCP/UDP echo{suffix} passed', flush=True)
 
 
-def main(binary):
+def main(binary, sniff='1'):
     if (sys.platform != 'linux' or os.getenv('SOLARIS_TEST_REAL_TUN') != '1' or
             os.geteuid() != 0 or not Path('/dev/net/tun').is_char_device()):
         print('SKIP real TUN: opt-in SOLARIS_TEST_REAL_TUN=1 requires Linux root and /dev/net/tun')
@@ -115,11 +152,12 @@ def main(binary):
     # Always create the network namespace from this entry point; never accept
     # an internal flag that could apply interface settings in the caller's ns.
     script = ('import sys; from linux_real import ip, run; '
-              'ip("link", "set", "lo", "up"); run(sys.argv[1], "lwip"); run(sys.argv[1], "system")')
+              'ip("link", "set", "lo", "up"); run(sys.argv[1], "lwip", sys.argv[2] == "1"); '
+              'run(sys.argv[1], "system", sys.argv[2] == "1")')
     directory = str(Path(__file__).resolve().parent)
-    return subprocess.run(['unshare', '--net', '--', sys.executable, '-c', script, str(Path(binary).resolve())],
+    return subprocess.run(['unshare', '--net', '--', sys.executable, '-c', script, str(Path(binary).resolve()), sniff],
                           cwd=directory, check=False).returncode
 
 
 if __name__ == '__main__':
-    sys.exit(main(sys.argv[1]))
+    sys.exit(main(*sys.argv[1:]))

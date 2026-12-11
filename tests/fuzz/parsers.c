@@ -10,6 +10,7 @@
 #include "observe/probe/http_codec.h"
 #include "contracts/module/module.h"
 #include "contracts/policy/route.h"
+#include "contracts/policy/sniff.h"
 #if SOLARIS_HAS_TLS
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -368,7 +369,7 @@ static void rule_fuzz(solaris_budget_t *budget, const uint8_t *data, size_t size
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     if (size < 3u || size > 196608u) return 0;
-    unsigned int parser = data[0] % 24u, mode = data[1]; fuzz_environment_t environment = {.failure = data[2] & 63u, .random = 1u};
+    unsigned int parser = data[0] % 25u, mode = data[1]; fuzz_environment_t environment = {.failure = data[2] & 63u, .random = 1u};
     data += 3u; size -= 3u;
     solaris_runtime_services_t services; solaris_runtime_services_init(&services); services.context = &environment; services.allocate = allocate;
     solaris_budget_t *budget = NULL; if (solaris_budget_create(8u * 1024u * 1024u, &services, &budget) != SOLARIS_OK) return 0;
@@ -439,6 +440,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     case 15: { uint16_t status; (void)solaris_http_probe_response(data, size, &status); break; }
     case 16: config_fuzz(budget, data, size, mode); break;
     case 23: rule_fuzz(budget, data, size, mode); break;
+    case 24:
+        for (size_t i = 0; solaris_sniff_module_at(i); ++i) {
+            const solaris_sniff_module_t *module = solaris_sniff_module_at(i);
+            char domain[256];
+            if (module->network == SOLARIS_NETWORK_TCP && size > mode)
+                (void)module->parse(data, mode, budget, domain);
+            if (size <= SOLARIS_SNIFF_PREFIX_MAX) (void)module->parse(data, size, budget, domain);
+        }
+        break;
 #if SOLARIS_HAS_SOCKS5
     case 17: socks5_fuzz(budget, data, size, mode); break;
     case 18: {

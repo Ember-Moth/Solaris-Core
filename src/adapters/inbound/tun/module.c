@@ -1,10 +1,12 @@
 #include "contracts/inbound/tun.h"
 #include "api/common/error.h"
+#include "contracts/policy/sniff.h"
 #include "solaris_builtin_modules.h"
 #include <string.h>
 
 typedef struct tun_config {
     solaris_tun_options_t options;
+    solaris_sniff_config_t *sniff;
     uint8_t prefix[2];
     solaris_address_t dns[SOLARIS_TUN_DNS_MAX_TARGETS];
 } tun_config_t;
@@ -161,7 +163,7 @@ static solaris_status_t compile(const solaris_config_view_t *view, const solaris
     static const char *const fields[] = {"stack", "inet4", "inet6", "peer4", "peer6", "dns-hijack", "mtu",
         "tcp-flow-limit", "udp-association-limit", "udp-mapping-limit", "pending-byte-limit", "pending-packet-limit",
         "idle-timeout-ms", "open-timeout-ms"};
-    solaris_status_t rc = solaris_config_check_fields(view, fields, sizeof(fields) / sizeof(*fields), diag);
+    solaris_status_t rc = solaris_sniff_check_fields(view, fields, sizeof(fields) / sizeof(*fields), diag);
     if (rc != SOLARIS_OK) return rc;
     tun_config_t config = {0};
     solaris_tun_options_init(&config.options);
@@ -202,6 +204,9 @@ static solaris_status_t compile(const solaris_config_view_t *view, const solaris
     tun_config_t *owned = solaris_memory_allocate(budget, sizeof(*owned));
     if (!owned) return SOLARIS_ENOMEM;
     *owned = config;
+    rc = solaris_sniff_compile(view, budget, &owned->sniff, diag);
+    if (rc != SOLARIS_OK) { solaris_memory_free(owned); return rc; }
+    info->sniff = owned->sniff;
     info->udp_relay = 1;
     info->source_equal = source_equal;
     *out = owned;
@@ -270,6 +275,8 @@ static solaris_status_t create(const void *config, const solaris_inbound_service
     solaris_tun_options_t options = definition->options;
     options.owner = services->owner;
     options.parent = services->scope;
+    options.workers = services->workers;
+    options.worker_count = services->worker_count;
     options.context = module;
     options.active = active;
     options.capture = capture;
@@ -296,6 +303,14 @@ static solaris_status_t create(const void *config, const solaris_inbound_service
     return rc;
 }
 
+static void free_config(void *context)
+{
+    tun_config_t *config = context;
+    if (!config) return;
+    solaris_sniff_free(config->sniff);
+    solaris_memory_free(config);
+}
+
 const solaris_inbound_module_t solaris_inbound_tun = {
-    "tun", 0, 0, compile, solaris_memory_free, create
+    "tun", 0, 0, compile, free_config, create
 };

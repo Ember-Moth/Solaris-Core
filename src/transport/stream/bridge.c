@@ -26,7 +26,7 @@ typedef struct bridge_endpoint {
     size_t head, count, bytes, pumps, credit_bytes, credit_requests;
     uint64_t generation;
     unsigned int side;
-    int attached, opened, reading, shutdown, wanted, scheduled, close_seen, finalizing;
+    int attached, opened, reading, shutdown, wanted, scheduled, close_seen, finalizing, drained;
 } bridge_endpoint_t;
 struct solaris_stream_bridge {
     atomic_size_t references, external;
@@ -276,6 +276,29 @@ static solaris_status_t snapshot(void *state, solaris_io_snapshot_t *out)
 { *out = ((bridge_endpoint_t *)state)->stats; return SOLARIS_OK; }
 static const solaris_stream_ops_t operations = {write_stream, shutdown_stream, reading, close_stream, snapshot, NULL};
 
+int solaris_stream_bridge_want_writable(solaris_stream_t *stream)
+{
+    assert(stream->ops == &operations && solaris_executor_is_owner(stream->owner));
+    bridge_endpoint_t *endpoint = stream->state;
+    solaris_stream_bridge_t *bridge = endpoint->bridge;
+    uv_mutex_lock(&bridge->mutex);
+    int ready = has_credit_locked(endpoint, bridge->options.max_chunk_size);
+    if (!ready) endpoint->wanted = 1;
+    uv_mutex_unlock(&bridge->mutex);
+    return ready;
+}
+
+void solaris_stream_bridge_drained(solaris_stream_t *stream)
+{
+    assert(stream->ops == &operations && solaris_executor_is_owner(stream->owner));
+    bridge_endpoint_t *endpoint = stream->state;
+    solaris_stream_bridge_t *bridge = endpoint->bridge;
+    uv_mutex_lock(&bridge->mutex);
+    endpoint->drained = 1;
+    if (bridge->endpoints[endpoint->side ^ 1u].drained) abort_locked(bridge, SOLARIS_OK);
+    uv_mutex_unlock(&bridge->mutex);
+}
+
 solaris_status_t solaris_stream_bridge_create(const solaris_stream_bridge_options_t *options,
                                              solaris_stream_bridge_t **out)
 {
@@ -332,6 +355,7 @@ solaris_status_t solaris_stream_bridge_attach(solaris_stream_bridge_t *bridge, u
         rc = solaris_scope_init(&endpoint->scope, owner, cancelled, closed, endpoint);
         if (rc == SOLARIS_OK) {
             endpoint->stream = (solaris_stream_t){&operations, endpoint, owner};
+            endpoint->stats.max_message_bytes = bridge->options.max_chunk_size;
             endpoint->generation = solaris_executor_generation(owner);
             endpoint->callbacks = *callbacks; endpoint->context = context; endpoint->attached = 1;
             solaris_scope_retain(&endpoint->scope);

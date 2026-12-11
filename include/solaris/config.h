@@ -101,6 +101,20 @@ typedef struct solaris_config_packet_source {
     solaris_status_t (*emit)(void *context, const uint8_t *packet, size_t length);
 } solaris_config_packet_source_t;
 
+typedef struct solaris_fakeip_checkpoint solaris_fakeip_checkpoint_t;
+#define SOLARIS_FAKEIP_CHECKPOINT_MAX_BYTES (128u + 65536u * 288u)
+typedef struct solaris_fakeip_checkpoint_manifest {
+    uint64_t pool_epoch, seal_id, latest_seal_id;
+    uint32_t clean;
+} solaris_fakeip_checkpoint_manifest_t;
+typedef struct solaris_fakeip_checkpoint_input {
+    const void *bytes;
+    size_t length;
+    /* From independent, latest committed clean host metadata, not the bytes.
+     * An old valid blob and its old manifest cannot prove freshness. */
+    solaris_fakeip_checkpoint_manifest_t manifest;
+} solaris_fakeip_checkpoint_input_t;
+
 typedef struct solaris_config_prepare_options {
     /* Copied before acceptance, bounded to 256 KiB. No implicit system trust. */
     const void *trust_pem;
@@ -112,13 +126,16 @@ typedef struct solaris_config_prepare_options {
     /* Host attestations (SOLARIS_FAKEIP_HOST_*), consulted only when this
      * configuration enables Fake-IP and the engine pool must (re)start. */
     uint32_t fakeip_flags;
+    /* Optional cold-start import, copied before acceptance. Only a new,
+     * not-yet-published pool accepts an import. Mutually exclusive with FRESH. */
+    const solaris_fakeip_checkpoint_input_t *fakeip_checkpoint;
     /* Optional replacement network view, retained on acceptance. NULL uses
      * the active configuration's view, or the host's initial view if inactive. */
     solaris_network_snapshot_t *network;
 } solaris_config_prepare_options_t;
 /* DIRTY: the host durably recorded a dirty marker before running. FRESH: the
  * host confirms no client may still use a previous mapping of this numeric
- * range; required for the first start of the engine's pool. */
+ * range; required for the first start unless importing a clean checkpoint. */
 enum { SOLARIS_FAKEIP_HOST_DIRTY_RECORDED = 1, SOLARIS_FAKEIP_HOST_FRESH_POOL = 2 };
 /* COMMITTED records a historical successful application, not current active
  * state. It remains readable after stop/destroy; query the engine for activity. */
@@ -143,6 +160,21 @@ typedef void (*solaris_config_prepare_callback_t)(void *context, solaris_status_
     solaris_prepared_config_t *prepared, const solaris_error_t *error);
 typedef void (*solaris_config_commit_callback_t)(void *context, solaris_status_t status,
     uint64_t applied_revision, const solaris_error_t *error);
+/* The typed result precedes SOLARIS_OPERATION_FAKEIP_EXPORT. Success transfers
+ * one owned immutable checkpoint; failure gives NULL and a borrowed error. */
+typedef void (*solaris_fakeip_export_callback_t)(void *context, solaris_status_t status,
+    solaris_fakeip_checkpoint_t *checkpoint, const solaris_error_t *error);
+/* Queued on the control owner. Must execute after successful engine stop and
+ * before restart; EBUSY if running, ECLOSED if no committed pool. seal_id must
+ * exceed the last imported/exported ID. Core never writes storage. */
+SOLARIS_API solaris_status_t solaris_engine_export_fakeip_checkpoint(solaris_engine_t *engine, uint64_t seal_id,
+    solaris_fakeip_export_callback_t callback, void *context, uint64_t *operation_id, solaris_error_t *error);
+/* Borrowed bytes, valid until checkpoint release, even after engine destroy.
+ * The manifest output describes this seal, not whether the host persisted it. */
+SOLARIS_API const void *solaris_fakeip_checkpoint_bytes(const solaris_fakeip_checkpoint_t *checkpoint,
+    size_t *length, solaris_fakeip_checkpoint_manifest_t *manifest);
+SOLARIS_API void solaris_fakeip_checkpoint_release(solaris_fakeip_checkpoint_t *checkpoint);
+
 SOLARIS_API void solaris_config_prepare_options_init(solaris_config_prepare_options_t *options);
 /* Thread-safe asynchronous prepare; requires a running runtime. The image
  * and optional network snapshot are retained on acceptance; options, PEM and

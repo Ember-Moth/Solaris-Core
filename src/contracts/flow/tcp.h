@@ -19,6 +19,7 @@ typedef struct solaris_tcp_relay_options {
      * routing; close cancels the job and discards any delayed result. */
     const solaris_route_options_t *route;
     solaris_tracker_t *tracker; /* Optional for routed admission. */
+    int bridged; /* Inbound is one side of a stream bridge. */
 } solaris_tcp_relay_options_t;
 /* Owner-only. On success consumes/clears plan and installs the callbacks for
  * an accepted, initially paused inbound stream. That stream must then deliver
@@ -28,5 +29,9 @@ typedef struct solaris_tcp_relay_options {
 solaris_status_t solaris_tcp_relay_prepare(const solaris_tcp_relay_options_t *options,
     solaris_dial_plan_t *plan, solaris_stream_callbacks_t *callbacks, void **context,
     solaris_tcp_relay_t **out);
+/* Same-owner splice: side 0 is a real paused stream, side 1 is the bridge.
+ * If either attachment fails, deliver its on_close instead of on_open. */
+solaris_status_t solaris_tcp_relay_prepare_splice(const solaris_tcp_relay_options_t *options,
+    solaris_stream_callbacks_t callbacks[2], void *contexts[2], solaris_tcp_relay_t **out);
 void solaris_tcp_relay_close(solaris_tcp_relay_t *relay);
 #endif

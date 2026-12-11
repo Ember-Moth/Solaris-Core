@@ -63,12 +63,6 @@ typedef enum solaris_dns_runtime_state {
     DNS_RUNTIME_CLOSING
 } solaris_dns_runtime_state_t;
 
-typedef enum solaris_fakeip_state {
-    FAKEIP_IDLE = 0,
-    FAKEIP_RUNNING = 1,
-    FAKEIP_STOPPED = 2
-} solaris_fakeip_state_t;
-
 struct solaris_prepared_config {
     atomic_size_t references, external;
     atomic_uint state;
@@ -129,8 +123,8 @@ struct solaris_config_bundle {
     size_t owner_count, binding_count, group_count, source_rebuild_count;
     uint64_t base_revision, revision, runtime_generation;
     solaris_bundle_state_t state;
-    int dns_pending;
-    uint32_t fakeip_flags;
+    int dns_pending, fakeip_enable;
+    atomic_uintptr_t fakeip_candidate; /* Private worker 0 store until commit transfers ownership. */
     solaris_config_request_t *request;
     solaris_prepared_config_t *prepared;
 };
@@ -147,6 +141,8 @@ struct solaris_config_request {
     void *trust;
     size_t trust_length;
     uint32_t fakeip_flags;
+    solaris_buffer_t *fakeip_checkpoint;
+    solaris_fakeip_checkpoint_manifest_t fakeip_manifest;
     uv_work_t work;
     int work_active, cancelled;
     solaris_operation_t kind;
@@ -225,9 +221,9 @@ struct solaris_config_manager {
     /* Engine-lifetime Fake-IP pool owned by worker 0. The CIDRs below are
      * written once before fakeip_published and are immutable afterwards. */
     solaris_executor_t *fakeip_owner;
-    solaris_fakeip_store_t *fakeip_store; /* fakeip_owner only */
-    solaris_fakeip_state_t fakeip_state;  /* fakeip_owner only */
-    atomic_int fakeip_published;
+    solaris_fakeip_store_t *fakeip_store; /* Immutable pointer after publication. */
+    int fakeip_running; /* Owner only; control may read pool after quiescence. */
+    atomic_int fakeip_published, fakeip_authorized;
     uint32_t fakeip_prefix[2];
     solaris_address_t fakeip_network[2];
 };
@@ -296,8 +292,10 @@ void solaris_config_dns_egress_bind(solaris_config_bundle_t *bundle);
 int solaris_config_dns_egress_detach(solaris_config_bundle_t *bundle);
 
 /* Engine-lifetime Fake-IP pool (fakeip.c) */
-solaris_status_t solaris_config_fakeip_activate(solaris_config_bundle_t *bundle, solaris_executor_t *owner,
-                                                solaris_error_t *error);
+solaris_status_t solaris_config_fakeip_prepare(solaris_config_bundle_t *bundle, solaris_executor_t *owner,
+                                               solaris_error_t *error);
+void solaris_config_fakeip_publish(solaris_config_bundle_t *bundle);
+void solaris_config_fakeip_discard(solaris_config_bundle_t *bundle);
 void solaris_config_fakeip_stop_owner(solaris_config_manager_t *manager, solaris_executor_t *owner);
 void solaris_config_fakeip_destroy(solaris_config_manager_t *manager);
 void solaris_config_fakeip_wire_dns(solaris_config_manager_t *manager, const solaris_config_dns_t *config,

@@ -25,7 +25,7 @@ Solaris Conf v1 与 M3 基础组件已合入 main。M3-01 当前验证安装宿�
 | CFG-05 出站字段归属模块 | 已实现并完成本机验收，记录见 2.1 之后的 CFG-05 小节 | 模块 compile 成为 `[Proxy]` 字段唯一来源并只在离线编译运行一次；prepare 只建一个共享 TLS 信任对象 |
 | CFG-06 模块化索引路由与 RULE-SET | 已实现并完成本机验收，记录见 2.1 之后的 CFG-06 小节 | 5 成员规则模块描述符 + 核心合并索引（域名哈希表、目的/源前缀 trie、剪枝 residual）+ 5 个可裁剪规则模块 + 宿主命名资源 `RULE-SET` |
 | CFG-07 入站模块化 | 已实现，验收记录见 CFG-07 小节 | `[Listener]` 静态模块登记、窄编译与实例契约、通用监听绑定、SDK 类型字符串 |
-| M3 | DNS/Fake-IP/bridge/platform 基础已合入；域名策略、DNS 出口与依赖环、DoT、DoH（h2）、Fake-IP 答复与代理入站恢复已经安装宿主验证 | 原生配置与本批宿主验收见 6.11；Fake-IP 公开检查点、DoH HTTP/1.1、strict TUN、DNS 劫持与平台验收仍在后续工作包 |
+| M3 | 双栈 TUN 接入、TCP/UDP DNS 劫持、跨 owner 与嗅探、Fake-IP 恢复/封装隔离/SDK 检查点均已接线；两种栈的第一阶段数据面已有 Linux VM 证据 | 原生配置与宿主验收见 6.11；第二阶段真实 TUN SNI、strict TUN 与各平台验收仍待验证 |
 | M4–M6 | M4-02 策略组与主动健康检查、M5-02 严格 ShadowTLS v3 子项已实现；其余按需求排期 | 策略/资源管理、协议/平台、性能；不以补齐第三方功能清单为目标 |
 | 新 SDK/生命周期/安装消费验收 | macOS arm64 原生配置验收通过 | 本次共享 99 项、静态安装/配置 6 项、裁剪 47 项、相关 ASan/UBSan 21 项；更早记录保留在对应阶段 |
 | 远端 CI | `f359e71` 起 Ubuntu 共享/静态 SDK、三种裁剪与 parser fuzz 通过；Windows MSVC 与 Linux ASan/TSan 的剩余失败随后修复 | CFG-05/06 与 DNS 合入后首轮远端矩阵暴露的 GCC/MSVC 诊断、Release 断言参数与 TCP 关闭原因丢失均已修复，后续以 [Actions](https://github.com/Ember-Moth/Solaris-Core/actions) 最新运行为准；本机验证只用 clang 与 MinGW GCC，MSVC 只能由 CI 确认 |
@@ -772,7 +772,7 @@ M3 的交付目标是：仅使用安装后的 C SDK 与薄平台绑定，以 Sol
 | 加密 DNS | DoT、DoH HTTP/2，显式允许的 HTTP/1.1 兼容；fallback 和宿主系统 DNS 更新 | DoQ/HTTP3 继续 M6；不自动降级为明文或任意公网 DNS |
 | Fake-IP | 双栈地址池、排除、租约、DNS TTL 保留、TCP/UDP 恢复、歧义隔离、完整停止检查点 | M3 提供状态导入/导出与宿主示例；自动 profile 磁盘管理和崩溃恢复策略继续 M4 |
 | TUN | 复用已有 IP codec、lwIP/system、FD/packet/device backend，接入异步路由、跨 owner bridge、DNS 劫持与观测 | lwIP 仍为单个 stack owner；不增加 gVisor/mixed 栈，不宣称输入分片重组、完整 ICMP/PMTU 或线性多核加速 |
-| Sniff | 有界 HTTP/1 Host、TLS ClientHello SNI；Fake-IP 恢复与 sniff 结果分开 | QUIC/ECH 内层域名、任意应用协议识别及 UDP QUIC sniff 延后；不能通过解密猜测域名 |
+| Sniff | 有界 HTTP/1 Host、TLS ClientHello SNI、QUIC v1/v2 client Initial 的可见 SNI；Fake-IP 恢复与 sniff 结果分开 | QUIC 仅用公开 Initial 密钥重组首个 UDP 数据报内的 CRYPTO，不猜测会话密钥；不识别 ECH 内层域名及任意应用协议 |
 | SDK/平台 | typed DNS/platform/tunnel API，Android FD/protect/JNI/AAR，Apple packet flow/module map/Swift/XCFramework，最小 VPN 宿主 | 权限、路由、系统 DNS、签名和 UI 属于宿主；Windows/Linux/OpenHarmony 完整 VPN 集成继续 M5 |
 | 验收 | 原生配置/类型模型一致性、公开安装宿主、故障/取消/重载、两 owner、设备与产物分层记录 | 本地 raw packet/模拟器/签名或链接不能替代实际 VPN 路由与真机结果 |
 
@@ -932,8 +932,8 @@ reply retain/release 不再直接跨线程操作 TUN scope；两 owner 同时 st
 **DNS 劫持。** 只截获配置明确指定的 UDP/TCP DNS 目标，进入 engine DNS 服务；TCP 53 同样支持 framing、取消和关闭。
 DNS 服务自身的 upstream socket 标明内部用途，不能再次被 TUN 劫持形成环。Fake-IP 未知/过期地址不能成为可直接发送到公网的目标；合成答案不得继承真实上游的 AD/签名有效声明。
 
-**sniff。** Fake-IP/显式域名、sniff 域名和原始数字目标分别保留；先按排除/force/override 规则确定是否采用 sniff，再固定 route。
-HTTP Host/TLS SNI 支持分段、记录跨包、截断和预算失败；读到的 prefix 必须原样有序交给出站，不能丢失或重复发送。
+**sniff。** Fake-IP/显式域名、sniff 域名和原始数字目标分别保留；先按端口/排除/override 规则确定是否采用 sniff，再固定 route。
+HTTP Host/TLS SNI 支持分段、记录跨包、截断和预算失败；QUIC v1/v2 支持首数据报内多个 Initial 的 CRYPTO 重组。读到的 prefix 必须原样有序交给出站，不能丢失或重复发送。
 没有可用域名、超时或加密不可见时按声明策略使用原目标/已有 lease，不无限等待；关联已固定 plan 后不因后包 sniff 重选出站。
 
 保持现有输入分片拒绝、IPv6 checksum、UDP 空包、回复 MTU 分片与部分输出失败不重放等规则。
@@ -1004,7 +1004,7 @@ Android/Apple 最小宿主只服务内核与生命周期验收，不加入订阅
 | M3-01 DNS 基础 | a. wire codec/fuzz；b. UDP/TCP transport；c. hosts/cache/coalescing；d. policy/独立 server/bootstrap 解析；e. 本地 DNS 服务 | `src/codec/dns/`、`src/dns/`；依赖 00 与统一 socket policy | 真正 DNS 结果而非 getaddrinfo 假 TTL；普通/严格模式与全部解析角色贯通 |
 | M3-02 加密 DNS 与网络 | a. TLS ALPN/nghttp2 codec；b. DoT/DoH；c. fallback；d. system snapshot/网络失效/依赖环 | DNS/transport/platform 接口；依赖 00/01，网络事件与 06 共用 | 身份验证、错误响应、请求隔离、取消/GOAWAY、无明文退化、无解析回环 |
 | M3-03 Fake-IP/DNAT | a. pool/lease；b. DNS 应答与排除；c. TCP/UDP 元数据与歧义 lane；d. sealed checkpoint | `src/dns/fakeip/`、flow/mapping；依赖 00/01，接线依赖 04 | 活动地址不误复用，所有声明 datagram 封装的回复归属正确，停止/重启边界可复现 |
-| M3-04 TUN 与 sniff | a. 有界 stream/packet bridge；b. stable attachment/异步 admission；c. DNS hijack；d. HTTP/TLS sniff；e. 双 worker/观测 | `src/flow/`、TUN/stack、`src/policy/`；a 可与 DNS/pool 并行 | stack owner≠flow owner 实测；M2 固定 plan、半关闭、背压和最后关闭屏障保持成立 |
+| M3-04 TUN 与 sniff | a. 有界 stream/packet bridge；b. stable attachment/异步 admission；c. DNS hijack；d. HTTP/TLS/QUIC sniff；e. 双 worker/观测 | `src/flow/`、TUN/stack、`src/policy/`；a 可与 DNS/pool 并行 | stack owner≠flow owner 实测；M2 固定 plan、半关闭、背压和最后关闭屏障保持成立 |
 | M3-05 SDK/平台 | a. platform/tunnel/DNS facade；b. Android/Apple 薄桥；c. 可搬迁产物与最小宿主 | `include/solaris/`、`src/api/`、平台/绑定/构建脚本；依赖 00、04，平台运行依赖 01–03/06 | 安装包独立消费；FD/token/packet 生命周期正确；各声明平台有单独设备证据 |
 | M3-06 更新与恢复 | a. host plan/READY/CAS；b. 网络 revision；c. stop/drain；d. 后台/断网/重建补偿 | runtime/config 与平台宿主；依赖 00/04/05，复用 M2 operation/publication | 失败旧状态不伪成功、发布后取消不伪未应用、无旧回调复活新代、资源回收可核对 |
 | M3-07 完整验收 | a. 原生配置与独立对端；b. 安装 raw-packet 宿主；c. 故障矩阵；d. 移动设备/产物记录 | 测试骨架可提前；最终依赖 01–06 | 下列适用验收 ID 完成，兼容/SDK/TUN/运行时文档与代码一致 |
@@ -1061,7 +1061,7 @@ DNS 测试 worker 不另建一套 operation 表，Fake-IP 不自行重建 TUN，
 | M3-T01 | 真实TUN TCP/UDP接入M2异步route；首包/握手/DNS跨commit仍用已捕获view；取消无迟到open |
 | M3-T02 | stack owner≠flow owner、双向顺序/半关闭/背压、A/B/A固定owner、满队列/双owner同时stop、双边ACK、旧generation丢弃 |
 | M3-T03 | UDP与TCP DNS劫持、上游防环、IPv4/IPv6/空包/MTU/输入分片拒绝、单包/批量accepted前缀和逻辑/物理计数 |
-| M3-T04 | HTTP/TLS分段sniff、prefix原样转发、超时/上限/排除/override、Fake-IP域名与sniff冲突、已固定UDP不重选 |
+| M3-T04 | HTTP/TLS 分段 sniff、QUIC v1/v2 RFC 向量及跨 Initial 重组、prefix 原样转发、超时/上限/排除/override、Fake-IP 优先、已固定 UDP 不重选 |
 | M3-L01 | 四阶段候选/变更分类、HOST_READY后system资源失败、READY stale/取消、A迟到补偿而B/stop已接管、core成功packet失败、回滚结果与applied revision |
 | M3-L02 | 网络/DNS代际交错、旧reply不得入新cache/触发open、存活DNS连接池换网络、FD protect迟到/复用、连接保留/关闭结果、数据报不重放 |
 | M3-L03 | producer停止、accepted输入/输出/取消/ACK排空、flush覆盖边界、destroy等待所有代际、回调内操作、重复启停及预算归零 |
@@ -1100,8 +1100,7 @@ Fake-IP 答复与恢复（M3-03a–c）已接入原生 `mode=fake-ip`、`fake-ip
 共享 lane 的出站上，与已翻译映射端点冲突的映射在首次发送前改用独立 lane；池内未映射地址以 EACCESS 拒绝。reload 不回收映射，stop 只关闭分配，同一 engine 重启后继续使用原池。
 验收入口：`config_dns_fakeip_contract`（安装宿主样式的 C host：池答复/TTL/AA-AD、filter/Host/其他类型、无声明拒绝、SOCKS5 TCP 恢复与保活、UDP 三映射同一真实端点的来源恢复与隔离、fail-closed、reload 关闭 Fake-IP 后旧映射仍可恢复、范围变更拒绝、stop/start 不重分配）、
 `route_contract`（恢复阶段、租约转移/释放、取消与未知地址）、`config_dns_contract`（字段、CIDR、重叠与逐点分配失败）、`fakeip_pool_contract`（组件）。
-M3-F04 的公开检查点导入/导出尚未提供：组件 `solaris_fakeip_seal/import` 及其失败样本已有契约测试，但宿主无法通过 SDK 取得或安装 sealed checkpoint，因此 M3-F04 仍未完成。
-M3-F02 只在 Direct 等共享 lane 出站上证明了发送前隔离；native SS、UoT、XUDP 等封装下的同端点歧义尚未分别验证。
+M3-F04 的公开检查点及 M3-F02 的其他封装证据见下方 TUN 第二阶段记录。
 
 DoT（M3-02b 的 DoT 部分）已接入原生 `tls://` 上游：`src/dns/dot/` 提供按池键复用的客户端（流水查询、连接内唯一 ID、每查询取消/期限、未写出查询在原期限内重试一次、最多一条活动加一条排空连接、空闲关闭），
 DNS 服务按传输、端点、身份、trust 对象、出口及当前组成员、resolver/network revision 持有客户端，键变化后旧客户端在空闲时关闭，网络代际变化与停止关闭全部客户端。
@@ -1125,7 +1124,7 @@ HTTP/1.1 兼容与 fallback 的网络代际仍未实现；M3-D05 的“显式 H1
 `SOLARIS_SANITIZER=address` 的 `sdk_smoke|*_contract` 99/99；按 CI 配方构建 `solaris_parser_fuzz`、`solaris_config_fuzz`、`solaris_doh_fuzz`，配置 fuzz 60 秒 467,983 次、DoH fuzz 30 秒 3,310,313 次，无崩溃。
 验收 ID 对应：M3-D03（`dns_policy_contract`、`dns_cache_contract`、`dns_service_contract`）、
 M3-D04（`dns_policy_contract`、`config_dns_contract`、`config_dns_roles_contract`）、M3-D05（`dns_dot_contract`、`dns_doh_contract`、`config_dns_encrypted_contract`，不含 H1）、
-M3-F01/F03（`config_dns_fakeip_contract`、`route_contract`、`fakeip_pool_contract`）、M3-F02（仅 Direct 共享 lane，见上）、M3-F04（仅组件，公开检查点未提供）。
+M3-F01/F03（`config_dns_fakeip_contract`、`route_contract`、`fakeip_pool_contract`）、M3-F02（本批为 Direct 共享 lane）、M3-F04（本批为组件）；公开接口与各封装独立证据见第二阶段。
 未验证：Linux/Windows、TSan、远端 CI；DoT/DoH 的 strict TUN 保护路径（M3-D06）不在本批范围。
 
 后续 M3-01 优先项为严格网络模式下各角色的集成验收。
@@ -1136,6 +1135,13 @@ M3-F01/F03（`config_dns_fakeip_contract`、`route_contract`、`fakeip_pool_cont
 - `tun_sdk_fd_contract` 证明 SDK 接纳后原 fd 可关闭，裸 IP/Darwin framing 仍可收发。`tun_sdk_trim_contract` 验证 TUN-off 编译返回 ENOTSUP；仅裁剪 `dns` listener 不影响 TUN 劫持。
 - `tun_apple_contract` 在非 root macOS 上验证找不到 utun，创建 native utun 的部分跳过；iOS arm64 helper 通过语法编译，不代表 Extension 真机。`tun_linux_real_contract` 在本机打印 SKIP；Linux VM root 下执行 `SOLARIS_TEST_REAL_TUN=1 ctest --test-dir build -R '^tun_linux_real_contract$' -V`，需要 `/dev/net/tun`、`unshare` 和 `ip`。测试只在独立 network namespace 配置地址/路由。2026-12-10 在 Ubuntu 26.10 aarch64 VM（GCC 15.3）以 root 执行：lwIP 与 system 两种栈均通过真实 TUN FD 的 TCP/UDP DNS 劫持、Fake-IP 恢复与真实 TCP/UDP echo；同次 Linux 全量构建无警告。
 - macOS arm64 AppleClang 21：Debug 共享库、`BUILD_SHARED_LIBS=OFF`、`SOLARIS_SANITIZER=address` 的全量 `ctest --output-on-failure` 各 116/116（含上述 opt-in 跳过），Release 完整构建通过。`SOLARIS_ENABLE_TUN=OFF` 全量 106/106；独立裁剪 lwIP/system 的 SDK 用例 1/1 和 2/2。CI 的静态模块裁剪六组依次 52/52、56/56、52/52、63/63、75/75、62/62。MinGW GCC Debug Windows DLL 编译通过，未运行；该工具链的额外 Release 尝试被既有 AnyTLS 初始化分析及配置 `-Wformat-truncation`/`-Wrestrict` 告警阻断，非本机 Release 检查。
+
+**TUN 第二阶段：跨 owner 与嗅探。** TCP 读 credit、DATA/EOF、关闭 ACK 复用 `stream_bridge_contract`；`tun_sdk_lwip_contract` / `tun_sdk_system_contract` 用监听与连接快照证明 stack owner 与 flow owner 分离，验证双向 TCP/FIN、UDP A/B/A 同源固定 owner/lane、结构变更后的代际隔离与停止。`sniff_parser_contract` 证明 HTTP/TLS 分段及 QUIC v1/v2 RFC 向量、认证失败、CRYPTO 分片重组和越界；`tun_sdk_sniff_contract` / `tun_sdk_quic_sniff_contract` 证明原样转发、超时/上限/排除、override、Fake-IP 优先与 UDP 首包固定。`tun_udp_bridge_contract` 在双 worker 的两侧显式设置闸门以填满送包/回包队列，双边同时停机，验证旧回包省略 emit、ACK 排空后才析构且预算归零。新增的真实 Linux TUN SNI 用例仍待 root VM 执行。
+
+- **M3-F02：** `fakeip_ss_native_contract`、`fakeip_ss_uot_contract`、`fakeip_vless_xudp_contract`、`fakeip_anytls_uot_contract`、`fakeip_socks5_contract` 使用独立代理对端，把两个域名解析到同一真实 IP:port。真实 UDP peer 观测不同的源绑定及各自复用；验证 IPv4/IPv6 合成地址、对端报告域名的备用端口还原、映射限额耗尽 EAGAIN 且未发送。普通数值备用来源另见 `udp_association_contract`。
+- **M3-F04：** `fakeip_checkpoint_sdk_contract` 通过公开 SDK 与 DNS peer 证明 clean export/import、脏/缺失/损坏/重复/超限/旧格式/不匹配及旧检查点回滚拒绝、放弃候选、同 engine stop/start 和冷启动预留地址。时钟变化见 `fakeip_pool_contract`，宿主独立保存 manifest 与原子提交持久化的职责见 [SDK](SDK.md)。
+- **本机产物与裁剪（macOS arm64，AppleClang 21）：** Debug 共享、Debug 静态、ASan、Release 全量均为 129/129（含 opt-in 跳过）。TUN-off 116/116；分别裁剪 HTTP、TLS、QUIC 嗅探器各 128/128；TLS transport-off 92/92，无 BoringSSL 依赖。CI 的静态模块裁剪六组依次为 53/53、57/57、53/53、69/69、80/80、67/67。并行构建压力下 Release 的 `anytls_interop_contract` 曾超出对端启动期限，QUIC-off 的 `proxy_inbound_contract` 曾未收到预期 431；分别重跑全量通过。
+- **Sanitizer 与设备边界：** TSan 的 bridge、relay、TUN 栈/SDK、嗅探、Fake-IP 池/各封装/检查点及 route 共 20 项通过，无报告；未用这组子集代替全量互通。ASan/UBSan parser fuzz 以新增嗅探种子运行 16,468 次，无崩溃。本批未验证 MSVC、Windows 真机及移动 Extension/驱动；Linux root 设备的第一阶段记录不外推到新增 SNI 用例。
 
 ## 7. M4：按需策略与资源管理
 

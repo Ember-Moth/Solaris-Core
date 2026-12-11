@@ -22,6 +22,7 @@ static void association_closed(void *context, const solaris_udp_key_t *key, cons
     solaris_proxy_inbound_t *in = context;
     (void)status;
     proxy_connection_t *c = find_connection(in, key);
+    in->stats.udp_dropped += snapshot->reply_dropped;
     if (c && c->association_id == snapshot->id) {
         c->associated = 0;
         c->association_id = 0;
@@ -61,7 +62,8 @@ static void sent(void *context, solaris_status_t status)
     solaris_scope_release(&c->scope);
 }
 static solaris_status_t reply(void *context, uint64_t generation, const solaris_udp_key_t *key,
-                              const solaris_address_t *peer, const solaris_buffer_t *payload)
+                              const solaris_address_t *peer, const solaris_buffer_t *payload,
+                              solaris_io_done_fn done, void *user)
 {
     proxy_connection_t *c = context;
     (void)key;
@@ -85,11 +87,8 @@ static solaris_status_t reply(void *context, uint64_t generation, const solaris_
     memcpy(p + n, solaris_buffer_data(payload), length);
     (void)solaris_buffer_set_length(packet, n + length);
     solaris_slice_t slice = {packet, 0, n + length};
-    rc = solaris_datagram_send(c->datagram, &c->udp_peer, &slice, sent, c);
-    if (rc == SOLARIS_OK) {
-        solaris_scope_retain(&c->scope);
-        c->activity_ns = solaris_executor_now_ns(c->scope.owner);
-    }
+    rc = solaris_datagram_send(c->datagram, &c->udp_peer, &slice, done, user);
+    if (rc == SOLARIS_OK) c->activity_ns = solaris_executor_now_ns(c->scope.owner);
     solaris_buffer_release(packet);
     return rc;
 }

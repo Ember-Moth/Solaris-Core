@@ -87,6 +87,11 @@ DNS upstream 传输（udp/tcp/tls/https）与 outbound 一样以清单描述符�
 - 核心根据 `transports` 管理物理 TCP、UDP 或同端口 TCP+UDP 的 slot、owner、绑定覆盖、通配冲突、端口复用及失败回滚。`create` 在 owner 上接收窄 services（scope、路由、认证、观测与 resolver 等），不接收 manager，也不创建这些物理监听 socket。
 - 实例 ops 仅处理已接纳 stream、datagram、`retire` 和 `close`。核心从当前 publication 捕获 admission lease（UDP 同时保活物理回复端点）；模块可保留 lease 供旧流排空。`retire` 禁止新接纳、保留已有工作，`close` 取消并排空，owner scope 是最终析构屏障。
 - `transports = 0` 的入站（如 TUN）持有独立的 owner scope，不分配 socket slot。prepare 按 listener ID 注入宿主 packet attachment；模块从当前 publication 捕获不可变的 admission，和 socket 入站共用异步 route job。物理包源与配置代际分离，规则或控制视图变化不会替换相同的包源。DNS wire handler 接受两类入站的 TCP stream/UDP 请求，并使用其 admission 持有的 DNS binding 与 view。
+- TUN 的 stack owner 持有真实栈与 packet I/O；flow owner 按 TCP 四元组或 UDP 源端点固定，双方只经有界队列传递 owned buffer 和 admission。TCP bridge 对每个方向预留读 credit，半关闭等待两侧 DATA/FIN 排空；UDP stack owner 编码回包，流侧在 ACK 前保留 association 与租约。scope 分属各自 owner，停机通过预留完成节点交换 ACK，不跨线程 retain/release scope。
+
+### 嗅探模块契约
+
+`src/contracts/policy/sniff.h` 定义静态 `sniff_descriptor`：传输、端口字段及缺省端口、返回“不匹配/需更多/得到域名”的无 I/O parser。`sniff_stage` 统一编译 TUN 监听参数与跳过列表，按注册表、传输和端口选择 parser，不依赖具体协议名。TCP 有界 prefix 在 flow owner 的路由前读取，最终原样转交；UDP 不等待后续数据报。QUIC parser 仅用公开 Initial 密钥处理首个数据报内已认证的 CRYPTO，不进入 TLS 会话或 QUIC 出站。Fake-IP/显式名称优先，原始目标、逻辑选路、嗅探名称和拨号目标分开保存。
 
 ### 流插件模块契约
 

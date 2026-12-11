@@ -14,6 +14,9 @@ typedef struct solaris_tun_snapshot {
 typedef struct solaris_tun_options {
     solaris_executor_t *owner;
     solaris_scope_t *parent;
+    /* Optional I/O workers, copied during construction. Zero uses owner only. */
+    solaris_executor_t *const *workers;
+    size_t worker_count;
     uint32_t stack;
     uint64_t inbound_id, generation;
     solaris_address_t address4, peer4, address6, peer6;

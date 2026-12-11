@@ -1,4 +1,5 @@
 #include "contracts/flow/udp.h"
+#include "contracts/policy/sniff.h"
 #include "observe/connections/tracker.h"
 #include <assert.h>
 #include <string.h>
@@ -52,7 +53,7 @@ struct association {
     solaris_route_job_t *route_job;
     solaris_address_t first_target, first_actual, first_name;
     solaris_route_lease_t first_lease;
-    int routed, routing, route_retained, first_resolved, first_restored;
+    int routed, routing, route_retained, first_resolved, first_restored, first_synthetic;
     solaris_scope_t scope;
     solaris_deferred_t pump;
     solaris_deadline_t *idle;
@@ -213,6 +214,7 @@ static void release_route_context(association_t *entry)
     entry->route_options.retain = NULL;
     entry->route_options.release = NULL;
     entry->route_options.table = NULL;
+    entry->route_options.sniff = NULL;
     memset(&entry->route_options.dial_lookup, 0, sizeof(entry->route_options.dial_lookup));
     memset(&entry->route_options.dial_lookup_view, 0, sizeof(entry->route_options.dial_lookup_view));
     entry->route_options.synthetic = NULL;
@@ -234,7 +236,7 @@ static void destroy_entry(void *context)
     release_route_context(entry);
     if (dispatcher->options.on_close != NULL)
         dispatcher->options.on_close(dispatcher->options.context, &entry->key, &stats, entry->status);
-    entry->reply.release(entry->reply.context);
+    if (entry->reply.release) entry->reply.release(entry->reply.context);
     mapping_t *mapping = entry->mappings;
     while (mapping != NULL) {
         mapping_t *next = mapping->next;
@@ -249,7 +251,10 @@ static void destroy_entry(void *context)
     uv_mutex_lock(&dispatcher->mutex);
     assert(dispatcher->references != 0u);
     dispatcher->references--;
+    void (*drained)(void *) = dispatcher->closed && !dispatcher->references ? dispatcher->options.on_drained : NULL;
+    void *user = dispatcher->options.context;
     uv_mutex_unlock(&dispatcher->mutex);
+    if (drained) drained(user);
 }
 static void cancel_lane(lane_t *lane)
 {
@@ -405,6 +410,19 @@ static void lane_opened(void *context, solaris_datagram_t *channel, solaris_stat
     touch(entry);
     schedule(entry);
 }
+static void reply_done(void *context, solaris_status_t status)
+{
+    association_t *entry = context;
+    uv_mutex_lock(&entry->dispatcher->mutex);
+    if (status == SOLARIS_OK)
+        entry->stats.received++;
+    else
+        entry->stats.reply_dropped++;
+    uv_mutex_unlock(&entry->dispatcher->mutex);
+    if (status == SOLARIS_OK && !entry->closing)
+        touch(entry);
+    solaris_scope_release(&entry->scope);
+}
 static void lane_packet(void *context, solaris_datagram_t *channel, const solaris_address_t *peer,
                         const solaris_buffer_t *payload)
 {
@@ -426,20 +444,27 @@ static void lane_packet(void *context, solaris_datagram_t *channel, const solari
             if (!m->isolated && m->restored && m->collision_checked && solaris_address_equal(&m->actual, &canonical))
                 owner = m;
     const solaris_address_t *source = &canonical;
-    if (owner != NULL && owner->restored &&
-        (solaris_address_equal(&owner->actual, &canonical) ||
-         (owner->actual.family == SOLARIS_ADDRESS_DOMAIN && owner->actual.port == canonical.port)))
-        source = &owner->original;
-    solaris_status_t rc =
-        entry->reply.send(entry->reply.context, entry->reply.generation, &entry->key, source, payload);
-    uv_mutex_lock(&entry->dispatcher->mutex);
-    if (rc == SOLARIS_OK)
-        entry->stats.received++;
-    else
-        entry->stats.reply_dropped++;
-    uv_mutex_unlock(&entry->dispatcher->mutex);
-    if (rc == SOLARIS_OK && !entry->closing)
-        touch(entry);
+    solaris_address_t restored;
+    if (owner != NULL && owner->restored) {
+        solaris_address_t identity = canonical;
+        identity.port = owner->actual.port;
+        /* A proxy may echo the translated domain with a different origin
+         * port. Its name still identifies this mapping; preserve the port
+         * reported on the wire. A numeric alternate port stays numeric. */
+        if (owner->actual.family == SOLARIS_ADDRESS_DOMAIN && solaris_address_equal(&owner->actual, &identity)) {
+            restored = owner->original;
+            restored.port = canonical.port;
+            source = &restored;
+        } else if (solaris_address_equal(&owner->actual, &canonical) ||
+            (owner->actual.family == SOLARIS_ADDRESS_DOMAIN && canonical.family != SOLARIS_ADDRESS_DOMAIN &&
+             owner->actual.port == canonical.port)) {
+            source = &owner->original;
+        }
+    }
+    solaris_scope_retain(&entry->scope);
+    solaris_status_t rc = entry->reply.send(entry->reply.context, entry->reply.generation, &entry->key, source,
+                                           payload, reply_done, entry);
+    if (rc != SOLARIS_OK) reply_done(entry, rc);
 }
 static void lane_writable(void *context, solaris_datagram_t *channel)
 {
@@ -600,8 +625,10 @@ static solaris_status_t get_mapping(association_t *entry, const packet_t *packet
         uv_mutex_unlock(&entry->dispatcher->mutex);
         int first = solaris_address_equal(&entry->first_target, &packet->target);
         if (first && entry->first_restored) {
-            /* The route job already restored the first Fake-IP target. */
-            mapping->synthetic = mapping->restored = 1;
+            /* Keep the first target's explicit address translation, including
+             * a sniff override, while reporting the original peer on reply. */
+            mapping->restored = 1;
+            mapping->synthetic = entry->first_synthetic;
             mapping->lookup = entry->first_name;
             mapping->lease = entry->first_lease;
             memset(&entry->first_lease, 0, sizeof(entry->first_lease));
@@ -703,13 +730,16 @@ static void route_completed(void *context, solaris_status_t status, solaris_rout
                 entry->capabilities = result->effective_capabilities;
                 status = install_plan(entry);
             }
-            if (status == SOLARIS_OK && result->synthetic_valid) {
+            int override = result->metadata.domain_source == SOLARIS_DOMAIN_SNIFF &&
+                entry->route_options.sniff_override_destination;
+            if (status == SOLARIS_OK && (result->synthetic_valid || override)) {
                 entry->first_restored = 1;
+                entry->first_synthetic = (int)result->synthetic_valid;
                 entry->first_name = result->metadata.destination;
                 solaris_route_result_take_lease(result, &entry->first_lease);
             }
             if (status == SOLARIS_OK && (entry->capabilities & SOLARIS_OUTBOUND_LOCAL_RESOLUTION) &&
-                (entry->first_target.family == SOLARIS_ADDRESS_DOMAIN || result->synthetic_valid) &&
+                (entry->first_target.family == SOLARIS_ADDRESS_DOMAIN || result->synthetic_valid || override) &&
                 result->metadata.resolved_valid &&
                 (result->dial_target.family == SOLARIS_ADDRESS_IPV4 ||
                  result->dial_target.family == SOLARIS_ADDRESS_IPV6)) {
@@ -725,7 +755,7 @@ static void route_completed(void *context, solaris_status_t status, solaris_rout
     }
     solaris_scope_release(&entry->scope);
 }
-static solaris_status_t initialize_entry(association_t *entry, const solaris_address_t *target)
+static solaris_status_t initialize_entry(association_t *entry, const packet_t *first_packet)
 {
     solaris_status_t rc = solaris_scope_init(&entry->scope, entry->owner, cancel_entry, destroy_entry, entry);
     if (rc != SOLARIS_OK)
@@ -734,6 +764,11 @@ static solaris_status_t initialize_entry(association_t *entry, const solaris_add
     entry->scheduler_lease = 1;
     solaris_scope_retain(&entry->scope);
     if (entry->routed) {
+        uint32_t candidates = solaris_sniff_candidates(&entry->route_options);
+        const solaris_slice_t *payload = &first_packet->payload;
+        if (candidates && payload->length <= solaris_sniff_prefix_limit(entry->route_options.sniff))
+            (void)solaris_sniff_apply(&entry->route_options, &candidates,
+                solaris_buffer_data(payload->buffer) + payload->offset, payload->length);
         entry->route_options.done = route_completed;
         entry->route_options.user = entry;
         entry->routing = 1;
@@ -749,6 +784,7 @@ static solaris_status_t initialize_entry(association_t *entry, const solaris_add
         }
         return rc;
     }
+    const solaris_address_t *target = &first_packet->target;
     rc = entry->dispatcher->options.select(entry->dispatcher->options.context, entry->owner, &entry->key, target,
                                            &entry->plan);
     if (rc != SOLARIS_OK)
@@ -791,7 +827,7 @@ static void pump(void *context)
         close_entry(entry, SOLARIS_ECANCELLED);
     packet_t *first = queue_head(entry, 0);
     if (!entry->closing && !entry->initialized && first != NULL) {
-        solaris_status_t rc = initialize_entry(entry, &first->target);
+        solaris_status_t rc = initialize_entry(entry, first);
         if (rc != SOLARIS_OK)
             close_entry(entry, rc);
     }
@@ -974,6 +1010,17 @@ solaris_status_t solaris_udp_dispatcher_set_workers(solaris_udp_dispatcher_t *di
     uv_mutex_unlock(&dispatcher->mutex);
     return rc;
 }
+solaris_executor_t *solaris_udp_dispatcher_owner(solaris_udp_dispatcher_t *dispatcher, const solaris_udp_key_t *key)
+{
+    solaris_udp_key_t normalized;
+    if (!dispatcher || normalize_key(key, &normalized) != SOLARIS_OK) return NULL;
+    uv_mutex_lock(&dispatcher->mutex);
+    association_t *entry = find_entry(dispatcher, &normalized);
+    solaris_executor_t *owner = dispatcher->closed ? NULL : entry ? entry->owner :
+        dispatcher->workers[key_hash(&normalized) % dispatcher->options.worker_count];
+    uv_mutex_unlock(&dispatcher->mutex);
+    return owner;
+}
 static int same_reply(const solaris_udp_reply_endpoint_t *a, const solaris_udp_reply_endpoint_t *b)
 {
     return a->context == b->context && a->generation == b->generation && a->send == b->send && a->retain == b->retain &&
@@ -993,7 +1040,7 @@ static solaris_status_t submit(solaris_udp_dispatcher_t *dispatcher, const solar
     solaris_udp_key_t normalized_key;
     solaris_address_t normalized_target;
     if (dispatcher == NULL || !solaris_slice_valid(payload) || done == NULL || reply == NULL || reply->send == NULL ||
-        reply->retain == NULL || reply->release == NULL || normalize_key(key, &normalized_key) != SOLARIS_OK ||
+        ((reply->retain == NULL) != (reply->release == NULL)) || normalize_key(key, &normalized_key) != SOLARIS_OK ||
         normalize_address(target, &normalized_target, 0) != SOLARIS_OK || normalized_target.port == 0u)
         return SOLARIS_EINVAL;
     if (!routed && !dispatcher->options.select)
@@ -1004,7 +1051,7 @@ static solaris_status_t submit(solaris_udp_dispatcher_t *dispatcher, const solar
      * packet form one linearizable step before deferred routing can run. */
     if (dispatcher->options.tracker && !solaris_executor_current())
         return SOLARIS_ETHREAD;
-    reply->retain(reply->context);
+    if (reply->retain) reply->retain(reply->context);
     int transfer_reply = 0, new_entry = 0;
     packet_t *packet = NULL;
     association_t *entry = NULL;
@@ -1171,7 +1218,7 @@ done:
             solaris_memory_free(entry);
         }
     }
-    if (!transfer_reply)
+    if (!transfer_reply && reply->release)
         reply->release(reply->context);
     return rc;
 }
@@ -1203,8 +1250,8 @@ solaris_status_t solaris_udp_submit_batch(solaris_udp_dispatcher_t *dispatcher, 
         return SOLARIS_EINVAL;
     *accepted = 0u;
     solaris_udp_key_t normalized;
-    if (dispatcher == NULL || normalize_key(key, &normalized) != SOLARIS_OK || reply == NULL || reply->retain == NULL ||
-        reply->release == NULL || reply->send == NULL || (messages == NULL && count != 0u))
+    if (dispatcher == NULL || normalize_key(key, &normalized) != SOLARIS_OK || reply == NULL ||
+        ((reply->retain == NULL) != (reply->release == NULL)) || reply->send == NULL || (messages == NULL && count != 0u))
         return SOLARIS_EINVAL;
     for (size_t i = 0; i < count; ++i) {
         solaris_status_t rc = solaris_udp_submit(dispatcher, key, &messages[i].destination, &messages[i].data, reply,
@@ -1254,6 +1301,10 @@ solaris_status_t solaris_udp_dispatcher_close(solaris_udp_dispatcher_t *dispatch
     if (dispatcher == NULL)
         return SOLARIS_EINVAL;
     uv_mutex_lock(&dispatcher->mutex);
+    if (dispatcher->closed) {
+        uv_mutex_unlock(&dispatcher->mutex);
+        return SOLARIS_OK;
+    }
     dispatcher->closed = 1;
     solaris_status_t result = SOLARIS_OK;
     for (association_t *entry = dispatcher->entries; entry != NULL; entry = entry->next) {
@@ -1265,7 +1316,10 @@ solaris_status_t solaris_udp_dispatcher_close(solaris_udp_dispatcher_t *dispatch
                 result = rc;
         }
     }
+    void (*drained)(void *) = !dispatcher->references ? dispatcher->options.on_drained : NULL;
+    void *user = dispatcher->options.context;
     uv_mutex_unlock(&dispatcher->mutex);
+    if (drained) drained(user);
     return result;
 }
 solaris_status_t solaris_udp_dispatcher_destroy(solaris_udp_dispatcher_t *dispatcher)

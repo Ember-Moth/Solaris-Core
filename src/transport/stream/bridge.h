@@ -46,4 +46,11 @@ solaris_status_t solaris_stream_bridge_attach(solaris_stream_bridge_t *bridge, u
  * either endpoint cancels the pair and drains accepted open/write/shutdown,
  * both owners' acknowledgements and callbacks before final close. No callback
  * is made under the bridge lock. Raw transitions return ENOTSUP. */
+
+/* Owner-only: check for one max chunk of reserved credit, otherwise arm
+ * on_writable. No callback inline. A single producer can gate a source with it. */
+int solaris_stream_bridge_want_writable(solaris_stream_t *stream);
+/* Owner-only: the local splice has completed both half-closes and written all
+ * accepted DATA to its real stream. Close normally only after both report it. */
+void solaris_stream_bridge_drained(solaris_stream_t *stream);
 #endif

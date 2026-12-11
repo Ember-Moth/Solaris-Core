@@ -76,6 +76,7 @@ def udp_echo(h, endpoint, ip, payload=b'udp echo', sport=41000):
     assert received == payload
     endpoint.sendto(payload, peer)
     assert take_udp(h, 4, port, sport, ip) == payload
+    return peer
 
 
 def expect_rejection(h, port):
@@ -111,14 +112,19 @@ def main(binary, stack, system_enabled='0'):
         h.command('N', config)
         generation, revision, interrupted = metadata(h)
         assert not interrupted
-        h.command('p', b'invalid', expected=-11)
+        h.command('p', struct.pack('!Q', generation + 1) + b'invalid', expected=-11)
         h.command('P', udp(CLIENT, DNS, 41001, 53, QUERY))
         ip = answer(take_udp(h, 4, 53, 41001, DNS))
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as echo:
-            echo.bind(('127.0.0.1', 0))
-            echo.settimeout(5)
-            for payload in (b'', b'first fake-ip datagram'):
-                udp_echo(h, echo, ip, payload)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as echo, \
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as alternate:
+            echo.bind(('127.0.0.1', 0)); echo.settimeout(5)
+            alternate.bind(('127.0.0.1', 0)); alternate.settimeout(5)
+            # Two adjacent source ports distribute over both workers. Each
+            # source uses one fixed owner and one lane for A/B/A destinations.
+            for sport in (41000, 41007):
+                a = udp_echo(h, echo, ip, b'', sport)
+                assert udp_echo(h, alternate, ip, b'B', sport) == a
+                assert udp_echo(h, echo, ip, b'A', sport) == a
             # No DOMAIN match or real dial for an unallocated synthetic target.
             h.command('P', udp(CLIENT, '198.18.10.222', 41010, echo.getsockname()[1], b'must not escape'))
             expect_rejection(h, 41010)
@@ -150,7 +156,7 @@ def main(binary, stack, system_enabled='0'):
                     client.exchange(b'after commit on original stream')
                     udp_echo(h, echo, ip, b'old UDP plan')
                     h.command('Q')
-                    assert struct.unpack('!II', h.take('Q')) == (2, 1)
+                    assert struct.unpack('!4I', h.take('Q')) == (2, 2, 1, 1)
                     resize = profile(stack, mtu=1400)
                     h.command('S', resize)
                     staged_generation, _, staged_interruption = metadata(h, 'S')
@@ -168,10 +174,25 @@ def main(binary, stack, system_enabled='0'):
                     h.command('N', resize)
                     resized_generation, _, resized_interruption = metadata(h)
                     assert resized_generation != generation and resized_interruption == 1
+                    h.command('p', struct.pack('!Q', generation) + udp(CLIENT, DNS, 41001, 53, QUERY), expected=-11)
                     for thread in threads:
                         thread.join(5)  # No peer FIN: rebuilding interrupts both live flows.
                     assert not any(thread.is_alive() for thread in threads) and not errors, errors
                     udp_echo(h, echo, ip, b'fresh association after structural commit')
+                    # Data and orderly half-close through both owner choices.
+                    for sport in (42010, 42011):
+                        peer = threading.Thread(target=tcp_echo, args=(tcp, errors), daemon=True)
+                        peer.start()
+                        fresh = Client(h, sport=sport)
+                        fresh.destination, fresh.dport = ip, tcp.getsockname()[1]
+                        fresh.connect()
+                        payloads = [bytes([i]) * 1000 for i in range(12)]
+                        for chunk in payloads:
+                            fresh.send(0x18, chunk)
+                        fresh.send(0x11)
+                        assert fresh.receive(12000, fin=True) == b''.join(payloads)
+                        peer.join(5)
+                        assert not peer.is_alive() and not errors, errors
                     if system_enabled == '1':
                         # Binding a deliberately unconfigured system-stack address fails
                         # only at commit, after old lwIP has closed. Restore old lwIP.
@@ -191,10 +212,11 @@ def main(binary, stack, system_enabled='0'):
                     assert take_udp(h, 6, port, 41005, fake6) == payload
             else:
                 h.command('Q')
-                assert struct.unpack('!II', h.take('Q')) == (0, 1)
+                assert struct.unpack('!4I', h.take('Q')) == (0, 2, 0, 1)
                 h.command('N', profile(stack, mtu=1400))
                 new_generation, _, new_interruption = metadata(h)
                 assert new_generation != generation and new_interruption == 1
+                h.command('p', struct.pack('!Q', generation) + udp(CLIENT, DNS, 41001, 53, QUERY), expected=-11)
                 udp_echo(h, echo, ip, b'fresh system association after structural commit')
                 print('SKIP system synthetic TCP: requires a host peer reinjection route')
             h.command('N', profile(stack, mtu=1400).replace(b'fake-ip-ttl=60', b'fake-ip-ttl=1'))

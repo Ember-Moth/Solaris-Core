@@ -21,7 +21,7 @@ typedef struct fixture {
     uint64_t id, generation, revision;
     solaris_status_t status;
     int fd, checked_reentry;
-    uint32_t framing;
+    uint32_t framing, stack_worker;
 } fixture_t;
 
 static uint32_t get32(const uint8_t *p)
@@ -80,19 +80,48 @@ static void query_routes(fixture_t *f)
     solaris_connection_list_t *list = NULL;
     CHECK(solaris_engine_get_connections(f->engine, 0, &list, NULL) == SOLARIS_OK);
     unsigned streams = 0, associations = 0;
+    unsigned remote_streams = 0, remote_associations = 0;
     size_t count = solaris_connection_list_count(list);
     for (size_t i = 0; i < count; ++i) {
         solaris_connection_info_t info;
         CHECK(solaris_connection_list_get(list, i, &info) == SOLARIS_OK);
         if (info.inbound_id != f->id || strcmp(info.logical_target.host, "echo.test") != 0) continue;
         CHECK(info.rule_index == 0 && info.config_revision == 1);
-        if (info.kind == SOLARIS_FLOW_STREAM) ++streams;
-        else if (info.kind == SOLARIS_FLOW_DATAGRAM) ++associations;
+        if (info.kind == SOLARIS_FLOW_STREAM) {
+            ++streams;
+            if (info.worker_id != f->stack_worker) ++remote_streams;
+        } else if (info.kind == SOLARIS_FLOW_DATAGRAM) {
+            ++associations;
+            if (info.worker_id != f->stack_worker) ++remote_associations;
+        }
     }
     solaris_connection_list_release(list);
-    uint8_t counts[8];
+    uint8_t counts[16];
     put32(counts, streams); put32(counts + 4, associations);
+    put32(counts + 8, remote_streams); put32(counts + 12, remote_associations);
     event('Q', counts, sizeof(counts));
+}
+
+static void query_metadata(fixture_t *f, uint32_t port)
+{
+    solaris_connection_list_t *list = NULL;
+    CHECK(solaris_engine_get_connections(f->engine, 0, &list, NULL) == SOLARIS_OK);
+    uint8_t wire[8 + 4 * 256] = {0};
+    int found = 0;
+    for (size_t i = 0; i < solaris_connection_list_count(list); ++i) {
+        solaris_connection_info_t info;
+        CHECK(solaris_connection_list_get(list, i, &info) == SOLARIS_OK);
+        if (info.inbound_id != f->id || info.source.port != port) continue;
+        CHECK(!found);
+        found = 1;
+        put32(wire, info.domain_source); put32(wire + 4, (uint32_t)info.rule_index);
+        memcpy(wire + 8, info.original_target.host, 256);
+        memcpy(wire + 8 + 256, info.logical_target.host, 256);
+        memcpy(wire + 8 + 512, info.sniffed_target.host, 256);
+        memcpy(wire + 8 + 768, info.dial_target.host, 256);
+    }
+    solaris_connection_list_release(list);
+    event('M', wire, found ? sizeof(wire) : 0);
 }
 
 static void query_rejection(fixture_t *f, uint32_t port)
@@ -181,6 +210,7 @@ static solaris_status_t commit(fixture_t *f, solaris_prepared_config_t *candidat
     CHECK(solaris_engine_get_bound_listener(f->engine, f->revision, 0, &bound, NULL) == SOLARIS_OK);
     CHECK(bound.source_generation == plan.source_generation && bound.source_interrupted == plan.source_interrupted);
     f->generation = bound.source_generation;
+    f->stack_worker = bound.worker_id;
     listener_event('G', &bound, f->revision);
     return SOLARIS_OK;
 }
@@ -219,13 +249,23 @@ int main(int argc, char **argv)
         if (header[0] == 'Q') {
             query_routes(&f);
             rc = SOLARIS_OK;
+        } else if (header[0] == 'M') {
+            CHECK(n == 4);
+            query_metadata(&f, get32(input));
+            rc = SOLARIS_OK;
         } else if (header[0] == 'X') {
             CHECK(n == 4);
             query_rejection(&f, get32(input));
             rc = SOLARIS_OK;
         } else if (header[0] == 'P' || header[0] == 'p') {
-            rc = solaris_engine_input_packet(f.engine, f.id,
-                header[0] == 'p' ? f.generation + 1 : f.generation, input, n);
+            uint64_t generation = f.generation;
+            size_t offset = 0;
+            if (header[0] == 'p') {
+                CHECK(n > 8);
+                generation = (uint64_t)get32(input) << 32u | get32(input + 4);
+                offset = 8;
+            }
+            rc = solaris_engine_input_packet(f.engine, f.id, generation, input + offset, n - offset);
         } else if (header[0] == 'K') {
             CHECK(f.saved);
             rc = commit(&f, f.saved);

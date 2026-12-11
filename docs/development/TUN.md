@@ -1,6 +1,6 @@
 # TUN 接入
 
-在 `.conf` 的 `[Listener]` 配置 `tun`，通过 [C SDK](SDK.md) 按 listener ID 在 prepare 传入 FD 或 packet I/O。完整系统 VPN 必须由宿主配置网络设置、权限、出站保护和平台生命周期；核心不代办。跨 owner bridge 与 sniff 不属于本阶段。
+在 `.conf` 的 `[Listener]` 配置 `tun`，通过 [C SDK](SDK.md) 按 listener ID 在 prepare 传入 FD 或 packet I/O。完整系统 VPN 必须由宿主配置网络设置、权限、出站保护和平台生命周期；核心不代办。设备与真实栈 stream 始终归同一个 stack owner；使用多个 I/O worker 时，每条流另行固定 flow owner。
 
 ```ini
 [Listener]
@@ -31,7 +31,23 @@ system 的映射仅由合法初始 SYN 建立，绑定源/目标四元组，接�
 
 Apple NetworkExtension 不会把扩展进程自己的流量送进它的隧道，system 的转发 listener 绑定在 TUN 地址上，回包 `A:P → B:natPort` 可能按路由从物理网卡发出，握手无法完成。Apple 宿主须在 options 中填写 utun 的 `interface_index`：system 在 listen 前以 `IP_BOUND_IF` / `IPV6_BOUND_IF` 绑定 listener，accept 出的连接继承该绑定。其他平台的非零值返回 ENOTSUP。UDP、ICMP 和 lwIP 在用户态处理，不受此影响。
 
-两种 backend 共用 TCP relay、UDP association 和异步 route job。TCP 在初始 SYN 捕获 admission，握手后运行 route job；UDP 在首包接纳时固定 admission，目标变化不重新选择既有 association 的 plan。relay 使用有界队列、读暂停和 ordered write，等待通道及已接纳回调排空后释放 plan 和 Fake-IP 租约。出站自身没有 HALF_CLOSE 能力时，TUN 不能创造该能力。
+两种 backend 共用 TCP relay、UDP association 和异步 route job。TCP 在初始 SYN 捕获 admission，握手后运行 route job；UDP 在首包接纳时固定 admission，目标变化不重新选择既有 association 的 plan。TCP 按 attachment 与四元组分配 flow owner；UDP 按 attachment 与客户端源端点分配，目标 A/B/A 不换 owner。相同 owner 直接调用，共用一套 relay/association；跨 owner 时 TCP 使用预留读 credit 的有界 stream bridge，UDP 使用双向有界消息队列。收到对端确认后才释放已接纳缓冲与 Fake-IP 租约；回复由 stack owner 编码、分片和 emit。停止等待两侧关闭和所有完成，不会向替换后的设备写入旧代际报文。出站自身没有 HALF_CLOSE 能力时，TUN 不能创造该能力。
+
+## 嗅探
+
+在 TUN 监听上加 `sniff=true` 启用（缺省关闭）。TCP 从客户端前缀读取 HTTP/1 Host 或 TLS ClientHello 的可见 SNI；支持分段和跨 TLS 记录。UDP 只嗅探 association 的首个数据报：QUIC v1/v2 从公开 client DCID 导出 Initial 密钥、验证并重组同一数据报内多个 Initial 的 CRYPTO，读取可见 SNI；不等后续数据报、不处理 ECH 内层名称、不重选已固定的 plan。已有显式域名或目标属于 Fake-IP 池时不嗅探；未分配或过期的 Fake-IP 不回退到嗅探。`dns-hijack` 仍直接进入 DNS handler。
+
+| 参数 | 范围及缺省值 |
+| --- | --- |
+| `sniff-timeout-ms` | TCP 等待首部的期限，1–60000 毫秒，缺省 300；到期沿用原目标 |
+| `sniff-prefix-limit` | 1–65536 字节，缺省 16384；TCP 前缀与嗅探临时内存均计入 engine 预算，超过上限的 UDP 数据报不嗅探 |
+| `sniff-override-destination` | 缺省 false：嗅探域名参与规则选路，IP 规则及拨号仍用原数字地址；true：使用嗅探域名拨号，IP 规则可按原契约延迟解析 |
+| `sniff-http-ports`, `sniff-tls-ports`, `sniff-quic-ports` | 缺省 80 / 443 / 443。可填 1–16 个不重复的端口（多个用引号括起逗号分隔）或 `*`；裁掉的模块不接受对应字段 |
+| `sniff-skip` | 最多 16 项，`名称` 精确匹配，`+.名称` 匹配名称及子域；命中即沿用原目标 |
+
+QUIC 最多检查每个数据报的 32 个包、重组 16 KiB CRYPTO；未完成或鉴权失败沿用原目标，不缓存、不猜测其他密钥。UDP override 只更改首目标映射，回复恢复为客户端使用的地址与端口。
+
+前缀耗尽、协议不匹配、没有可用域名或等待超时均使用原目标。出站收到的字节与客户端完全一致，包括超过嗅探上限的后续字节。嗅探配置可随原生配置热更新；同一 attachment 上只影响新接纳的流，SYN 已捕获的视图不变。
 
 ## Reload
 
@@ -72,13 +88,14 @@ lwIP 可在入站 options 中直接指定 native 设备，成功后通过 `solar
 
 ## 报文范围
 
-IPv4/IPv6 TCP、UDP 校验总长度、校验和及支持的扩展头。IPv4 source-route、IPv6 routing/fragment/AH/ESP、输入 IP 分片明确拒绝，不声称重组。UDP 支持空包与多目标固定 association；超过 MTU 的 UDP 回复分片输出，部分输出失败视为丢包，不重放已输出片段。ICMP echo 只回复配置的接口地址，不伪造远端可达性；ICMP 错误转译、PMTU discovery 和 sniff 尚未实现。
+IPv4/IPv6 TCP、UDP 校验总长度、校验和及支持的扩展头。IPv4 source-route、IPv6 routing/fragment/AH/ESP、输入 IP 分片明确拒绝，不声称重组。UDP 支持空包与多目标固定 association；超过 MTU 的 UDP 回复分片输出，部分输出失败视为丢包，不重放已输出片段。ICMP echo 只回复配置的接口地址，不伪造远端可达性；ICMP 错误转译及 PMTU discovery 尚未实现。
 
 ## 构建与验证
 
+`SOLARIS_ENABLE_SNIFF_HTTP/TLS/QUIC` 分别裁剪对应嗅探器；QUIC 依赖 BoringSSL，`SOLARIS_ENABLE_TLS=OFF` 时随 TLS 裁剪。HTTP/1 与 TLS SNI 的纯解析器不依赖 BoringSSL。同一 TLS-off 构建也裁剪依赖 TLS carrier 的 `proxy_transport` 和其 VLESS/Shadowsocks/AnyTLS 模块，以及 DoT/DoH。
 `SOLARIS_ENABLE_TUN`、`SOLARIS_ENABLE_TUN_LWIP`、`SOLARIS_ENABLE_TUN_SYSTEM` 默认开启。关闭 TUN 会同时裁剪两种栈；关闭 lwIP 后不链接其依赖。lwIP revision、archive SHA256 与 sing-tun v0.9.6 参考 revision 固定在 `dependencies/lock.json`。lwIP 使用私有符号前缀，BSD 许可证随 SDK 安装；sing-tun 是平台行为与 system NAT 的参考，不链接其 Go runtime。
 
-本机组件测试入口：`ip_packet_contract`、`tcp_relay_contract`、`tun_inbound_contract`、`tun_lwip_contract`、`tun_system_contract`、`tun_fd_contract`、`tun_wintun_contract`。公开 SDK：`tun_sdk_lwip_contract`、`tun_sdk_system_contract`、`tun_sdk_fd_contract` 与 TUN-off 的 `tun_sdk_trim_contract`。`tun_apple_contract` 验证没有 utun 时的结果，只有 root macOS 会用内部 native 路径另创设备测试发现。
+本机组件测试入口：`ip_packet_contract`、`tcp_relay_contract`、`stream_bridge_contract`、`tun_udp_bridge_contract`、`sniff_parser_contract`、`tun_inbound_contract`、`tun_lwip_contract`、`tun_system_contract`、`tun_fd_contract`、`tun_wintun_contract`。公开 SDK：`tun_sdk_lwip_contract`、`tun_sdk_system_contract`、`tun_sdk_sniff_contract`、`tun_sdk_quic_sniff_contract`、`tun_sdk_fd_contract` 与 TUN-off 的 `tun_sdk_trim_contract`。`tun_apple_contract` 验证没有 utun 时的结果，只有 root macOS 会用内部 native 路径另创设备测试发现。
 
 Linux 真实设备测试默认打印 `SKIP`。在已配置构建（两种栈均启用）的 Linux VM 上，以 root 执行：
 
@@ -86,4 +103,4 @@ Linux 真实设备测试默认打印 `SKIP`。在已配置构建（两种栈均�
 SOLARIS_TEST_REAL_TUN=1 ctest --test-dir build -R '^tun_linux_real_contract$' -V
 ```
 
-需要 `/dev/net/tun`、`unshare`（util-linux）、`ip`（iproute2）和创建网络命名空间的权限。测试在自己的新 network namespace 内配置地址/路由，通过 SDK 采用真正的 TUN FD，并分别执行两种栈的 DNS 劫持、Fake-IP、TCP/UDP echo；不会改调用者所在命名空间的设置。实际证据见 [开发计划](DEVELOPMENT_PLAN.md)。Apple Extension 真机、Wintun 驱动、语言绑定与设备生命周期仍需单独验收。
+需要 `/dev/net/tun`、`unshare`（util-linux）、`ip`（iproute2）和创建网络命名空间的权限。测试在自己的新 network namespace 内配置地址/路由，通过 SDK 采用真正的 TUN FD，并分别执行两种栈的 DNS 劫持、Fake-IP、TCP/UDP echo，并用两个 I/O worker 测试数字 TCP 地址的 TLS SNI 选路（编入 TLS 嗅探器时执行）；不会改调用者所在命名空间的设置。实际证据见 [开发计划](DEVELOPMENT_PLAN.md)。Apple Extension 真机、Wintun 驱动、语言绑定与设备生命周期仍需单独验收。

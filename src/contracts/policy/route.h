@@ -1,6 +1,7 @@
 #ifndef SOLARIS_ROUTE_H
 #define SOLARIS_ROUTE_H
 #include <solaris/config.h>
+#include <solaris/observe.h>
 #include "contracts/flow/plan.h"
 #include "contracts/policy/rule.h"
 #include "dns/system/resolver.h"
@@ -37,7 +38,8 @@ uint64_t solaris_route_table_fingerprint(const solaris_route_table_t *table);
 
 typedef struct solaris_flow_metadata {
     solaris_address_t source, destination, resolved;
-    uint32_t network, resolved_valid;
+    solaris_address_t original_destination, sniffed;
+    uint32_t network, resolved_valid, domain_source;
     uint64_t inbound_id, connection_id, config_revision, selection_revision;
 } solaris_flow_metadata_t;
 /* An owned, thread-safe reference (e.g. a Fake-IP mapping pin). release may
@@ -61,8 +63,8 @@ typedef struct solaris_route_result {
     solaris_address_t synthetic;
     uint32_t synthetic_valid;
     solaris_route_lease_t lease;
-    /* Original destination unless the selected adapter requests local numeric
-     * resolution reuse; never overwrite metadata.destination. */
+    /* Independent from the logical/rule target; can preserve the original
+     * numeric endpoint or reuse an address from local resolution. */
     solaris_address_t dial_target;
     /* UINT64_MAX means mode selection or the legitimate DIRECT fallback. */
     uint64_t rule_index;
@@ -73,6 +75,8 @@ typedef struct solaris_route_options {
     solaris_executor_t *owner;
     solaris_flow_metadata_t metadata;
     solaris_mode_t mode;
+    const struct solaris_sniff_config *sniff; /* Pinned by context like table. */
+    int sniff_override_destination;
     /* Borrowed immutable route table pinned by context for the full job.
      * NULL is valid and means zero rules (DIRECT fallback in rule mode). */
     const solaris_route_table_t *table;

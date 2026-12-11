@@ -162,8 +162,8 @@ static void legacy_cancel(void *context, void *request) { fixture_t *f = context
 static void reply_retain(void *context) { atomic_fetch_add(&((fixture_t *)context)->reply_refs, 1u); }
 static void reply_release(void *context) { CHECK(atomic_fetch_sub(&((fixture_t *)context)->reply_refs, 1u) > 1u); }
 static solaris_status_t reply(void *context, uint64_t generation, const solaris_udp_key_t *key,
-    const solaris_address_t *peer, const solaris_buffer_t *buffer)
-{ (void)context; (void)generation; (void)key; (void)peer; (void)buffer; return SOLARIS_OK; }
+    const solaris_address_t *peer, const solaris_buffer_t *buffer, solaris_io_done_fn done, void *user)
+{ (void)context; (void)generation; (void)key; (void)peer; (void)buffer; done(user, SOLARIS_OK); return SOLARIS_OK; }
 static void sent(void *context, solaris_status_t status)
 { fixture_t *f = context; CHECK(f->sends < 32u); f->statuses[f->sends++] = status; solaris_test_event_signal(&f->sent); }
 static void closed(void *context, const solaris_udp_key_t *key, const solaris_udp_snapshot_t *snapshot, solaris_status_t status)

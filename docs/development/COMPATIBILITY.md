@@ -12,7 +12,8 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | 模块 registry/配置工厂 | 内部接口已实现；离线 `.conf` 编译时由各模块 compile 一次性生成节点配置并带行列号诊断，image 持有配置；prepare 只创建一个共享 TLS 信任对象并按 image 配置建实例；双 worker 配置/plan 交接、每 worker 运行时 bundle、失败整批回收与延后退休已接入 | M1-03 / M2-03 |
 | 单 datagram 多目的复用、空包/真实 source | Direct socket 路径已验证 | M1-02/M1-04 / G-UDP 子项 |
 | UDP association、目的映射/reply endpoint 服务 | 已实现；命名空间隔离、固定 worker/plan、双栈/域名、deadline/关闭本机验证；映射模式可查询 | M1-05 / G-UDP 基础子集 |
-| DNAT/Fake-IP 回复恢复、公网 NAT/设备行为 | 代理入站的 Fake-IP TCP/UDP 恢复、每映射租约、合成回复来源与 Direct 共享 lane 隔离已经 `.conf` → SDK 验证；其他 UDP 封装的同端点歧义、检查点公开导入导出、公网 NAT/设备行为未验证 | M3-F01–F04 / G-UDP/G-DEVICE |
+| DNAT/Fake-IP 回复恢复 | `.conf` → SDK 验证每映射租约及 Direct 隔离；SS 原生 UDP/UoT、VLESS XUDP、AnyTLS UoT、SOCKS5 各用独立对端验证同端点隔离、回复地址族与端口恢复、资源耗尽 | M3-F01–F03 / G-UDP；不外推至公网 NAT 与设备 |
+| Fake-IP 检查点 | C SDK 导入与导出、候选回滚、同 engine 重启保留与冷启动恢复；持久化由宿主负责 | M3-F04 / `fakeip_checkpoint_sdk_contract` |
 | 中立 TLS、裸 VLESS TCP/plain 或 TLS | 内部配置工厂已接入；固定 sing-box v1.12.12 双 worker/双栈/域名互通；显式 CA 与 identity 校验；encryption/flow 组合分别见下表，`.conf` → SDK 的 plain/TLS 与 XUDP 基线已验证 | M1-06a/b / G-INTEROP 子项 |
 | VLESS encryption | 已接入 `mlkem768x25519plus`，native/xorpub/random、1-RTT/0-RTT、X25519/ML-KEM 密钥及 relay 链；固定 Xray 的 TCP/XUDP/association 与独立 crypto fixture 本机通过 | M1-06c / G-INTEROP |
 | VLESS `xtls-rprx-vision` | 已接入 padding、内层 TLS 1.3 识别和双向 raw 切换；固定 Xray 的 TLS 1.3、三种 encryption 外观及 encryption-over-TLS 组合通过；基础 flow 拒绝 UDP 443，后缀 `-udp443` 放行 | M1-06d / G-INTEROP |
@@ -30,7 +31,8 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | prepare/commit/retire 配置事务 | 运行时 bundle、全局 revision CAS、物理监听复用/端口交换、失败回滚及旧连接/UDP lane 保活已接通；显式 stop 清空并排空全部代际 | M2-06 主配置/监听路径；完整配置差分与 M2-07 证据见开发计划 |
 | 最小系统域名解析 | TCP 与 UDP association 使用 getaddrinfo；底层 Direct UDP send 仍只接收数值地址 | M1-04/M1-05 |
 | DNS policy/DoH/DoT/Fake-IP | DNS/hosts/cache、UDP/TCP 服务、原生域名策略、RCODE 失败转移、经节点/组的 TCP 上游出口与静态/运行时依赖环检查已接入并经 `.conf` → SDK 验证；Fake-IP 答复与代理入站恢复已接入；`tls://` DoT 与 `https://` DoH（仅 HTTP/2）连接池已接入；DoH HTTP/1.1 未完成 | M3-01–M3-03 / G-UDP |
-| 双栈 TUN 入站 | `[Listener]` 的 `tun` 类型和 C SDK 的 FD/packet I/O，lwIP/system、异步规则路由、UDP/TCP DNS 劫持、Fake-IP 恢复；Apple 提供 NetworkExtension utun FD 查找；native/Wintun 仍为内部接口。[限制与用法](TUN.md) | M3-T01/T03/C01 部分，实际 Extension/驱动与多 owner 待验证 |
+| 双栈 TUN 入站 | `[Listener]` 的 `tun` 类型和 C SDK 的 FD/packet I/O，lwIP/system、跨 owner TCP/UDP bridge、异步路由、UDP/TCP DNS 劫持及 Fake-IP 恢复；Apple 提供 NetworkExtension utun FD 查找；native/Wintun 为内部接口。[限制与用法](TUN.md) | M3-T01/T02/T03/C01，实际 Extension/驱动待验收 |
+| TUN 嗅探 | HTTP/1 Host、TLS SNI、QUIC v1/v2 client Initial；Fake-IP 优先，UDP 只看首包，不解析 ECH 内层 SNI | M3-T04，公开 SDK 合成包测试与 RFC 向量 |
 | Android/Apple 系统 VPN 与薄绑定 | 尚未实现/真机未验证 | M3-05–M3-06 / G-DEVICE |
 | Provider、Geo/进程/逻辑规则、持久化 | 尚未实现（`RULE-SET` 宿主命名资源已随 CFG-06 交付，不含自动下载/Geo `.dat`/逻辑组合） | M4 / G-CONFIG/G-RELOAD |
 | 策略组与主动健康检查 | 原生 `select`、`url-test`、`fallback`、`load-balance` 独立模块；DAG 嵌套、时延滞回、故障切换、rendezvous hashing/源地址粘滞/每 worker 轮转；单一去重健康服务与公开 `check_now`、网络失效、健康/选择快照。已接纳 TCP/UDP plan 固定；不提供被动失败判定、TTL 粘滞表或选择持久化 | M4-02 / G-CONFIG/G-RELOAD/G-INTEROP |

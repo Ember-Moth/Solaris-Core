@@ -1,5 +1,7 @@
 #include "contracts/flow/tcp.h"
+#include "contracts/policy/sniff.h"
 #include "observe/connections/tracker.h"
+#include "transport/stream/bridge.h"
 #include <assert.h>
 #include <string.h>
 
@@ -7,22 +9,38 @@ typedef struct relay_side {
     struct solaris_tcp_relay *relay;
     struct relay_side *peer;
     solaris_stream_t *stream;
-    const solaris_buffer_t *pending;
-    size_t offset, writing;
+    const solaris_buffer_t *pending, *next;
+    size_t offset, writing, next_offset;
     int opened, eof, inflight, shutdown_pending, shutdown_done;
 } relay_side_t;
+typedef struct relay_sniff {
+    solaris_route_options_t route;
+    solaris_buffer_t *prefix;
+    uint32_t candidates;
+} relay_sniff_t;
 struct solaris_tcp_relay {
     solaris_scope_t scope;
     solaris_tcp_relay_options_t options;
     solaris_dial_plan_t plan;
     solaris_route_job_t *route;
+    solaris_deadline_t *sniff_deadline;
+    relay_sniff_t *sniff;
     solaris_route_lease_t restore_lease;
     solaris_tracked_flow_t *flow;
     relay_side_t side[2];
+    relay_side_t *bridge_side;
     solaris_status_t status;
-    int accepted, connect_delivered, failing;
+    int accepted, connect_delivered, failing, splice;
 };
 static void pump(relay_side_t *side);
+static solaris_status_t start_route(solaris_tcp_relay_t *relay, const solaris_route_options_t *route);
+static void free_sniff(relay_sniff_t *sniff)
+{
+    if (!sniff) return;
+    if (sniff->route.release) sniff->route.release(sniff->route.context);
+    solaris_buffer_release(sniff->prefix);
+    solaris_memory_free(sniff);
+}
 static void fail(solaris_tcp_relay_t *relay, solaris_status_t status)
 {
     if (!relay->scope.cancelled && !relay->failing) {
@@ -40,6 +58,8 @@ static void cancel(void *context)
 {
     solaris_tcp_relay_t *relay = context;
     if (relay->route) solaris_route_cancel(relay->route);
+    if (relay->sniff_deadline) solaris_deadline_cancel(relay->sniff_deadline);
+    free_sniff(relay->sniff); relay->sniff = NULL;
     if (relay->accepted && !relay->connect_delivered) {
         relay->connect_delivered = 1;
         if (relay->options.on_connect)
@@ -49,6 +69,7 @@ static void cancel(void *context)
         relay_side_t *side = &relay->side[i];
         if (side->stream) (void)solaris_stream_close(side->stream);
         if (!side->inflight) { solaris_buffer_release(side->pending); side->pending = NULL; }
+        solaris_buffer_release(side->next); side->next = NULL;
     }
 }
 static void finished(void *context)
@@ -71,7 +92,9 @@ static void wrote(void *context, solaris_status_t status)
     } else {
         side->offset += side->writing;
         if (side->offset == solaris_buffer_length(side->pending)) {
-            solaris_buffer_release(side->pending); side->pending = NULL; side->offset = 0;
+            solaris_buffer_release(side->pending);
+            side->pending = side->next; side->offset = side->next_offset;
+            side->next = NULL; side->next_offset = 0;
         }
         pump(side);
     }
@@ -84,10 +107,12 @@ static void shut(void *context, solaris_status_t status)
     if (status != SOLARIS_OK) fail(side->relay, status);
     else {
         solaris_tcp_relay_t *relay = side->relay;
-        if (relay->side[0].eof && relay->side[1].eof &&
+        if (!relay->scope.cancelled && relay->side[0].eof && relay->side[1].eof &&
             relay->side[0].shutdown_done && relay->side[1].shutdown_done &&
-            !relay->side[0].pending && !relay->side[1].pending)
-            fail(relay, SOLARIS_OK);
+            !relay->side[0].pending && !relay->side[1].pending) {
+            if (relay->bridge_side) solaris_stream_bridge_drained(relay->bridge_side->stream);
+            else fail(relay, SOLARIS_OK);
+        }
     }
     solaris_scope_release(&side->relay->scope);
 }
@@ -117,9 +142,65 @@ static void pump(relay_side_t *side)
             else if (rc != SOLARIS_EAGAIN) fail(relay, rc);
         }
     } else if (side->stream && side->opened) {
+        if (peer == relay->bridge_side && !solaris_stream_bridge_want_writable(peer->stream)) return;
         solaris_status_t rc = solaris_stream_set_reading(side->stream, 1);
         if (rc != SOLARIS_OK) fail(relay, rc);
     }
+}
+static void end_sniff(solaris_tcp_relay_t *relay)
+{
+    relay_sniff_t *sniff = relay->sniff;
+    relay->sniff = NULL;
+    if (relay->sniff_deadline) solaris_deadline_cancel(relay->sniff_deadline);
+    relay_side_t *side = &relay->side[0];
+    solaris_status_t rc = solaris_stream_set_reading(side->stream, 0);
+    if (rc == SOLARIS_OK && sniff->prefix && solaris_buffer_length(sniff->prefix)) {
+        solaris_buffer_publish(sniff->prefix);
+        side->pending = sniff->prefix;
+        sniff->prefix = NULL;
+    }
+    if (rc == SOLARIS_OK) rc = start_route(relay, &sniff->route);
+    free_sniff(sniff);
+    if (rc != SOLARIS_OK) fail(relay, rc);
+}
+static void sniff_timeout(void *context, solaris_status_t status)
+{
+    solaris_tcp_relay_t *relay = context;
+    relay->sniff_deadline = NULL;
+    if (status == SOLARIS_OK && relay->sniff) end_sniff(relay);
+    solaris_scope_release(&relay->scope);
+}
+static void begin_sniff(solaris_tcp_relay_t *relay)
+{
+    relay_sniff_t *sniff = relay->sniff;
+    size_t capacity = solaris_sniff_prefix_limit(sniff->route.sniff);
+    if (capacity > relay->options.pending_byte_limit) capacity = relay->options.pending_byte_limit;
+    solaris_status_t rc = solaris_buffer_allocate(solaris_executor_budget(relay->scope.owner), capacity, &sniff->prefix);
+    if (rc == SOLARIS_OK)
+        rc = solaris_deadline_start(relay->scope.owner, solaris_sniff_timeout(sniff->route.sniff), sniff_timeout,
+                                    relay, &relay->sniff_deadline);
+    if (rc != SOLARIS_OK) { end_sniff(relay); return; }
+    solaris_scope_retain(&relay->scope);
+    rc = solaris_stream_set_reading(relay->side[0].stream, 1);
+    if (rc != SOLARIS_OK) fail(relay, rc);
+}
+static void sniff_received(relay_side_t *side, const solaris_buffer_t *buffer)
+{
+    relay_sniff_t *sniff = side->relay->sniff;
+    size_t size = solaris_buffer_length(buffer), used = solaris_buffer_length(sniff->prefix);
+    size_t room = solaris_buffer_capacity(sniff->prefix) - used;
+    size_t copy = size < room ? size : room;
+    uint8_t *data = solaris_buffer_mutable_data(sniff->prefix);
+    memcpy(data + used, solaris_buffer_data(buffer), copy);
+    solaris_status_t rc = solaris_buffer_set_length(sniff->prefix, used + copy);
+    assert(rc == SOLARIS_OK); (void)rc;
+    solaris_sniff_result_t result = solaris_sniff_apply(&sniff->route, &sniff->candidates, data, used + copy);
+    if (result == SOLARIS_SNIFF_MORE && copy < room) return;
+    if (copy < size) {
+        side->next = buffer; side->next_offset = copy;
+        solaris_buffer_retain(buffer);
+    }
+    end_sniff(side->relay);
 }
 static void opened(void *context, solaris_stream_t *stream, solaris_status_t status);
 static void received(void *context, solaris_stream_t *stream, const solaris_buffer_t *buffer)
@@ -130,6 +211,7 @@ static void received(void *context, solaris_stream_t *stream, const solaris_buff
         fail(side->relay, SOLARIS_EOVERFLOW); return;
     }
     if (!solaris_buffer_length(buffer)) return;
+    if (side == &side->relay->side[0] && side->relay->sniff) { sniff_received(side, buffer); return; }
     solaris_status_t rc = solaris_stream_set_reading(side->stream, 0);
     if (rc != SOLARIS_OK) { fail(side->relay, rc); return; }
     side->pending = buffer; side->offset = 0; solaris_buffer_retain(buffer);
@@ -138,7 +220,9 @@ static void received(void *context, solaris_stream_t *stream, const solaris_buff
 static void stream_eof(void *context, solaris_stream_t *stream)
 {
     relay_side_t *side = context; (void)stream;
-    side->eof = 1; pump(side);
+    side->eof = 1;
+    if (side == &side->relay->side[0] && side->relay->sniff) end_sniff(side->relay);
+    pump(side);
 }
 static void writable(void *context, solaris_stream_t *stream)
 {
@@ -149,7 +233,10 @@ static void closed(void *context, solaris_stream_t *stream, solaris_status_t sta
 {
     relay_side_t *side = context; (void)stream;
     side->stream = NULL;
-    fail(side->relay, status);
+    /* A real socket may close itself after both wire half-closes even when
+     * its peer's shutdown is still in the bridge or a stack write queue. */
+    if (status != SOLARIS_OK || !side->eof || !side->peer->shutdown_done || side == side->relay->bridge_side)
+        fail(side->relay, status);
     solaris_scope_release(&side->relay->scope);
 }
 static const solaris_stream_callbacks_t callbacks = { opened, received, stream_eof, writable, closed };
@@ -178,6 +265,14 @@ static void routed(void *context, solaris_status_t status, solaris_route_result_
     }
     solaris_scope_release(&relay->scope);
 }
+static solaris_status_t start_route(solaris_tcp_relay_t *relay, const solaris_route_options_t *route)
+{
+    solaris_route_options_t options = *route;
+    options.done = routed; options.user = relay;
+    solaris_status_t rc = solaris_route_start(&options, &relay->route);
+    if (rc == SOLARIS_OK) solaris_scope_retain(&relay->scope);
+    return rc;
+}
 static void opened(void *context, solaris_stream_t *stream, solaris_status_t status)
 {
     relay_side_t *side = context;
@@ -187,8 +282,11 @@ static void opened(void *context, solaris_stream_t *stream, solaris_status_t sta
     if (status != SOLARIS_OK) { fail(relay, status); return; }
     solaris_status_t paused = solaris_stream_set_reading(stream, 0);
     if (paused != SOLARIS_OK) { fail(relay, paused); return; }
-    if (side == &relay->side[0]) {
-        open_outbound(relay);
+    if (relay->splice) {
+        pump(side); pump(side->peer);
+    } else if (side == &relay->side[0]) {
+        if (relay->sniff) begin_sniff(relay);
+        else open_outbound(relay);
     } else {
         if (solaris_tracker_flow_closing(relay->flow)) { fail(relay, SOLARIS_ECANCELLED); return; }
         solaris_tracker_flow_open(relay->flow);
@@ -201,18 +299,18 @@ static void observed_close(void *context)
 {
     solaris_tcp_relay_close(context);
 }
-solaris_status_t solaris_tcp_relay_prepare(const solaris_tcp_relay_options_t *options,
+static solaris_status_t prepare(const solaris_tcp_relay_options_t *options,
     solaris_dial_plan_t *plan, solaris_stream_callbacks_t *inbound_callbacks, void **context,
-    solaris_tcp_relay_t **out)
+    solaris_tcp_relay_t **out, int splice)
 {
     if (!out) return SOLARIS_EINVAL;
     *out = NULL;
     if (!options || !options->owner || !options->on_close || !options->pending_byte_limit ||
-        !inbound_callbacks || !context || (options->route ? plan != NULL : (!plan || !plan->outbound ||
-        !options->destination.port || options->tracker)))
+        !inbound_callbacks || !context || (splice ? options->route != NULL || plan != NULL :
+        (options->route ? plan != NULL : (!plan || !plan->outbound || !options->destination.port || options->tracker))))
         return SOLARIS_EINVAL;
     if (!solaris_executor_is_owner(options->owner) ||
-        (options->route ? options->route->owner != options->owner : plan->outbound->owner != options->owner))
+        (!splice && (options->route ? options->route->owner != options->owner : plan->outbound->owner != options->owner)))
         return SOLARIS_ETHREAD;
     solaris_tcp_relay_t *relay = solaris_memory_allocate(solaris_executor_budget(options->owner), sizeof(*relay));
     if (!relay) return SOLARIS_ENOMEM;
@@ -220,6 +318,8 @@ solaris_status_t solaris_tcp_relay_prepare(const solaris_tcp_relay_options_t *op
     solaris_status_t rc = solaris_scope_init(&relay->scope, options->owner, cancel, finished, relay);
     if (rc != SOLARIS_OK) { solaris_memory_free(relay); return rc; }
     relay->options.route = NULL;
+    relay->splice = splice;
+    if (splice || options->bridged) relay->bridge_side = &relay->side[splice ? 1 : 0];
     relay->status = SOLARIS_ECANCELLED;
     if (options->route) {
         solaris_route_options_t route = *options->route;
@@ -232,11 +332,19 @@ solaris_status_t solaris_tcp_relay_prepare(const solaris_tcp_relay_options_t *op
             rc = solaris_tracker_admit(options->tracker, options->owner, &observe, observed_close, relay,
                                         &relay->flow, &route.metadata.connection_id);
         }
-        route.done = routed; route.user = relay;
-        if (rc == SOLARIS_OK) rc = solaris_route_start(&route, &relay->route);
+        if (rc == SOLARIS_OK && ((route.retain == NULL) == (route.release == NULL))) {
+            uint32_t candidates = solaris_sniff_candidates(&route);
+            if (candidates) {
+                relay->sniff = solaris_memory_allocate(solaris_executor_budget(options->owner), sizeof(*relay->sniff));
+                if (relay->sniff) {
+                    *relay->sniff = (relay_sniff_t){.route = route, .candidates = candidates};
+                    if (route.retain) route.retain(route.context);
+                }
+            }
+        }
+        if (rc == SOLARIS_OK && !relay->sniff) rc = start_route(relay, &route);
         if (rc != SOLARIS_OK) { relay->status = rc; solaris_scope_cancel(&relay->scope); return rc; }
-        solaris_scope_retain(&relay->scope);
-    } else {
+    } else if (!splice) {
         relay->plan = *plan; memset(plan, 0, sizeof(*plan));
     }
     relay->accepted = 1;
@@ -244,7 +352,23 @@ solaris_status_t solaris_tcp_relay_prepare(const solaris_tcp_relay_options_t *op
     relay->side[0].peer = &relay->side[1]; relay->side[1].peer = &relay->side[0];
     solaris_scope_retain(&relay->scope); /* promised inbound lifecycle */
     *inbound_callbacks = callbacks; *context = &relay->side[0]; *out = relay;
+    if (splice) {
+        solaris_scope_retain(&relay->scope);
+        inbound_callbacks[1] = callbacks;
+        context[1] = &relay->side[1];
+    }
     return SOLARIS_OK;
+}
+solaris_status_t solaris_tcp_relay_prepare(const solaris_tcp_relay_options_t *options,
+    solaris_dial_plan_t *plan, solaris_stream_callbacks_t *inbound_callbacks, void **context,
+    solaris_tcp_relay_t **out)
+{
+    return prepare(options, plan, inbound_callbacks, context, out, 0);
+}
+solaris_status_t solaris_tcp_relay_prepare_splice(const solaris_tcp_relay_options_t *options,
+    solaris_stream_callbacks_t endpoints[2], void *contexts[2], solaris_tcp_relay_t **out)
+{
+    return prepare(options, NULL, endpoints, contexts, out, 1);
 }
 void solaris_tcp_relay_close(solaris_tcp_relay_t *relay)
 { if (relay && solaris_executor_is_owner(relay->scope.owner)) fail(relay, SOLARIS_ECANCELLED); }

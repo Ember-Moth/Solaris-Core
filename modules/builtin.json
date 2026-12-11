@@ -33,6 +33,7 @@
         "src/runtime/config/sources.c",
         "src/runtime/config/dns_service.c",
         "src/runtime/config/fakeip.c",
+        "src/runtime/config/fakeip_checkpoint.c",
         "src/runtime/config/route.c",
         "src/runtime/config/control.c",
         "src/runtime/config/control_ops.c",
@@ -274,6 +275,7 @@
     {
       "name": "proxy_transport",
       "option": "SOLARIS_ENABLE_PROXY_TRANSPORT",
+      "prune_without": ["tls"],
       "sources": [
         "src/config/outbound/proxy.c"
       ],
@@ -284,6 +286,7 @@
       "name": "vless",
       "prune_without": ["tls"],
       "option": "SOLARIS_ENABLE_VLESS",
+      "prune_without": ["proxy_transport"],
       "descriptor": "solaris_vless_module",
       "sources": [
         "src/adapters/outbound/vless/module.c",
@@ -309,6 +312,7 @@
     {
       "name": "shadowsocks",
       "option": "SOLARIS_ENABLE_SHADOWSOCKS",
+      "prune_without": ["proxy_transport"],
       "descriptor": "solaris_shadowsocks_module",
       "sources": [
         "src/adapters/outbound/shadowsocks/module.c",
@@ -339,7 +343,8 @@
       "requires": [
         "runtime",
         "io",
-        "route_policy"
+        "route_policy",
+        "sniff_stage"
       ]
     },
     {
@@ -394,6 +399,7 @@
       "name": "anytls",
       "prune_without": ["tls"],
       "option": "SOLARIS_ENABLE_ANYTLS",
+      "prune_without": ["proxy_transport"],
       "descriptor": "solaris_anytls_module",
       "sources": [
         "src/adapters/outbound/anytls/module.c",
@@ -533,7 +539,9 @@
         "io",
         "runtime",
         "route_policy",
-        "connection_observation"
+        "connection_observation",
+        "stream_bridge",
+        "sniff_stage"
       ]
     },
     {
@@ -543,6 +551,7 @@
       "sources": [
         "src/adapters/inbound/tun/module.c",
         "src/adapters/inbound/tun/inbound.c",
+        "src/adapters/inbound/tun/tcp_bridge.c",
         "src/platform/tun/device.c",
         "src/platform/tun/posix.c",
         "src/platform/tun/wintun.c",
@@ -556,6 +565,7 @@
         "io",
         "ip_packet",
         "tcp_relay",
+        "stream_bridge",
         "udp_association",
         "dns_service"
       ]
@@ -620,6 +630,42 @@
         "src/core/domain/domain.c"
       ],
       "dependencies": []
+    },
+    {
+      "name": "sniff_stage",
+      "sources": ["src/policy/sniff/stage.c"],
+      "dependencies": [],
+      "requires": ["registry", "runtime", "io", "domain_match"]
+    },
+    {
+      "name": "sniff_client_hello",
+      "sources": ["src/policy/sniff/client_hello.c"],
+      "dependencies": []
+    },
+    {
+      "name": "sniff_http",
+      "option": "SOLARIS_ENABLE_SNIFF_HTTP",
+      "sniff_descriptor": "solaris_sniff_http",
+      "sources": ["src/policy/sniff/http.c"],
+      "dependencies": [],
+      "requires": ["sniff_stage"]
+    },
+    {
+      "name": "sniff_tls",
+      "option": "SOLARIS_ENABLE_SNIFF_TLS",
+      "sniff_descriptor": "solaris_sniff_tls",
+      "sources": ["src/policy/sniff/tls.c"],
+      "dependencies": [],
+      "requires": ["sniff_stage", "sniff_client_hello"]
+    },
+    {
+      "name": "sniff_quic",
+      "option": "SOLARIS_ENABLE_SNIFF_QUIC",
+      "prune_without": ["tls"],
+      "sniff_descriptor": "solaris_sniff_quic",
+      "sources": ["src/policy/sniff/quic.c"],
+      "dependencies": ["boringssl"],
+      "requires": ["sniff_stage", "sniff_client_hello", "tls"]
     },
     {
       "name": "route_policy",
@@ -766,6 +812,9 @@
     "solaris_config_prepare_options_init",
     "solaris_engine_prepare_config",
     "solaris_engine_commit_config",
+    "solaris_engine_export_fakeip_checkpoint",
+    "solaris_fakeip_checkpoint_bytes",
+    "solaris_fakeip_checkpoint_release",
     "solaris_prepared_config_retain",
     "solaris_prepared_config_release",
     "solaris_prepared_config_get_snapshot",

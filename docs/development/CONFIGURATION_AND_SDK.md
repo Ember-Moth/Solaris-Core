@@ -28,14 +28,14 @@ Solaris Conf v1 是当前字节/文件入口的原生格式。下面第 1–2 �
 | `[Proxy]` | 命名出站记录 | direct、reject、socks5、ss、vless、anytls；受构建裁剪约束 |
 | `[Proxy Group]` | 命名策略组 | `select`、`url-test`、`fallback`、`load-balance`，支持无环嵌套及独立裁剪 |
 | `[Rule]` | 有序规则行 | 基础 matcher 与唯一且末尾的 FINAL |
-| `[Listener]` | 命名入站模块实例 | http、socks5、mixed、dns；受构建裁剪约束 |
+| `[Listener]` | 命名入站模块实例 | http、socks5、mixed、dns、tun；受构建裁剪约束 |
 | `[Authentication]` | 命名用户密码集合 | 可被 General 和支持认证的入站模块引用 |
 | `[DNS]` | 内部 DNS 服务配置 | 数值上游 URI、解析角色、出口、失败转移、hosts/cache；详见 1.7 |
 | `[DNS Policy]` | 有序域名策略 | 按域名/后缀选择有序上游列表；详见 1.7 |
 | `[Host]` | 数值地址集合或域名别名 | 双栈、多地址、别名与循环检测 |
 
 `[TUN]`、远程 include、脚本、MITM、托管 profile、Provider 与未列出的段不被接受。
-TUN 内部组件或加密 DNS 组件的存在不表示其原生配置入口已经交付。
+TUN 接入由 `[Listener]` 的 `tun` 类型声明，独立 `[TUN]` 段不被接受。
 
 ### 1.3 General
 
@@ -176,7 +176,7 @@ Tun0 = tun, stack=lwip, inet4=198.19.0.1/16, inet6=fd00::1/64, mtu=1500, dns-hij
 | `http` | TCP；可选 `authentication`；不支持 `udp-relay` |
 | `socks5`、`mixed` | TCP；可选 `authentication` 和 `udp-relay`，后者缺省 true（每条 SOCKS5 UDP 控制连接自有 UDP socket） |
 | `dns` | TCP/UDP 同端口；不接受监听参数，使用第 1.7 节的 `[DNS]` resolver 配置（必须启用） |
-| `tun` | 不分配 socket slot；按 listener ID 接受宿主提供的 FD 或 packet I/O；配置见 [TUN](TUN.md) |
+| `tun` | 不分配 socket slot；按 listener ID 接受宿主提供的 FD 或 packet I/O。`sniff=true` 可启用嗅探，端口、timeout、prefix、排除与 override 字段由嗅探组件编译；见 [TUN](TUN.md#嗅探) |
 
 HTTP/SOCKS5/mixed 的 `authentication` 缺省继承 General；显式 `""` 禁用认证；非空 profile 替换继承集合。
 `SOLARIS_ENABLE_PROXY_INBOUND` 一起裁剪 `http`、`socks5`、`mixed`；`SOLARIS_ENABLE_DNS_LISTENER` 独立裁剪 `dns`，不影响内部解析、TUN DNS 劫持或 DNS 上游传输。`SOLARIS_ENABLE_TUN=OFF` 裁剪 `tun` 与两种栈。
@@ -258,7 +258,7 @@ UDP association 的每个目的映射各自持有租约，回复报文的来源�
 地址落在池内但没有映射，或已过最后一次可见 TTL 且没有任何租约时，以 EACCESS 拒绝（即使地址仍处于复用隔离期）；不会把合成地址当作真实目的拨出。
 共享 lane 的出站（如 Direct UDP）上，若两个映射解析到同一个真实 IP:port，后出现的映射在首次发送前改用独立 lane，回复不会被归到错误的合成地址；lane 资源不足时该报文明确失败。
 
-地址池属于 engine，在第一次启用 Fake-IP 的 prepare 时创建，数值范围在 engine 生命周期内固定；之后 prepare 不同范围返回 ENOTSUP，需要新 engine。
+地址池属于 engine，在第一次启用 Fake-IP 的 prepare 私下创建（可导入宿主提供的 clean 检查点），commit 后才固定数值范围；之后 prepare 不同范围返回 ENOTSUP，需要新 engine。
 reload（包括关闭 Fake-IP 或修改 filter/TTL）不删除、不改绑已有映射，旧映射仍可恢复；同一 engine 的 stop/start 保留映射、可见期与隔离期，新分配从上次位置继续，不从池头重新分配。
 映射的地址在没有租约、最后一次可见期结束且再经过 60 秒隔离期后才可能复用给其他名称。宿主须在 prepare 选项中提供持久化声明，见 [SDK](SDK.md)。
 
@@ -303,7 +303,7 @@ Host 名称为 ASCII，折叠大小写、去除一个尾点；每个 label 最�
 不支持部分 label 通配、非 ASCII 或自动 IDNA。规范化后的重复模式（含 +. 展开重叠）与别名环拒绝。
 配置命中后不会因为地址族或别名结果缺失再落到系统 hosts；配置未命中才查询宿主系统层。内置 localhost 为 127.0.0.1，可由配置覆盖。
 别名在所属层内解析；外部终止别名保留为后续查询目标，编译时不联网。每项最多 16 个地址、别名最多 32 跳，配置与默认 hosts 合计最多 4096 项。
-Fake-IP 检查点导入/导出、上游主机名的 bootstrap 解析及 TUN 自动接线不在当前原生配置范围，组件测试不能替代这些能力的验收。
+Fake-IP 检查点由宿主通过 [SDK](SDK.md) 导入与导出，不由配置文件指定存储路径。上游主机名的 bootstrap 解析及系统 VPN/TUN 自动配置不在当前原生配置范围。
 
 ### 1.8 输入预算
 

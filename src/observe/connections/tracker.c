@@ -511,6 +511,7 @@ solaris_status_t solaris_tracker_admit(solaris_tracker_t *tracker, solaris_execu
                                                  .kind = options->kind,
                                                  .purpose = options->purpose,
                                                  .source = options->source,
+                                                 .original_target = options->target,
                                                  .target = options->target,
                                                  .dial_target = options->dial_target.family ? options->dial_target
                                                                                             : options->target,
@@ -581,7 +582,7 @@ void solaris_tracker_flow_target(solaris_tracked_flow_t *flow, const solaris_add
         return;
     assert(solaris_executor_is_owner(flow->outbound.owner));
     uv_mutex_lock(&flow->mutex);
-    flow->info.target = *target;
+    flow->info.original_target = flow->info.target = *target;
     uv_mutex_unlock(&flow->mutex);
 }
 void solaris_tracker_flow_open(solaris_tracked_flow_t *flow)
@@ -613,6 +614,12 @@ solaris_status_t solaris_tracker_attach_plan(solaris_tracked_flow_t *flow, solar
     flow->info.inbound_id = route->metadata.inbound_id;
     flow->info.source = route->metadata.source;
     flow->info.target = route->metadata.destination;
+    flow->info.original_target = route->metadata.original_destination.family ? route->metadata.original_destination :
+        route->metadata.destination;
+    flow->info.sniffed_target = route->metadata.sniffed;
+    flow->info.domain_source = route->metadata.domain_source;
+    if (!flow->info.domain_source && flow->info.target.family == SOLARIS_ADDRESS_DOMAIN)
+        flow->info.domain_source = SOLARIS_DOMAIN_EXPLICIT;
     flow->info.dial_target = route->dial_target;
     flow->info.rule_index = route->rule_index;
     uv_mutex_unlock(&flow->mutex);

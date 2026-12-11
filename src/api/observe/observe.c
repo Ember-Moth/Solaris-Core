@@ -60,9 +60,12 @@ static void connection(const solaris_connection_snapshot_t *source,
   COPY(pending_requests);
   COPY(active_channels);
   COPY(status);
+  COPY(domain_source);
 #undef COPY
   endpoint(&source->source, &out->source);
+  endpoint(&source->original_target, &out->original_target);
   endpoint(&source->target, &out->logical_target);
+  endpoint(&source->sniffed_target, &out->sniffed_target);
   endpoint(&source->dial_target, &out->dial_target);
   endpoint(&source->last_destination, &out->last_destination);
   endpoint(&source->last_peer, &out->last_peer);

@@ -126,6 +126,8 @@ static void restored(void *user, solaris_status_t status, const char *name, sola
             job->result.synthetic = original; job->result.synthetic_valid = 1; job->result.lease = lease;
             memset(&lease, 0, sizeof(lease));
             job->result.metadata.destination = target; job->result.dial_target = target;
+            job->result.metadata.domain_source = SOLARIS_DOMAIN_FAKEIP;
+            memset(&job->result.metadata.sniffed, 0, sizeof(job->result.metadata.sniffed));
             job->attempted = job->result.metadata.resolved_valid = 0; job->dns_min_rule = 0;
         }
     }
@@ -166,6 +168,10 @@ static void resolve_target(solaris_route_job_t *job)
         }
     } else if (job->settled && job->resolver) job->options.cancel_resolve(job->options.context, job->resolver);
 }
+static int route_only_domain(const solaris_route_job_t *job)
+{
+    return job->result.metadata.domain_source == SOLARIS_DOMAIN_SNIFF && !job->options.sniff_override_destination;
+}
 static solaris_status_t acquire(solaris_route_job_t *job, uint64_t target, uint64_t rule_index, int *skip_udp)
 {
     solaris_dial_plan_t plan = {0}; uint32_t capabilities = 0;
@@ -183,7 +189,8 @@ static solaris_status_t acquire(solaris_route_job_t *job, uint64_t target, uint6
     }
     job->result.plan = plan; job->result.rule_index = rule_index; job->result.effective_capabilities = capabilities;
     job->result.dial_target = job->result.metadata.destination;
-    if ((capabilities & SOLARIS_OUTBOUND_LOCAL_RESOLUTION) && job->result.metadata.resolved_valid &&
+    if (route_only_domain(job)) job->result.dial_target = job->result.metadata.original_destination;
+    else if ((capabilities & SOLARIS_OUTBOUND_LOCAL_RESOLUTION) && job->result.metadata.resolved_valid &&
         job->result.metadata.destination.family == SOLARIS_ADDRESS_DOMAIN)
         job->result.dial_target = job->result.metadata.resolved;
     settle(job, SOLARIS_OK); return SOLARIS_OK;
@@ -203,8 +210,10 @@ static int evaluate(solaris_route_job_t *job, uint32_t *out_rule)
                                 .network = job->result.metadata.network};
     int have_dst_ip = 0;
     uint32_t dst_min = floor;
-    if (numeric(&job->result.metadata.destination)) {
-        flow.destination_ip = unmap(&job->result.metadata.destination);
+    const solaris_address_t *ip_target = route_only_domain(job) ? &job->result.metadata.original_destination :
+        &job->result.metadata.destination;
+    if (numeric(ip_target)) {
+        flow.destination_ip = unmap(ip_target);
         have_dst_ip = 1;
     } else if (job->result.metadata.resolved_valid) {
         flow.destination_ip = job->result.metadata.resolved;
@@ -238,6 +247,19 @@ static void run(void *context)
         restore_target(job); goto done;
     }
     job->restored = 1;
+    solaris_flow_metadata_t *metadata = &job->result.metadata;
+    if (metadata->domain_source == SOLARIS_DOMAIN_NONE && metadata->sniffed.family == SOLARIS_ADDRESS_DOMAIN) {
+        const char *end = memchr(metadata->sniffed.host, 0, sizeof(metadata->sniffed.host));
+        if (!end || solaris_domain_normalize(SOLARIS_DOMAIN_EXACT, metadata->sniffed.host,
+                (size_t)(end - metadata->sniffed.host), job->domain) != SOLARIS_OK) {
+            settle(job, SOLARIS_EINVAL); goto done;
+        }
+        metadata->sniffed.port = metadata->original_destination.port;
+        metadata->destination = metadata->sniffed;
+        metadata->domain_source = SOLARIS_DOMAIN_SNIFF;
+        metadata->resolved_valid = 0;
+        job->attempted = 0;
+    }
     if (job->options.mode != SOLARIS_MODE_RULE) {
         solaris_status_t rc = acquire(job, job->options.mode == SOLARIS_MODE_DIRECT ? job->options.direct_target : job->options.global_target,
             UINT64_MAX, NULL);
@@ -295,6 +317,9 @@ solaris_status_t solaris_route_start(const solaris_route_options_t *options, sol
     solaris_route_job_t *job = solaris_memory_allocate(solaris_executor_budget(options->owner), sizeof(*job));
     if (!job) return SOLARIS_ENOMEM;
     memset(job, 0, sizeof(*job)); job->options = *options; job->result.metadata = options->metadata;
+    job->result.metadata.original_destination = *target;
+    job->result.metadata.domain_source = numeric(target) ? SOLARIS_DOMAIN_NONE : SOLARIS_DOMAIN_EXPLICIT;
+    if (!numeric(target)) memset(&job->result.metadata.sniffed, 0, sizeof(job->result.metadata.sniffed));
     job->result.dial_target = options->metadata.destination; job->result.rule_index = UINT64_MAX;
     job->source_ip = numeric(&options->metadata.source) ? unmap(&options->metadata.source) : options->metadata.source;
     if (job->result.metadata.resolved_valid) {

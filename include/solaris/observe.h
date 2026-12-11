@@ -22,6 +22,12 @@ enum {
   SOLARIS_CONNECTION_CLOSING = 2,
   SOLARIS_CONNECTION_CLOSED = 3
 };
+enum {
+  SOLARIS_DOMAIN_NONE = 0,
+  SOLARIS_DOMAIN_EXPLICIT = 1,
+  SOLARIS_DOMAIN_FAKEIP = 2,
+  SOLARIS_DOMAIN_SNIFF = 3
+};
 /* Text is a numeric IP or original domain, without credentials or a URL.
  * An empty host and zero port mean the endpoint is not known yet. */
 typedef struct solaris_endpoint {
@@ -31,9 +37,9 @@ typedef struct solaris_endpoint {
 typedef struct solaris_connection_info {
   solaris_connection_id_t key;
   uint64_t config_revision, selection_revision, inbound_id, rule_index, node_id;
-  uint32_t worker_id, kind, purpose, state;
-  solaris_endpoint_t source, logical_target, dial_target, last_destination,
-      last_peer;
+  uint32_t worker_id, kind, purpose, state, domain_source;
+  solaris_endpoint_t source, original_target, logical_target, sniffed_target,
+      dial_target, last_destination, last_peer;
   uint64_t created_ns, opened_ns, closed_ns;
   uint64_t bytes_read, bytes_written, packets_read, packets_written;
   uint64_t accepted_writes, write_failures, rejections;

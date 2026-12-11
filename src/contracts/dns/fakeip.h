@@ -1,6 +1,7 @@
 #ifndef SOLARIS_DNS_FAKEIP_H
 #define SOLARIS_DNS_FAKEIP_H
 
+#include <solaris/config.h>
 #include "contracts/io/address.h"
 #include "contracts/io/buffer.h"
 #include "runtime/executor/executor.h"
@@ -20,10 +21,6 @@ typedef struct solaris_fakeip_options {
     uint32_t entry_limit; /* Combined families, 1..65536. */
     uint64_t quarantine_ms, pool_epoch;
 } solaris_fakeip_options_t;
-typedef struct solaris_fakeip_manifest {
-    uint64_t pool_epoch, seal_id, latest_seal_id;
-    int clean;
-} solaris_fakeip_manifest_t;
 
 /* Mutable store operations are owner-only. No timer, file I/O or automatic
  * executor scope is created. The service stops/drains this store before its
@@ -83,11 +80,16 @@ solaris_status_t solaris_fakeip_collect(solaris_fakeip_store_t *store, size_t *r
  * Import requires a never-used, empty, stopped store. Host must independently
  * obtain its latest committed clean manifest: epoch/seal/latest must match.
  * Import never replaces existing state, even after collect has emptied it.
- * Remaining durations restart conservatively; no wall clock is consulted. */
+ * Remaining durations restart conservatively; no wall clock is consulted.
+ * The control owner may seal only while the executor is quiescent and its
+ * lifecycle serialized. On delivery, advance the seal ID via commit_seal;
+ * cancellation before delivery leaves the previous seal ID intact. */
 solaris_status_t solaris_fakeip_seal(solaris_fakeip_store_t *store, uint64_t seal_id,
-                                   solaris_buffer_t **out);
+                                   solaris_buffer_t **out, solaris_fakeip_checkpoint_manifest_t *manifest);
+/* After successful seal and with unchanged lifecycle; no locks/allocations. */
+void solaris_fakeip_commit_seal(solaris_fakeip_store_t *store, uint64_t seal_id);
 solaris_status_t solaris_fakeip_import(solaris_fakeip_store_t *store,
                                      const void *bytes, size_t length,
-                                     const solaris_fakeip_manifest_t *manifest);
+                                     const solaris_fakeip_checkpoint_manifest_t *manifest);
 
 #endif

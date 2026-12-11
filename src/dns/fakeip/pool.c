@@ -302,16 +302,21 @@ static uint64_t checksum(const uint8_t *p, size_t length)
     const uint8_t zero[8] = {0}; h = hash_bytes(h, zero, sizeof(zero));
     return hash_bytes(h, p + HEADER_SIZE, length - HEADER_SIZE);
 }
-solaris_status_t solaris_fakeip_seal(solaris_fakeip_store_t *s, uint64_t seal, solaris_buffer_t **out)
+solaris_status_t solaris_fakeip_seal(solaris_fakeip_store_t *s, uint64_t seal, solaris_buffer_t **out,
+    solaris_fakeip_checkpoint_manifest_t *manifest)
 {
     if (!out) return SOLARIS_EINVAL;
     *out = NULL;
-    solaris_status_t rc = owner(s); if (rc != SOLARIS_OK) return rc;
+    /* Engine export runs on control while workers are parked; START and STOP
+     * are serialized on that same control owner. Normal users stay on owner. */
+    if (!s) return SOLARIS_EINVAL;
+    if (!solaris_executor_is_owner(s->options.owner) && !solaris_executor_is_quiescent(s->options.owner))
+        return SOLARIS_ETHREAD;
     if (s->running || has_pins(s)) return SOLARIS_EBUSY;
     if (!s->initialized || !seal || seal <= s->last_seal) return SOLARIS_EACCESS;
     uint64_t now = now_ms(s); observe_all(s, now);
     size_t length = HEADER_SIZE + (size_t)s->count * RECORD_SIZE;
-    solaris_buffer_t *buffer; rc = solaris_buffer_allocate(s->options.budget, length, &buffer);
+    solaris_buffer_t *buffer; solaris_status_t rc = solaris_buffer_allocate(s->options.budget, length, &buffer);
     if (rc != SOLARIS_OK) return rc;
     uint8_t *p = solaris_buffer_mutable_data(buffer); memset(p, 0, length);
     memcpy(p, "SLRFIP01", 8u); put32(p + 8, 1u); put32(p + 12, HEADER_SIZE); put64(p + 16, length);
@@ -328,21 +333,30 @@ solaris_status_t solaris_fakeip_seal(solaris_fakeip_store_t *s, uint64_t seal, s
         size_t n = strlen(e->name); put32(r + 24, (uint32_t)n); memcpy(r + 32, e->name, n);
     }
     put64(p + 120, checksum(p, length)); (void)solaris_buffer_set_length(buffer, length); solaris_buffer_publish(buffer);
-    s->last_seal = seal; *out = buffer; return SOLARIS_OK;
+    if (manifest) *manifest = (solaris_fakeip_checkpoint_manifest_t){s->options.pool_epoch, seal, seal, 1};
+    *out = buffer; return SOLARIS_OK;
 }
-solaris_status_t solaris_fakeip_import(solaris_fakeip_store_t *s, const void *bytes, size_t length, const solaris_fakeip_manifest_t *manifest)
+void solaris_fakeip_commit_seal(solaris_fakeip_store_t *s, uint64_t seal)
+{
+    assert(!s->running && seal > s->last_seal);
+    s->last_seal = seal;
+}
+solaris_status_t solaris_fakeip_import(solaris_fakeip_store_t *s, const void *bytes, size_t length,
+    const solaris_fakeip_checkpoint_manifest_t *manifest)
 {
     solaris_status_t rc = owner(s); if (rc != SOLARIS_OK) return rc;
     if (s->initialized || s->running || s->count) return SOLARIS_EBUSY;
-    if (!bytes || length < HEADER_SIZE || length > HEADER_SIZE + (size_t)s->options.entry_limit * RECORD_SIZE || !manifest) return SOLARIS_EINVAL;
+    if (length > SOLARIS_FAKEIP_CHECKPOINT_MAX_BYTES) return SOLARIS_EOVERFLOW;
+    if (!bytes || length < HEADER_SIZE || !manifest) return SOLARIS_EINVAL;
     const uint8_t *p = bytes;
     if (memcmp(p, "SLRFIP01", 8u) || get32(p + 8) != 1u || get32(p + 12) != HEADER_SIZE ||
-        get64(p + 16) != length || get32(p + 48) != s->options.entry_limit || get32(p + 52) > s->options.entry_limit ||
+        get64(p + 16) != length || get32(p + 48) > ENTRY_LIMIT || get32(p + 52) > get32(p + 48) ||
         length != HEADER_SIZE + (size_t)get32(p + 52) * RECORD_SIZE || !zeroes(p + 104, 16u) ||
         get64(p + 120) != checksum(p, length)) return SOLARIS_EINVAL;
     if (manifest->clean != 1 || !manifest->seal_id || manifest->pool_epoch != s->options.pool_epoch ||
         manifest->seal_id != manifest->latest_seal_id || get64(p + 24) != manifest->pool_epoch ||
         get64(p + 32) != manifest->seal_id || get64(p + 40) != s->options.quarantine_ms ||
+        get32(p + 48) != s->options.entry_limit ||
         memcmp(p + 56, s->options.ipv4.first.ip, 16u) || get32(p + 72) != s->options.ipv4.count ||
         memcmp(p + 76, s->options.ipv6.first.ip, 16u) || get32(p + 92) != s->options.ipv6.count) return SOLARIS_EACCESS;
     uint32_t c4 = get32(p + 96), c6 = get32(p + 100);
