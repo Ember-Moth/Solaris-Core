@@ -241,8 +241,9 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
             LABELS "m3;M3-D03;M3-D04;M3-D06;M3-L02;M3-L03")
     endif()
     # A running DNS service follows committed host networks; system servers
-    # from the snapshots are plain UDP.
-    if("dns_udp" IN_LIST solaris_enabled_modules)
+    # from the snapshots are plain UDP. Its config compiles the built-in
+    # DIRECT/REJECT nodes, like config_dns_contract.
+    if("dns_udp" IN_LIST solaris_enabled_modules AND SOLARIS_ENABLE_DIRECT AND SOLARIS_ENABLE_BLOCK)
         add_executable(solaris_config_dns_network_tests tests/contracts/runtime/config_dns_network.c)
         solaris_configure_target(solaris_config_dns_network_tests)
         target_include_directories(solaris_config_dns_network_tests PRIVATE src tests "${PROJECT_BINARY_DIR}/generated")
