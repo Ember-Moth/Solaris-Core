@@ -88,9 +88,20 @@ static void exchanges(environment_t *env, const char *root)
         CHECK(snprintf(name, sizeof(name), "second-%d.bin", index) > 0); save(root, name, encoded); solaris_buffer_release(encoded);
         CHECK(ops->carrier_raw->requested(state) == (index < 3 ? SOLARIS_STREAM_RAW_WRITE : 0u));
         ops->carrier_raw->applied(state, SOLARIS_STREAM_RAW_WRITE);
-        encoded = encode(env, state, application, app_size);
+        solaris_buffer_t *plain = NULL;
+        CHECK(solaris_buffer_copy(env->budget, application, app_size, &plain) == SOLARIS_OK);
+        solaris_slice_t whole = {plain, 0u, app_size}, part = {plain, 1u, app_size - 1u};
+        env->fail = 1;
+        CHECK(ops->encode(state, &whole, &encoded) == SOLARIS_OK && encoded == plain && env->fail);
+        solaris_buffer_release(plain);
         CHECK(solaris_buffer_length(encoded) == app_size && memcmp(solaris_buffer_data(encoded), application, app_size) == 0);
+        solaris_buffer_t *partial = NULL;
+        CHECK(ops->encode(state, &part, &partial) == SOLARIS_ENOMEM && partial == NULL);
+        CHECK(ops->encode(state, &part, &partial) == SOLARIS_OK && partial != encoded);
         solaris_buffer_release(encoded);
+        CHECK(solaris_buffer_length(partial) == part.length &&
+              memcmp(solaris_buffer_data(partial), application + 1u, part.length) == 0);
+        solaris_buffer_release(partial);
         CHECK(snprintf(name, sizeof(name), "tail-%d.bin", index) > 0); size = load(root, name, response, sizeof(response));
         memcpy(expected, application, app_size); memcpy(expected + app_size, application, app_size);
         CHECK(parse(env, state, response, size, expected, 2u * app_size, 1) == SOLARIS_OK);

@@ -47,11 +47,21 @@ solaris_status_t solaris_vless_response(const uint8_t *wire, size_t size, size_t
     if (size < length) return SOLARIS_EAGAIN;
     *consumed = length; return SOLARIS_OK;
 }
+solaris_status_t solaris_vless_encode_payload(solaris_budget_t *budget, const solaris_slice_t *plain,
+    solaris_buffer_t **out)
+{
+    if (plain->length == 0u) { *out = NULL; return SOLARIS_OK; }
+    if (plain->offset == 0u && plain->length == solaris_buffer_length(plain->buffer)) {
+        solaris_buffer_retain(plain->buffer);
+        /* The codec returns an owned reference, but the bytes stay published. */
+        *out = (solaris_buffer_t *)plain->buffer;
+        return SOLARIS_OK;
+    }
+    return solaris_buffer_copy(budget, solaris_buffer_data(plain->buffer) + plain->offset, plain->length, out);
+}
 static solaris_status_t codec_encode(void *state, const solaris_slice_t *plain, solaris_buffer_t **out)
 {
-    vless_codec_t *codec = state;
-    if (plain->length == 0u) { *out = NULL; return SOLARIS_OK; }
-    return solaris_buffer_copy(codec->budget, solaris_buffer_data(plain->buffer) + plain->offset, plain->length, out);
+    return solaris_vless_encode_payload(((vless_codec_t *)state)->budget, plain, out);
 }
 static solaris_status_t codec_decode(void *state, const uint8_t *wire, size_t size, size_t *consumed, solaris_buffer_t **out)
 {

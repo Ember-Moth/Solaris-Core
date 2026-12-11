@@ -73,8 +73,8 @@ static solaris_status_t encode(void *state, const solaris_slice_t *plain, solari
     vision_codec_t *codec = state; *out = NULL;
     if (!codec->started) return SOLARIS_EBUSY;
     if (plain->length == 0u) return SOLARIS_OK;
+    if (!codec->tx_padding) return solaris_vless_encode_payload(codec->budget, plain, out);
     const uint8_t *input = solaris_buffer_data(plain->buffer) + plain->offset;
-    if (!codec->tx_padding) return solaris_buffer_copy(codec->budget, input, plain->length, out);
     size_t frames = plain->length / VISION_CHUNK + (plain->length % VISION_CHUNK != 0u);
     if (frames > (SIZE_MAX - plain->length) / (5u + VISION_PADDING_MAX)) return SOLARIS_EOVERFLOW;
     size_t capacity = plain->length + frames * (5u + VISION_PADDING_MAX);
