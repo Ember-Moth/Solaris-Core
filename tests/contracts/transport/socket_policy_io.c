@@ -318,7 +318,18 @@ static void run(uint32_t family, uint32_t kind, int mode)
         if (mode == SUCCESS || mode == RETRY) {
             CHECK(wait_readable(env.peer, 5000) == 1);
             int connection = env.peer;
-            if (kind == SOLARIS_SOCKET_TCP) { connection = accept(env.peer, NULL, NULL); CHECK(connection >= 0 && wait_readable(connection, 5000) == 1); }
+            if (kind == SOLARIS_SOCKET_TCP) {
+                connection = accept(env.peer, NULL, NULL);
+                CHECK(connection >= 0);
+                /* The peer lives in this process and may reuse the closed
+                 * policy FD before on_close checks that it was released. */
+                if (connection == env.duplicate) {
+                    int moved = fcntl(connection, F_DUPFD_CLOEXEC, connection + 1);
+                    CHECK(moved >= 0 && close(connection) == 0);
+                    connection = moved;
+                }
+                CHECK(wait_readable(connection, 5000) == 1);
+            }
             char payload[4]; struct sockaddr_storage source; socklen_t length = sizeof(source);
             ssize_t received = kind == SOLARIS_SOCKET_TCP ? recv(connection, payload, sizeof(payload), 0) :
                 recvfrom(connection, payload, sizeof(payload), 0, (struct sockaddr *)&source, &length);
