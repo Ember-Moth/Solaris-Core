@@ -111,9 +111,10 @@ static solaris_status_t route(void *context, solaris_executor_t *owner, const so
         .mode = SOLARIS_MODE_DIRECT, .direct_target = 1};
     return SOLARIS_OK;
 }
-static solaris_status_t emit(void *context, const uint8_t *data, size_t size)
+static solaris_status_t emit(void *context, const solaris_buffer_t *packet)
 {
     fixture_t *f = context;
+    const uint8_t *data = solaris_buffer_data(packet); size_t size = solaris_buffer_length(packet);
     CHECK(solaris_executor_current() == f->workers[0]);
     solaris_ip_packet_t ip;
     CHECK(solaris_ip_parse(data, size, 1, &ip) == SOLARIS_OK && ip.payload_length == 1 && data[ip.payload_offset] == 'a');

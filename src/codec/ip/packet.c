@@ -101,6 +101,35 @@ void solaris_ip_rewrite_fields(uint8_t *p, const solaris_ip_packet_t *ip,
         write16(p + ip->transport_offset + 2, destination->port);
     }
 }
+/* RFC 1624 equation 3: add the complement of each old word and the
+ * replacement word to the complement of the old checksum. */
+static uint32_t checksum_delta(const uint8_t *old, const uint8_t *next, size_t length)
+{
+    uint32_t delta = 0;
+    for (size_t i = 0; i < length; i += 2u)
+        delta += (uint16_t)~read16(old + i) + (uint32_t)read16(next + i);
+    return delta;
+}
+void solaris_ip_rewrite_incremental(uint8_t *p, const solaris_ip_packet_t *ip,
+    const solaris_address_t *source, const solaris_address_t *destination)
+{
+    int v4 = ip->source.family == SOLARIS_ADDRESS_IPV4;
+    size_t offset = v4 ? 12u : 8u, length = v4 ? 4u : 16u;
+    uint32_t delta = checksum_delta(p + offset, source->ip, length) +
+        checksum_delta(p + offset + length, destination->ip, length);
+    if (v4) write16(p + 10, (uint16_t)~solaris_checksum_fold((uint16_t)~read16(p + 10) + delta));
+    uint8_t *t = p + ip->transport_offset;
+    int udp = ip->protocol == SOLARIS_IP_UDP;
+    uint8_t *field = t + (udp ? 6u : 16u);
+    uint16_t checksum = read16(field);
+    if (!udp || !v4 || checksum != 0u) {
+        delta += (uint16_t)~read16(t) + (uint32_t)source->port;
+        delta += (uint16_t)~read16(t + 2) + (uint32_t)destination->port;
+        checksum = (uint16_t)~solaris_checksum_fold((uint16_t)~checksum + delta);
+        write16(field, udp && checksum == 0u ? UINT16_MAX : checksum);
+    }
+    solaris_ip_rewrite_fields(p, ip, source, destination);
+}
 solaris_status_t solaris_ip_rewrite(uint8_t *p, size_t n,
                                     const solaris_address_t *source, const solaris_address_t *destination)
 {

@@ -2,14 +2,31 @@
 # Build each throwaway prototype in its own tree, then run the privileged matrix.
 set -euo pipefail
 
-if [[ $# != 1 || $1 == --help ]]; then
-    echo "Usage: bash $0 OUTPUT.jsonl | --build-only" >&2
+usage() {
+    echo "Usage: bash $0 [--measure-only] OUTPUT.jsonl [VARIANT...] | --build-only [VARIANT...]" >&2
     exit 2
-fi
+}
+[[ $# -gt 0 && $1 != --help ]] || usage
 repo=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 vm=solaris-linux
+mode=$1
+shift
+case $mode in
+    --build-only) ;;
+    --measure-only) [[ $# -gt 0 ]] || usage; output=$1; shift ;;
+    --*) usage ;;
+    *) output=$mode ;;
+esac
 variants=(window-256k window-1m mss-8940 no-timestamps no-rx-checksum cwnd-peer)
+if [[ $# -gt 0 ]]; then variants=("$@"); fi
+for variant in "${variants[@]}"; do
+    if [[ ! $variant =~ ^[a-z0-9][a-z0-9-]*$ || ! -f "$repo/tests/bench/lwip-prototypes/$variant.patch" ]]; then
+        echo "Unknown prototype: $variant" >&2
+        exit 2
+    fi
+done
 
+if [[ $mode != --measure-only ]]; then
 limactl shell "$vm" -- bash -c 'exec bash -s -- "$@"' bash "$repo" "${variants[@]}" >&2 <<'BUILD'
 set -euo pipefail
 repo=$1
@@ -28,13 +45,14 @@ for name in baseline "$@"; do
     cmake --build build-perf --target solaris_bench_host --parallel 4
 done
 BUILD
+fi
 
-if [[ $1 == --build-only ]]; then
+if [[ $mode == --build-only ]]; then
     exit 0
 fi
 
 python3 -c 'import fcntl,subprocess,sys; f=open(sys.argv[1],"w"); fcntl.flock(f,fcntl.LOCK_EX); sys.exit(subprocess.call(sys.argv[2:]))' \
-    /tmp/solaris-bench.lock limactl shell "$vm" -- bash -c 'exec bash -s -- "$@"' bash "${variants[@]}" > "$1" <<'MEASURE'
+    /tmp/solaris-bench.lock limactl shell "$vm" -- bash -c 'exec bash -s -- "$@"' bash "${variants[@]}" > "$output" <<'MEASURE'
 set -euo pipefail
 cd "$HOME/solaris-tunperf-proto-baseline"
 host=build-perf/tests/bench/solaris_bench_host

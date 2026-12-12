@@ -18,7 +18,12 @@ solaris_status_t solaris_ip_parse(const uint8_t *packet, size_t length,
  * Only for a private consumer that does not verify the rewritten bytes. */
 void solaris_ip_rewrite_fields(uint8_t *packet, const solaris_ip_packet_t *parsed,
                                const solaris_address_t *source, const solaris_address_t *destination);
-/* In-place tuple rewrite with complete IPv4/TCP/UDP checksum repair. */
+/* Rewrite TCP/UDP addresses and ports with same-family replacements, using
+ * metadata for the exact packet. Adjust existing checksums without reading
+ * payload; IPv4 UDP's absent checksum stays absent. Not a validator. */
+void solaris_ip_rewrite_incremental(uint8_t *packet, const solaris_ip_packet_t *parsed,
+    const solaris_address_t *source, const solaris_address_t *destination);
+/* In-place tuple rewrite with complete checksum recomputation. */
 solaris_status_t solaris_ip_rewrite(uint8_t *packet, size_t length,
                                     const solaris_address_t *source,
                                     const solaris_address_t *destination);

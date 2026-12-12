@@ -124,6 +124,7 @@
 #define pbuf_copy_partial solaris_lwip_pbuf_copy_partial
 #define pbuf_copy_partial_pbuf solaris_lwip_pbuf_copy_partial_pbuf
 #define pbuf_dechain solaris_lwip_pbuf_dechain
+#define pbuf_fill_chksum solaris_lwip_pbuf_fill_chksum
 #define pbuf_free solaris_lwip_pbuf_free
 #define pbuf_free_header solaris_lwip_pbuf_free_header
 #define pbuf_free_ooseq solaris_lwip_pbuf_free_ooseq

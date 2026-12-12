@@ -1,0 +1,16 @@
+Subject: proto: try 65535-byte lwIP TCP windows without scaling
+
+diff --git a/src/stack/tun/lwip/port/lwipopts.h b/src/stack/tun/lwip/port/lwipopts.h
+--- a/src/stack/tun/lwip/port/lwipopts.h
++++ b/src/stack/tun/lwip/port/lwipopts.h
+@@ -51,6 +51,8 @@
+ #define TCP_MSS 8960
+-#define TCP_WND 32768
+-#define TCP_SND_BUF 32768
++#define TCP_WND 65535
++#define TCP_SND_BUF 65535
++/* Keep the baseline low-water mark below lwIP's 16-bit bound. */
++#define TCP_SNDLOWAT ((2 * TCP_MSS) + 1)
+ #define TCP_SND_QUEUELEN 128
+ #define TCP_QUEUE_OOSEQ 1
+ #define TCP_OOSEQ_MAX_BYTES 32768

@@ -102,8 +102,11 @@ static void start(void *context, solaris_status_t status)
         CHECK(e->submitted == SOLARIS_OK && strcmp(solaris_tun_device_name(e->device), "Solaris") == 0);
         if (e->mode == IMMEDIATE_CLOSE) solaris_tun_device_close(e->device);
         if (e->mode == RING_ECHO || e->mode == CLOSE_QUEUE || e->mode == STOP_QUEUE || e->mode == SEND_ERROR) {
-            CHECK(solaris_tun_device_write(e->device, e->packet, sizeof(e->packet)) == SOLARIS_OK);
-            CHECK(solaris_tun_device_write(e->device, e->packet, sizeof(e->packet)) == SOLARIS_EAGAIN);
+            solaris_buffer_t *buffer;
+            CHECK(solaris_buffer_copy(e->budget, e->packet, sizeof(e->packet), &buffer) == SOLARIS_OK);
+            CHECK(solaris_tun_device_write(e->device, buffer) == SOLARIS_OK);
+            CHECK(solaris_tun_device_write(e->device, buffer) == SOLARIS_EAGAIN);
+            solaris_buffer_release(buffer);
         }
     }
     solaris_test_event_signal(&e->ready);

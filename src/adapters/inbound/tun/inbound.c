@@ -63,15 +63,16 @@ static void finished(void *context)
     if (tun->options.parent) solaris_scope_release(tun->options.parent);
     solaris_memory_free(tun);
 }
-static solaris_status_t emit(void *context, const uint8_t *packet, size_t length)
+static solaris_status_t emit(void *context, const solaris_buffer_t *packet)
 {
     solaris_tun_t *tun = context;
+    size_t length = solaris_buffer_length(packet);
     if (tun->scope.cancelled) return SOLARIS_ECLOSED;
     if (length > tun->options.mtu) return SOLARIS_EMSGSIZE;
     if (!tun->device && !tun->options.emit) return SOLARIS_EAGAIN;
     tun->emitting++;
-    solaris_status_t rc = tun->device ? solaris_tun_device_write(tun->device, packet, length) :
-        tun->options.emit(tun->options.context, packet, length);
+    solaris_status_t rc = tun->device ? solaris_tun_device_write(tun->device, packet) :
+        tun->options.emit(tun->options.context, packet);
     tun->emitting--;
     if (rc == SOLARIS_OK) { tun->stats.packets_out++; tun->stats.bytes_out += length; }
     else if (rc == SOLARIS_EAGAIN || rc == SOLARIS_ENOMEM) tun->stats.congested++;
@@ -165,19 +166,19 @@ static solaris_status_t emit_udp(solaris_tun_t *tun, const solaris_buffer_t *buf
 {
     size_t length = solaris_buffer_length(buffer);
     const uint8_t *packet = solaris_buffer_data(buffer);
-    if (length <= tun->options.mtu) return emit(tun, packet, length);
+    if (length <= tun->options.mtu) return emit(tun, buffer);
     int v4 = (packet[0] >> 4u) == 4u;
     size_t header = v4 ? 20u : 40u, fragment_header = v4 ? 20u : 48u;
     size_t chunk = ((tun->options.mtu - fragment_header) / 8u) * 8u;
-    solaris_buffer_t *fragment;
-    solaris_status_t rc = solaris_buffer_allocate(solaris_executor_budget(tun->scope.owner), tun->options.mtu, &fragment);
-    if (rc != SOLARIS_OK) return rc;
-    uint8_t *p = solaris_buffer_mutable_data(fragment);
     uint32_t id = ++tun->fragment_id;
     for (size_t offset = 0; offset < length - header;) {
         size_t n = length - header - offset;
         if (n > chunk) n = chunk;
         int more = offset + n < length - header;
+        solaris_buffer_t *fragment;
+        solaris_status_t rc = solaris_buffer_allocate(solaris_executor_budget(tun->scope.owner), n + fragment_header, &fragment);
+        if (rc != SOLARIS_OK) return rc;
+        uint8_t *p = solaris_buffer_mutable_data(fragment);
         memcpy(p, packet, header);
         if (v4) {
             put16(p + 2, (uint16_t)(n + fragment_header)); put16(p + 4, (uint16_t)id);
@@ -188,11 +189,13 @@ static solaris_status_t emit_udp(solaris_tun_t *tun, const solaris_buffer_t *buf
             put16(p + 42, (uint16_t)(offset | (more ? 1u : 0u))); put32(p + 44, id);
         }
         memcpy(p + fragment_header, packet + header + offset, n);
-        rc = emit(tun, p, n + fragment_header);
-        if (rc != SOLARIS_OK) break;
+        (void)solaris_buffer_set_length(fragment, n + fragment_header);
+        rc = emit(tun, fragment);
+        solaris_buffer_release(fragment);
+        if (rc != SOLARIS_OK) return rc;
         offset += n;
     }
-    solaris_buffer_release(fragment); return rc;
+    return SOLARIS_OK;
 }
 static solaris_status_t reply_packet(solaris_tun_t *tun, const solaris_address_t *source,
     const solaris_address_t *peer, const solaris_slice_t *payload)
@@ -556,7 +559,10 @@ static solaris_status_t input_packet(solaris_tun_t *tun, const uint8_t *packet, 
                 uint8_t *p = solaris_buffer_mutable_data(reply); memcpy(p, packet, length);
                 p[ip.transport_offset] = ip.protocol == SOLARIS_IP_ICMP ? 0u : 129u;
                 rc = solaris_ip_rewrite(p, length, &ip.destination, &ip.source);
-                if (rc == SOLARIS_OK) rc = emit(tun, p, length);
+                if (rc == SOLARIS_OK) {
+                    (void)solaris_buffer_set_length(reply, length);
+                    rc = emit(tun, reply);
+                }
                 solaris_buffer_release(reply);
             }
         }

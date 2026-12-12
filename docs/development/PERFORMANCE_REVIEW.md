@@ -447,3 +447,43 @@ python3 tests/bench/tun_real_summary.py < /tmp/solaris-tun-release-ab.jsonl > /t
 - `sudo SOLARIS_TEST_REAL_TUN=1` 的 `tun_linux_real_contract` 在 B 上 lwIP 与 system 均通过（未显式配置监听 MTU，走新默认 9000）。
 
 全部验收门槛通过。主机同时有其它构建与基准运行，绝对中位数在不同轮之间漂移，结论只取同格成对变化。
+
+### 数据路径 CPU
+
+对 `69dac8a`：system 的映射扫描移到定时器，包路径使用四元组/端口索引并检查命中项的期限；两种栈保留入站验证，外发改用增量校验和更新。lwIP 在 `tcp_write` 拷贝时累计校验和，输出只把 pbuf 链复制到设备队列持有的同一个缓冲区，队列不再复制或逐包分配节点（Wintun 仍须复制到驱动专用 ring）。64 KiB 与 128 KiB 窗口是独立原型，不更改生产配置。
+
+从改动所在的 worktree 在 macOS 主机运行（Lima 来宾需 `sudo -n`，脚本持有宿主锁；已用 `--build-only` 准备过工件时可改用 `--measure-only`）：
+
+```sh
+bash tests/bench/tun_real_release_lima.sh 69dac8a tun-cpu-ab.jsonl
+bash tests/bench/tun_real_ab_lima.sh tun-window-ab.jsonl window-64k window-128k
+python3 tests/bench/tun_real_summary.py < tun-cpu-ab.jsonl > tun-cpu-ab.csv
+```
+
+A=`69dac8a`，B=本改动，Lima Linux aarch64 真实 TUN FD，两端内核 TCP，veth MTU 1500，每格 5 对 AB/BA、256 MiB；201/201 成功。本轮宿主同时有其它构建，绝对吞吐低于上一节，只取同格成对变化。`/` 前后为 1 / 8 流：
+
+| 栈 / MTU / 方向 | 配对吞吐 | 配对 CPU/MiB |
+| --- | ---: | ---: |
+| lwIP 1500 下载 | +23.7% / −0.2% | −16.3% / −15.1% |
+| lwIP 1500 上传 | +9.6% / +2.5% | −8.0% / −3.6% |
+| lwIP 9000 下载 | +13.8% / +2.7% | −8.6% / −16.0% |
+| lwIP 9000 上传 | +27.4% / +11.8% | −21.8% / −10.6% |
+| system 1500 下载 | +23.9% / +24.8% | −19.7% / −19.5% |
+| system 1500 上传 | +30.9% / +20.6% | −23.9% / −16.8% |
+| system 9000 下载 | +3.8% / +34.0% | −13.8% / −31.9% |
+| system 9000 上传 | +22.4% / +28.2% | −24.6% / −13.9% |
+
+- 16 格 CPU/MiB 全部下降，吞吐 15 格上升、1 格持平。system 收益最大，与采样中映射扫描（5–6%）和改写重算校验（约一半的 9–12%）被去掉一致。
+- 单段丢包 stall 中位 203 → 205 ms（MTU 1500）、202 → 203 ms（MTU 9000），已建立空闲自愿切换 4.1–4.2 次/s，引擎预算峰值各格持平。
+- `sudo SOLARIS_TEST_REAL_TUN=1` 的 `tun_linux_real_contract` 在 B 上通过。
+
+窗口原型以本改动为基线（A=32 KiB，B=原型），同口径 5 对：
+
+| 原型 / MTU | 下载 1 / 8 流 | 上传 1 / 8 流 |
+| --- | ---: | ---: |
+| 64 KiB / 1500 | +24.3% / **−33.3%** | +22.7% / +3.8% |
+| 64 KiB / 9000 | +60.0% / +1.3% | +27.4% / −1.4% |
+| 128 KiB / 1500 | +47.3% / **−56.6%** | +29.1% / +9.8% |
+| 128 KiB / 9000 | +123.8% / **−79.6%** | +64.6% / +25.8% |
+
+单流收益很大，但 8 流下载仍明显退化，128 KiB 的 8 流下载预算峰值约 1.3×。与上一节结论一致：不改生产窗口，先查多流下载在大窗口下退化的原因。

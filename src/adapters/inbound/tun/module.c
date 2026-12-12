@@ -240,10 +240,10 @@ static solaris_status_t capture(void *context, solaris_inbound_admission_t *out)
     return module->capture(module->source, out);
 }
 
-static solaris_status_t emit(void *context, const uint8_t *packet, size_t length)
+static solaris_status_t emit(void *context, const solaris_buffer_t *packet)
 {
     tun_module_t *module = context;
-    return module->attachment->emit(module->attachment->context, packet, length);
+    return module->attachment->emit(module->attachment->context, solaris_buffer_data(packet), solaris_buffer_length(packet));
 }
 
 static void closed(void *context, const solaris_tun_snapshot_t *snapshot, solaris_status_t status)

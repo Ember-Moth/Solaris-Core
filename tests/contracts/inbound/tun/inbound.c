@@ -63,9 +63,10 @@ static void status_event(fixture_t *test, uint8_t type, uint32_t id, solaris_sta
     put32(p + 4, (uint32_t)status);
     event(test, type, p, sizeof(p));
 }
-static solaris_status_t emit(void *context, const uint8_t *bytes, size_t length)
+static solaris_status_t emit(void *context, const solaris_buffer_t *packet)
 {
     fixture_t *test = context;
+    const uint8_t *bytes = solaris_buffer_data(packet); size_t length = solaris_buffer_length(packet);
     if (test->mode == 1)
         return SOLARIS_EAGAIN;
     if (test->mode == 2)

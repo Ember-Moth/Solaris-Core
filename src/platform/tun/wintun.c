@@ -45,9 +45,11 @@ static void retry(uv_timer_t *timer) { wintun_device_t *w = timer->data; schedul
 static void flush(wintun_device_t *w)
 {
     solaris_tun_device_t *d = &w->device;
-    for (unsigned int count = 0u; count < 32u && !d->closing && d->head != NULL; ++count) {
+    for (unsigned int count = 0u; count < 32u && !d->closing && d->pending_packets != 0u; ++count) {
+        const solaris_buffer_t *queued = solaris_tun_device_peek(d);
+        size_t length = solaris_buffer_length(queued);
         solaris_status_t status = SOLARIS_OK;
-        uint8_t *packet = w->api.allocate(w->api.context, d->head->length, &status);
+        uint8_t *packet = w->api.allocate(w->api.context, length, &status);
         if (packet == NULL) {
             if (status == SOLARIS_EAGAIN) {
                 if (uv_timer_start(&w->retry, retry, 1u, 0u) != 0) solaris_tun_device_fail(d, SOLARIS_EIO);
@@ -55,10 +57,11 @@ static void flush(wintun_device_t *w)
             }
             solaris_tun_device_fail(d, status == SOLARIS_OK ? SOLARIS_EIO : status); return;
         }
-        memcpy(packet, d->head->data, d->head->length); w->api.send(w->api.context, packet); solaris_tun_device_pop(d);
+        /* Wintun sends only from its driver-owned ring. */
+        memcpy(packet, solaris_buffer_data(queued), length); w->api.send(w->api.context, packet); solaris_tun_device_pop(d);
     }
     solaris_tun_device_writable(d);
-    if (!d->closing && d->head != NULL) schedule(d);
+    if (!d->closing && d->pending_packets != 0u) schedule(d);
 }
 static void ready(uv_async_t *handle)
 {

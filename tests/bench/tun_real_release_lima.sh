@@ -3,19 +3,16 @@
 set -euo pipefail
 
 if [[ $# != 2 ]]; then
-    echo "Usage: bash $0 BASE_REF OUTPUT.jsonl | --build-only BASE_REF" >&2
+    echo "Usage: bash $0 BASE_REF OUTPUT.jsonl | --build-only BASE_REF | --measure-only OUTPUT.jsonl" >&2
     exit 2
 fi
 repo=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 vm=solaris-linux
-build_only=false
-base=$1
-if [[ $1 == --build-only ]]; then
-    build_only=true
-    base=$2
-fi
-base=$(git -C "$repo" rev-parse --verify --end-of-options "$base^{commit}")
-git -C "$repo" archive --format=tar "$base" | limactl shell "$vm" -- bash -lc '
+if [[ $1 != --measure-only ]]; then
+    base=$1
+    if [[ $1 == --build-only ]]; then base=$2; fi
+    base=$(git -C "$repo" rev-parse --verify --end-of-options "$base^{commit}")
+    git -C "$repo" archive --format=tar "$base" | limactl shell "$vm" -- bash -lc '
     set -euo pipefail
     mkdir -p ~/solaris-tunperf-release-a
     stage=$(mktemp -d "$HOME/solaris-tunperf-release-stage.XXXXXX")
@@ -25,7 +22,7 @@ git -C "$repo" archive --format=tar "$base" | limactl shell "$vm" -- bash -lc '
     rsync -a --checksum --no-times --delete --exclude "/build*" --exclude "/.git" --exclude "__pycache__" "$stage/" ~/solaris-tunperf-release-a/
 ' >&2
 
-limactl shell "$vm" -- bash -lc '
+    limactl shell "$vm" -- bash -lc '
     set -euo pipefail
     mkdir -p ~/solaris-tunperf-release-b
     rsync -a --checksum --no-times --delete --exclude "/build*" --exclude "/.git" --exclude "__pycache__" "$1/" ~/solaris-tunperf-release-b/
@@ -39,8 +36,8 @@ limactl shell "$vm" -- bash -lc '
         cmake --build build-perf --target solaris_bench_host --parallel 4
     done
 ' bash "$repo" >&2
-
-if $build_only; then exit 0; fi
+fi
+if [[ $1 == --build-only ]]; then exit 0; fi
 
 python3 -c 'import fcntl,subprocess,sys; f=open(sys.argv[1],"w"); fcntl.flock(f,fcntl.LOCK_EX); sys.exit(subprocess.call(sys.argv[2:]))' \
     /tmp/solaris-bench.lock limactl shell "$vm" -- bash -s > "$2" <<'MEASURE'

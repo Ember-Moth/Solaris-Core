@@ -10,16 +10,17 @@
 #define SYSTEM_QUARANTINE_NS UINT64_C(120000000000)
 enum { ENTRY_FREE, ENTRY_PENDING, ENTRY_ACCEPTED, ENTRY_CLOSING, ENTRY_DRAINING };
 typedef struct system_stack system_stack_t;
-typedef struct system_port { uint64_t available_ns; uint32_t owner; } system_port_t;
+typedef struct system_port { uint64_t available_ns; uint32_t owner; uint16_t next; } system_port_t;
 typedef struct system_family {
     system_stack_t *stack;
     solaris_tcp_listener_t *listener;
     solaris_address_t local, peer;
     system_port_t *ports;
-    uint16_t next_port;
+    uint16_t free_head, free_tail;
 } system_family_t;
 typedef struct system_child system_child_t;
 typedef struct system_entry {
+    struct system_entry *next, **link;
     system_stack_t *stack;
     system_family_t *family;
     solaris_address_t source, destination;
@@ -47,9 +48,9 @@ struct system_stack {
     solaris_tun_system_services_t services;
     system_child_t *children;
     system_family_t ipv4, ipv6;
-    system_entry_t *entries;
+    system_entry_t *entries, *free_entries, **buckets;
+    size_t bucket_mask;
     solaris_deadline_t *timer;
-    uint8_t *scratch;
     uint64_t generation;
     solaris_status_t status;
     int accepted, close_requested, processing;
@@ -61,15 +62,33 @@ static uint64_t later(uint64_t now, uint64_t duration)
 static uint64_t now_ns(system_stack_t *stack) { return solaris_executor_now_ns(stack->scope.owner); }
 static void touch(system_entry_t *entry, uint64_t now)
 { entry->expires_ns = later(now, entry->stack->options.idle_timeout_ms * UINT64_C(1000000)); }
-static void release_entry(system_entry_t *entry)
+static void release_entry(system_entry_t *entry, int exposed)
 {
     assert(entry->child == NULL);
-    system_port_t *port = &entry->family->ports[entry->port];
+    system_family_t *family = entry->family;
+    system_port_t *port = &family->ports[entry->port];
     assert(port->owner != 0u);
-    port->owner = 0u; port->available_ns = later(now_ns(entry->stack), SYSTEM_QUARANTINE_NS);
+    port->owner = 0u;
+    /* Quarantine deadlines are monotonic, so allocation only checks the head.
+     * Failed emission never exposed the port and can immediately reuse it. */
+    if (exposed) {
+        port->available_ns = later(now_ns(entry->stack), SYSTEM_QUARANTINE_NS);
+        port->next = 0u;
+        if (family->free_tail != 0u) family->ports[family->free_tail].next = entry->port;
+        else family->free_head = entry->port;
+        family->free_tail = entry->port;
+    } else {
+        port->available_ns = 0u; port->next = family->free_head;
+        if (family->free_tail == 0u) family->free_tail = entry->port;
+        family->free_head = entry->port;
+    }
+    *entry->link = entry->next;
+    if (entry->next != NULL) entry->next->link = entry->link;
     entry->state = ENTRY_FREE;
-    if (entry->admission.release) entry->admission.release(entry->admission.context);
+    entry->next = entry->stack->free_entries; entry->stack->free_entries = entry;
+    solaris_inbound_admission_t admission = entry->admission;
     entry->admission = (solaris_inbound_admission_t){0};
+    if (admission.release) admission.release(admission.context);
 }
 static void expire_entry(system_entry_t *entry, solaris_status_t status)
 {
@@ -77,16 +96,17 @@ static void expire_entry(system_entry_t *entry, solaris_status_t status)
     if (entry->child != NULL) {
         entry->state = ENTRY_CLOSING; entry->child->close_status = status;
         if (entry->child->stream != NULL) (void)solaris_stream_close(entry->child->stream);
-    } else release_entry(entry);
+    } else release_entry(entry, 1);
+}
+static int entry_live(system_entry_t *entry, uint64_t now)
+{
+    if (entry->state != ENTRY_PENDING && entry->state != ENTRY_ACCEPTED && entry->state != ENTRY_DRAINING) return 0;
+    if (now < entry->expires_ns) return 1;
+    expire_entry(entry, SOLARIS_ETIMEDOUT); return 0;
 }
 static void sweep(system_stack_t *stack, uint64_t now)
 {
-    for (size_t i = 0u; i < stack->options.flow_limit; ++i) {
-        system_entry_t *entry = &stack->entries[i];
-        if ((entry->state == ENTRY_PENDING || entry->state == ENTRY_ACCEPTED || entry->state == ENTRY_DRAINING) &&
-            now >= entry->expires_ns)
-            expire_entry(entry, SOLARIS_ETIMEDOUT);
-    }
+    for (size_t i = 0u; i < stack->options.flow_limit; ++i) (void)entry_live(&stack->entries[i], now);
 }
 static void close_status(system_stack_t *stack, solaris_status_t status)
 {
@@ -112,7 +132,7 @@ static void destroyed(void *context)
     if (stack->accepted) stack->options.on_close(stack->options.context, stack->status);
     if (stack->scope.owner && stack->options.parent) solaris_scope_release(stack->options.parent);
     solaris_memory_free(stack->ipv4.ports); solaris_memory_free(stack->ipv6.ports);
-    solaris_memory_free(stack->entries); solaris_memory_free(stack->scratch); solaris_memory_free(stack);
+    solaris_memory_free(stack->entries); solaris_memory_free(stack->buckets); solaris_memory_free(stack);
 }
 static solaris_status_t schedule_timer(system_stack_t *stack);
 static void timer(void *context, solaris_status_t status)
@@ -155,7 +175,9 @@ static void child_data(void *context, solaris_stream_t *stream, const solaris_bu
 {
     system_child_t *child = context; assert(child->stream == stream);
     if (!child_active(child)) return;
-    touch(child->entry, now_ns(child->stack));
+    uint64_t now = now_ns(child->stack);
+    if (!entry_live(child->entry, now)) return;
+    touch(child->entry, now);
     if (child->callbacks.on_data != NULL) child->callbacks.on_data(child->context, stream, buffer);
 }
 static void child_eof(void *context, solaris_stream_t *stream)
@@ -186,7 +208,7 @@ static void child_closed(void *context, solaris_stream_t *stream, solaris_status
              * A fixed bound prevents stray packets keeping the slot forever. */
             entry->state = ENTRY_DRAINING;
             entry->expires_ns = later(now_ns(child->stack), SYSTEM_QUARANTINE_NS);
-        } else release_entry(entry);
+        } else release_entry(entry, 1);
     }
     if (child->callbacks.on_close != NULL) child->callbacks.on_close(child->context, stream, status);
     child_unlink(child);
@@ -203,8 +225,8 @@ static solaris_status_t accepted(void *context, const solaris_address_t *peer, c
     assert(owner <= stack->options.flow_limit);
     system_entry_t *entry = &stack->entries[owner - 1u];
     uint64_t now = now_ns(stack);
-    if (entry->state != ENTRY_PENDING || entry->family != family || entry->port != peer->port) return SOLARIS_EACCESS;
-    if (now >= entry->expires_ns) { expire_entry(entry, SOLARIS_ETIMEDOUT); return SOLARIS_EACCESS; }
+    if (entry->state != ENTRY_PENDING || entry->family != family || entry->port != peer->port || !entry_live(entry, now))
+        return SOLARIS_EACCESS;
     system_child_t *child = solaris_memory_allocate(solaris_executor_budget(stack->scope.owner), sizeof(*child));
     if (child == NULL) return SOLARIS_ENOMEM;
     memset(child, 0, sizeof(*child)); child->stack = stack; child->generation = entry->generation;
@@ -218,7 +240,7 @@ static solaris_status_t accepted(void *context, const solaris_address_t *peer, c
         stream, &child->callbacks, &child->context, &admission);
     if (admission.release) admission.release(admission.context);
     if (rc != SOLARIS_OK) {
-        if (entry->state == ENTRY_PENDING && entry->generation == child->generation) release_entry(entry);
+        if (entry->state == ENTRY_PENDING && entry->generation == child->generation) release_entry(entry, 1);
         child_unlink(child); return rc;
     }
     /* Success transfers callback/context ownership even if accept reentered
@@ -243,10 +265,13 @@ static solaris_status_t create_family(system_stack_t *stack, system_family_t *fa
     family->stack = stack;
     if (local->family == 0u) return SOLARIS_OK;
     family->local = *local; family->local.port = 0u; family->peer = *peer; family->peer.port = 0u;
-    family->next_port = 32768u;
     family->ports = solaris_memory_allocate(solaris_executor_budget(stack->scope.owner), 65536u * sizeof(*family->ports));
     if (family->ports == NULL) return SOLARIS_ENOMEM;
     memset(family->ports, 0, 65536u * sizeof(*family->ports));
+    family->free_head = 32768u; family->free_tail = 32767u;
+    for (uint32_t port = SYSTEM_PORT_MIN; port < 65536u; ++port)
+        family->ports[port].next = port == UINT16_MAX ? SYSTEM_PORT_MIN : (uint16_t)(port + 1u);
+    family->ports[family->free_tail].next = 0u;
     solaris_dialer_options_t options = {.pending_byte_limit = stack->options.pending_byte_limit, .pending_request_limit = 64u,
                                          .bound_interface = stack->options.interface_index};
     solaris_status_t rc = stack->services.listen != NULL ?
@@ -274,89 +299,99 @@ static int valid_pair(const solaris_address_t *local, const solaris_address_t *p
     if (local->family == 0u) return peer->family == 0u;
     return local->family == family && peer->family == family && unicast(local) && unicast(peer) && !same_ip(local, peer);
 }
-static system_entry_t *find_entry(system_stack_t *stack, const solaris_ip_packet_t *packet)
+static size_t tuple_bucket(const system_stack_t *stack, const solaris_ip_packet_t *packet)
 {
-    for (size_t i = 0u; i < stack->options.flow_limit; ++i) {
-        system_entry_t *entry = &stack->entries[i];
-        if ((entry->state == ENTRY_PENDING || entry->state == ENTRY_ACCEPTED || entry->state == ENTRY_DRAINING) &&
-            solaris_address_equal(&entry->source, &packet->source) && solaris_address_equal(&entry->destination, &packet->destination))
-            return entry;
+    size_t length = packet->source.family == SOLARIS_ADDRESS_IPV4 ? 4u : 16u;
+    uint32_t hash = ((uint32_t)packet->source.port << 16u) | packet->destination.port;
+    for (size_t i = 0u; i < length; ++i) {
+        hash = (hash ^ packet->source.ip[i]) * UINT32_C(16777619);
+        hash = (hash ^ packet->destination.ip[i]) * UINT32_C(16777619);
     }
+    return (hash ^ (hash >> 16u)) & stack->bucket_mask;
+}
+static system_entry_t *find_entry(system_entry_t *head, const solaris_ip_packet_t *packet, uint64_t now)
+{
+    for (system_entry_t *entry = head; entry != NULL; entry = entry->next)
+        if (entry->state != ENTRY_CLOSING && solaris_address_equal(&entry->source, &packet->source) &&
+            solaris_address_equal(&entry->destination, &packet->destination))
+            return entry_live(entry, now) ? entry : NULL;
     return NULL;
 }
-static solaris_status_t allocate_entry(system_stack_t *stack, system_family_t *family,
+static solaris_status_t allocate_entry(system_stack_t *stack, system_family_t *family, system_entry_t **link,
     const solaris_ip_packet_t *packet, uint32_t sequence, uint64_t now, system_entry_t **out)
 {
-    system_entry_t *entry = NULL; size_t slot;
-    for (slot = 0u; slot < stack->options.flow_limit; ++slot)
-        if (stack->entries[slot].state == ENTRY_FREE) { entry = &stack->entries[slot]; break; }
-    if (entry == NULL) return SOLARIS_EAGAIN;
+    system_entry_t *entry = stack->free_entries;
+    uint16_t port = family->free_head;
+    if (entry == NULL || port == 0u || now < family->ports[port].available_ns) return SOLARIS_EAGAIN;
     if (stack->generation == UINT64_MAX) return SOLARIS_EOVERFLOW;
-    for (size_t count = 0u; count < SYSTEM_PORT_COUNT; ++count) {
-        uint16_t port = family->next_port;
-        family->next_port = port == UINT16_MAX ? SYSTEM_PORT_MIN : (uint16_t)(port + 1u);
-        system_port_t *candidate = &family->ports[port];
-        if (candidate->owner != 0u || now < candidate->available_ns) continue;
-        memset(entry, 0, sizeof(*entry)); entry->stack = stack; entry->family = family;
-        entry->source = packet->source; entry->destination = packet->destination; entry->port = port;
-        entry->generation = ++stack->generation; entry->initial_sequence = sequence; entry->state = ENTRY_PENDING;
-        if (stack->options.capture) {
-            solaris_status_t rc = stack->options.capture(stack->options.context, &entry->admission);
-            if (rc != SOLARIS_OK) { entry->state = ENTRY_FREE; return rc; }
-        }
-        candidate->owner = (uint32_t)slot + 1u; touch(entry, now); *out = entry; return SOLARIS_OK;
+    solaris_inbound_admission_t admission = {0};
+    if (stack->options.capture) {
+        solaris_status_t rc = stack->options.capture(stack->options.context, &admission);
+        if (rc != SOLARIS_OK) return rc;
     }
-    return SOLARIS_EAGAIN;
+    stack->free_entries = entry->next;
+    system_port_t *candidate = &family->ports[port];
+    family->free_head = candidate->next;
+    if (family->free_head == 0u) family->free_tail = 0u;
+    candidate->owner = (uint32_t)(entry - stack->entries) + 1u;
+    *entry = (system_entry_t){.stack = stack, .family = family, .source = packet->source, .destination = packet->destination,
+        .admission = admission, .port = port, .generation = ++stack->generation, .initial_sequence = sequence,
+        .state = ENTRY_PENDING, .next = *link, .link = link};
+    if (entry->next != NULL) entry->next->link = &entry->next;
+    *link = entry; touch(entry, now); *out = entry; return SOLARIS_OK;
 }
-static solaris_status_t input(void *context, const uint8_t *bytes, size_t size, const solaris_ip_packet_t *parsed)
+static solaris_status_t input(void *context, const uint8_t *bytes, size_t size, const solaris_ip_packet_t *packet)
 {
     system_stack_t *stack = context;
     if (!solaris_executor_is_owner(stack->scope.owner)) return SOLARIS_ETHREAD;
     if (stack->scope.cancelled || !solaris_executor_accepting(stack->scope.owner)) return SOLARIS_ECLOSED;
     if (stack->processing) return SOLARIS_EBUSY;
     if (size > stack->options.mtu) return SOLARIS_EMSGSIZE;
-    const solaris_ip_packet_t packet = *parsed;
     solaris_status_t rc;
-    if (packet.protocol != SOLARIS_IP_TCP) return SOLARIS_ENOTSUP;
-    if (packet.source.port == 0u || packet.destination.port == 0u || packet.hop_limit == 0u ||
-        !unicast(&packet.source) || !unicast(&packet.destination)) return SOLARIS_EINVAL;
-    system_family_t *family = packet.source.family == SOLARIS_ADDRESS_IPV4 ? &stack->ipv4 : &stack->ipv6;
+    if (packet->protocol != SOLARIS_IP_TCP) return SOLARIS_ENOTSUP;
+    if (packet->source.port == 0u || packet->destination.port == 0u || packet->hop_limit == 0u ||
+        !unicast(&packet->source) || !unicast(&packet->destination)) return SOLARIS_EINVAL;
+    system_family_t *family = packet->source.family == SOLARIS_ADDRESS_IPV4 ? &stack->ipv4 : &stack->ipv6;
     if (family->listener == NULL) return SOLARIS_ENOTSUP;
-    uint64_t now = now_ns(stack); sweep(stack, now);
+    uint64_t now = now_ns(stack);
     system_entry_t *entry = NULL; solaris_address_t source, destination; int created = 0;
-    int reverse = solaris_address_equal(&packet.source, &family->local);
+    int reverse = solaris_address_equal(&packet->source, &family->local);
     if (reverse) {
-        if (!same_ip(&packet.destination, &family->peer)) return SOLARIS_EACCESS;
-        uint32_t owner = family->ports[packet.destination.port].owner;
+        if (!same_ip(&packet->destination, &family->peer)) return SOLARIS_EACCESS;
+        uint32_t owner = family->ports[packet->destination.port].owner;
         if (owner == 0u) return SOLARIS_EACCESS;
         entry = &stack->entries[owner - 1u];
-        if (entry->state != ENTRY_PENDING && entry->state != ENTRY_ACCEPTED && entry->state != ENTRY_DRAINING)
-            return SOLARIS_EACCESS;
+        if (!entry_live(entry, now)) return SOLARIS_EACCESS;
         source = entry->destination; destination = entry->source;
     } else {
-        if (same_ip(&packet.source, &family->peer) || same_ip(&packet.destination, &family->peer) ||
-            solaris_address_equal(&packet.destination, &family->local)) return SOLARIS_EACCESS;
-        entry = find_entry(stack, &packet);
-        const uint8_t *tcp = bytes + packet.transport_offset;
+        if (same_ip(&packet->source, &family->peer) || same_ip(&packet->destination, &family->peer) ||
+            solaris_address_equal(&packet->destination, &family->local)) return SOLARIS_EACCESS;
+        system_entry_t **link = &stack->buckets[tuple_bucket(stack, packet)];
+        entry = find_entry(*link, packet, now);
+        const uint8_t *tcp = bytes + packet->transport_offset;
         uint32_t sequence = ((uint32_t)tcp[4] << 24u) | ((uint32_t)tcp[5] << 16u) | ((uint32_t)tcp[6] << 8u) | tcp[7];
-        int syn = (packet.tcp_flags & 0x17u) == 2u;
+        int syn = (packet->tcp_flags & 0x17u) == 2u;
         if (entry == NULL) {
             if (!syn) return SOLARIS_EACCESS;
-            rc = allocate_entry(stack, family, &packet, sequence, now, &entry);
+            rc = allocate_entry(stack, family, link, packet, sequence, now, &entry);
             if (rc != SOLARIS_OK) return rc;
             created = 1;
         } else if (syn && (entry->state == ENTRY_DRAINING || sequence != entry->initial_sequence)) return SOLARIS_EBUSY;
         source = family->peer; source.port = entry->port; destination = family->local;
     }
-    memcpy(stack->scratch, bytes, size);
-    rc = solaris_ip_rewrite(stack->scratch, size, &source, &destination);
+    solaris_buffer_t *buffer;
+    rc = solaris_buffer_allocate(solaris_executor_budget(stack->scope.owner), size, &buffer);
     if (rc == SOLARIS_OK) {
-        stack->processing = 1; rc = stack->options.emit(stack->options.context, stack->scratch, size); stack->processing = 0;
+        uint8_t *copy = solaris_buffer_mutable_data(buffer);
+        memcpy(copy, bytes, size);
+        solaris_ip_rewrite_incremental(copy, packet, &source, &destination);
+        (void)solaris_buffer_set_length(buffer, size);
+        stack->processing = 1; rc = stack->options.emit(stack->options.context, buffer); stack->processing = 0;
+        solaris_buffer_release(buffer);
     }
     if (created && rc != SOLARIS_OK && entry->state == ENTRY_PENDING) {
         /* Rejected emit owns nothing, so no kernel connection can exist. */
-        release_entry(entry);
-        family->ports[entry->port].available_ns = 0; /* Never exposed to the host stack. */
+        release_entry(entry, 0);
     } else if (rc == SOLARIS_OK && entry->state != ENTRY_FREE) {
         if (entry->state != ENTRY_DRAINING) touch(entry, now);
         /* Forward RST like any TCP segment. Its sequence validity belongs to
@@ -398,10 +433,17 @@ solaris_status_t solaris_tun_system_create_with_services(const solaris_tun_stack
     memset(stack, 0, sizeof(*stack)); stack->options = selected;
     if (services != NULL) stack->services = *services;
     stack->stack = (solaris_tun_stack_t){&operations, stack};
+    size_t buckets = 1u;
+    while (buckets < selected.flow_limit) buckets *= 2u;
+    stack->bucket_mask = buckets - 1u;
     stack->entries = solaris_memory_allocate(budget, selected.flow_limit * sizeof(*stack->entries));
-    stack->scratch = solaris_memory_allocate(budget, selected.mtu);
-    if (stack->entries == NULL || stack->scratch == NULL) { destroyed(stack); return SOLARIS_ENOMEM; }
-    memset(stack->entries, 0, selected.flow_limit * sizeof(*stack->entries));
+    stack->buckets = solaris_memory_allocate(budget, buckets * sizeof(*stack->buckets));
+    if (stack->entries == NULL || stack->buckets == NULL) { destroyed(stack); return SOLARIS_ENOMEM; }
+    memset(stack->buckets, 0, buckets * sizeof(*stack->buckets));
+    for (size_t i = selected.flow_limit; i != 0u; --i) {
+        system_entry_t *entry = &stack->entries[i - 1u];
+        *entry = (system_entry_t){.next = stack->free_entries}; stack->free_entries = entry;
+    }
     solaris_status_t rc = solaris_scope_init(&stack->scope, options->owner, cancelled, destroyed, stack);
     if (rc != SOLARIS_OK) { destroyed(stack); return rc; }
     if (options->parent) solaris_scope_retain(options->parent);

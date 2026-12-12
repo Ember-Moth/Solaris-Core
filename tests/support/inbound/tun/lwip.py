@@ -210,7 +210,7 @@ def main(binary):
             peer.read()
             actual = h.take("D", lambda data: struct.unpack_from("!I", data)[0] == peer.id)
             assert actual[4:] == payload
-            response = bytes((i * 29 + 7) & 255 for i in range(7000))
+            response = bytes((i * 29 + 7) & 255 for i in range(7001))
             peer.write(response, 100 + int(ipv6))
             h.status("W", 100 + int(ipv6))
             if ipv6:

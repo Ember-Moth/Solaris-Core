@@ -65,4 +65,6 @@ void solaris_lwip_deallocate(void *pointer);
 #define CHECKSUM_CHECK_IP 0
 #define CHECKSUM_CHECK_TCP 0
 #define LWIP_CHKSUM solaris_checksum_native
+#define LWIP_CHECKSUM_ON_COPY 1
+#define LWIP_CHKSUM_COPY solaris_checksum_copy
 #endif

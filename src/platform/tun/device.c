@@ -11,7 +11,7 @@ static void cancelled(void *context)
 {
     solaris_tun_device_t *d = context;
     if (!d->closing) { d->closing = 1; d->status = SOLARIS_ECANCELLED; }
-    while (d->head != NULL) solaris_tun_device_pop(d);
+    while (d->pending_packets != 0u) solaris_tun_device_pop(d);
     d->ops->cancel(d);
 }
 static void destroyed(void *context)
@@ -20,7 +20,7 @@ static void destroyed(void *context)
     d->ops->dispose(d);
     if (d->accepted) d->options.on_close(d->options.context, d->status);
     if (d->options.parent) solaris_scope_release(d->options.parent);
-    solaris_memory_free(d);
+    solaris_memory_free(d->queue); solaris_memory_free(d);
 }
 solaris_status_t solaris_tun_device_normalize(const solaris_tun_device_options_t *options, solaris_tun_device_options_t *out)
 {
@@ -46,8 +46,11 @@ solaris_status_t solaris_tun_device_init(solaris_tun_device_t *d,
     d->ops = ops; d->options = *options;
     if (name != NULL) memcpy(d->name, name, strlen(name) + 1u);
     d->options.name = d->name; d->options.wintun_library = NULL;
+    d->queue = solaris_memory_allocate(solaris_executor_budget(options->owner), options->queue_packet_limit * sizeof(*d->queue));
+    if (d->queue == NULL) return SOLARIS_ENOMEM;
     solaris_status_t rc = solaris_scope_init(&d->scope, options->owner, cancelled, destroyed, d);
-    if (rc == SOLARIS_OK && options->parent) solaris_scope_retain(options->parent);
+    if (rc != SOLARIS_OK) solaris_memory_free(d->queue);
+    else if (options->parent) solaris_scope_retain(options->parent);
     return rc;
 }
 void solaris_tun_device_fail(solaris_tun_device_t *d, solaris_status_t status)
@@ -57,9 +60,10 @@ void solaris_tun_device_fail(solaris_tun_device_t *d, solaris_status_t status)
 }
 void solaris_tun_device_pop(solaris_tun_device_t *d)
 {
-    solaris_tun_packet_t *p = d->head;
-    d->head = p->next; if (d->head == NULL) d->tail = NULL;
-    d->pending_packets--; d->pending_bytes -= p->length; solaris_memory_free(p);
+    const solaris_buffer_t *packet = solaris_tun_device_peek(d);
+    if (++d->head == d->options.queue_packet_limit) d->head = 0u;
+    d->pending_packets--; d->pending_bytes -= solaris_buffer_length(packet);
+    solaris_buffer_release(packet);
 }
 void solaris_tun_device_writable(solaris_tun_device_t *d)
 {
@@ -75,21 +79,21 @@ solaris_status_t solaris_tun_device_open(const solaris_tun_device_options_t *opt
     if (rc != SOLARIS_OK) return rc;
     return selected.kind == SOLARIS_TUN_DEVICE_WINTUN ? solaris_tun_wintun_open(&selected, out) : solaris_tun_posix_open(&selected, out);
 }
-solaris_status_t solaris_tun_device_write(solaris_tun_device_t *d, const uint8_t *packet, size_t length)
+solaris_status_t solaris_tun_device_write(solaris_tun_device_t *d, const solaris_buffer_t *packet)
 {
-    if (d == NULL) return SOLARIS_EINVAL;
+    if (d == NULL || packet == NULL) return SOLARIS_EINVAL;
     if (!solaris_executor_is_owner(d->options.owner)) return SOLARIS_ETHREAD;
     if (d->closing || !solaris_executor_accepting(d->options.owner)) return SOLARIS_ECLOSED;
+    size_t length = solaris_buffer_length(packet);
     if (length > d->options.mtu) return SOLARIS_EMSGSIZE;
-    if (!solaris_tun_device_packet(packet, length)) return SOLARIS_EINVAL;
+    if (!solaris_tun_device_packet(solaris_buffer_data(packet), length)) return SOLARIS_EINVAL;
     if (d->pending_packets >= d->options.queue_packet_limit || length > d->options.queue_byte_limit - d->pending_bytes) {
         d->writable = 1; return SOLARIS_EAGAIN;
     }
-    solaris_tun_packet_t *p = solaris_memory_allocate(solaris_executor_budget(d->options.owner), sizeof(*p) + length);
-    if (p == NULL) return SOLARIS_ENOMEM;
-    p->next = NULL; p->length = length; memcpy(p->data, packet, length);
-    if (d->tail != NULL) d->tail->next = p; else d->head = p;
-    d->tail = p; d->pending_packets++; d->pending_bytes += length;
+    solaris_buffer_retain(packet);
+    d->queue[d->tail] = packet;
+    if (++d->tail == d->options.queue_packet_limit) d->tail = 0u;
+    d->pending_packets++; d->pending_bytes += length;
     d->ops->schedule(d); return SOLARIS_OK;
 }
 void solaris_tun_device_close(solaris_tun_device_t *d)

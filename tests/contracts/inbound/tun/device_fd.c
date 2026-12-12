@@ -10,7 +10,7 @@
 #include <unistd.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
-enum { RAW, DARWIN, DUPLICATE, MALFORMED, OVERSIZED, CANCEL_QUEUE, STOP_QUEUE, PARTIAL, BLOCKING, ALLOC_OPEN, ALLOC_RECEIVE, ALLOC_WRITE };
+enum { RAW, DARWIN, DUPLICATE, MALFORMED, OVERSIZED, CANCEL_QUEUE, STOP_QUEUE, PARTIAL, BLOCKING, ALLOC_OPEN, ALLOC_RECEIVE, ALLOC_QUEUE, NO_ALLOC_WRITE };
 typedef struct environment {
     solaris_executor_t *owner;
     solaris_budget_t *budget;
@@ -34,8 +34,11 @@ static void packet(void *context, const uint8_t *data, size_t length)
 {
     environment_t *e = context; CHECK(e->closes == 0u && length == sizeof(e->packet) && memcmp(data, e->packet, length) == 0);
     CHECK(++e->packets == 1u);
-    CHECK(solaris_tun_device_write(e->device, data, length) == SOLARIS_OK);
-    CHECK(solaris_tun_device_write(e->device, data, length) == SOLARIS_EAGAIN);
+    solaris_buffer_t *buffer;
+    CHECK(solaris_buffer_copy(e->budget, data, length, &buffer) == SOLARIS_OK);
+    CHECK(solaris_tun_device_write(e->device, buffer) == SOLARIS_OK);
+    CHECK(solaris_tun_device_write(e->device, buffer) == SOLARIS_EAGAIN);
+    solaris_buffer_release(buffer);
 }
 static void closed(void *context, solaris_status_t status)
 {
@@ -50,26 +53,34 @@ static void start(void *context, solaris_status_t status)
         .framing = e->mode == DARWIN || e->mode == MALFORMED ? SOLARIS_TUN_FRAMING_DARWIN : SOLARIS_TUN_FRAMING_IP,
         .fd = e->sockets[0], .name = "test-fd", .mtu = e->mode == PARTIAL ? 65535u : 1500u,
         .queue_packet_limit = 1u, .queue_byte_limit = 65535u, .context = e, .on_packet = packet, .on_writable = writable, .on_close = closed};
-    if (e->mode == ALLOC_OPEN || e->mode == ALLOC_RECEIVE) { e->allocations = 0; e->fail_at = e->mode == ALLOC_OPEN ? 1 : 2; }
+    if (e->mode >= ALLOC_OPEN && e->mode <= ALLOC_QUEUE) { e->allocations = 0; e->fail_at = e->mode - ALLOC_OPEN + 1; }
     e->submitted = solaris_tun_device_open(&options, &e->device); e->fail_at = 0;
-    if (e->mode == BLOCKING || e->mode == ALLOC_OPEN || e->mode == ALLOC_RECEIVE) {
+    if (e->mode == BLOCKING || (e->mode >= ALLOC_OPEN && e->mode <= ALLOC_QUEUE)) {
         CHECK(e->submitted == (e->mode == BLOCKING ? SOLARIS_EINVAL : SOLARIS_ENOMEM) && e->device == NULL);
         solaris_test_event_signal(&e->done);
     } else {
         CHECK(e->submitted == SOLARIS_OK);
-        CHECK(solaris_tun_device_write(e->device, e->packet, 0u) == SOLARIS_EINVAL);
-        CHECK(solaris_tun_device_write(e->device, e->packet, options.mtu + 1u) == SOLARIS_EMSGSIZE);
+        solaris_buffer_t *buffer;
+        CHECK(solaris_buffer_allocate(e->budget, options.mtu + 1u, &buffer) == SOLARIS_OK);
+        CHECK(solaris_tun_device_write(e->device, buffer) == SOLARIS_EINVAL);
+        CHECK(solaris_buffer_set_length(buffer, options.mtu + 1u) == SOLARIS_OK);
+        CHECK(solaris_tun_device_write(e->device, buffer) == SOLARIS_EMSGSIZE);
         if (e->mode == PARTIAL) {
-            uint8_t *large = malloc(options.mtu); CHECK(large != NULL); memset(large, 0, options.mtu); large[0] = 0x45u;
-            CHECK(solaris_tun_device_write(e->device, large, options.mtu) == SOLARIS_OK); free(large);
-        } else if (e->mode == CANCEL_QUEUE || e->mode == STOP_QUEUE) {
-            CHECK(solaris_tun_device_write(e->device, e->packet, sizeof(e->packet)) == SOLARIS_OK);
-            if (e->mode == CANCEL_QUEUE) solaris_tun_device_close(e->device);
-        } else if (e->mode == ALLOC_WRITE) {
-            e->allocations = 0; e->fail_at = 1;
-            CHECK(solaris_tun_device_write(e->device, e->packet, sizeof(e->packet)) == SOLARIS_ENOMEM);
-            e->fail_at = 0; solaris_tun_device_close(e->device);
+            uint8_t *large = solaris_buffer_mutable_data(buffer); CHECK(large != NULL);
+            memset(large, 0, options.mtu); large[0] = 0x45u;
+            CHECK(solaris_buffer_set_length(buffer, options.mtu) == SOLARIS_OK);
+            CHECK(solaris_tun_device_write(e->device, buffer) == SOLARIS_OK);
+        } else if (e->mode == CANCEL_QUEUE || e->mode == STOP_QUEUE || e->mode == NO_ALLOC_WRITE) {
+            memcpy(solaris_buffer_mutable_data(buffer), e->packet, sizeof(e->packet));
+            CHECK(solaris_buffer_set_length(buffer, sizeof(e->packet)) == SOLARIS_OK);
+            if (e->mode == NO_ALLOC_WRITE) { e->allocations = 0; e->fail_at = 1; }
+            CHECK(solaris_tun_device_write(e->device, buffer) == SOLARIS_OK);
+            CHECK(solaris_buffer_mutable_data(buffer) == NULL); /* Queued by reference. */
+            CHECK(e->mode != NO_ALLOC_WRITE || e->allocations == 0);
+            e->fail_at = 0;
+            if (e->mode != STOP_QUEUE) solaris_tun_device_close(e->device);
         }
+        solaris_buffer_release(buffer);
     }
     solaris_test_event_signal(&e->ready);
 }
@@ -124,6 +135,6 @@ static void run(int mode)
 }
 int main(void)
 {
-    for (int mode = RAW; mode <= ALLOC_WRITE; ++mode) run(mode);
+    for (int mode = RAW; mode <= NO_ALLOC_WRITE; ++mode) run(mode);
     puts("TUN fd: bare IP/Darwin framing, dup ownership, malformed/oversize input, partial write, backpressure, cancellation and allocation passed"); return 0;
 }

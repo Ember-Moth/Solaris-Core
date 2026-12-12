@@ -27,7 +27,7 @@ tun0 = tun, stack=lwip, inet4=198.19.0.1/16, inet6=fd00::1/64, mtu=9000, dns-hij
 | `SOLARIS_TUN_STACK_LWIP` | lwIP 2.2.1 raw TCP 状态机，独立处理握手、窗口、重传和 FIN | 每进程同时一个实例，所有调用固定同一 owner；第二个实例返回 EBUSY，前一个 on_close 后可重建 |
 | `SOLARIS_TUN_STACK_SYSTEM` | 改写 IP/端口到本机 TCP listener，再从接受的 socket 恢复原始目标 | 宿主必须先配置接口地址和不同的 peer 地址，以及到 peer 的回注路由；禁止 `include_all_networks`，明确返回 ENOTSUP |
 
-system 的映射仅由合法初始 SYN 建立，绑定源/目标四元组，接受连接时校验 peer 和映射代际；回包恢复原始地址并重算校验和。正常双向关闭后仍保留映射 120 秒，供内核尾部数据/FIN 重传及迟到 ACK 使用；期间拒绝同 tuple 的新 SYN，普通 idle 不提前回收，也不通过收到报文延长保留期。RST 的序号有效性由系统 TCP 校验，NAT 层不会仅凭 RST 标志关闭流。映射释放后端口再隔离 120 秒，防止旧 TCP 包落入新连接。lwIP 的正常双向关闭保留 TCP 排空及 TIME_WAIT 所需映射；两种栈关闭后保留的槽位均计入 flow_limit，显式关闭入站或 engine stop 会立即回收，不等待 TIME_WAIT。
+system 的映射仅由合法初始 SYN 建立，绑定源/目标四元组，接受连接时校验 peer 和映射代际；转发时增量更新地址、端口对应的校验和，不重扫 payload。正向按四元组索引，反向按端口索引；查找时拒绝过期映射，定时器批量回收未访问的过期项。正常双向关闭后仍保留映射 120 秒，供内核尾部数据/FIN 重传及迟到 ACK 使用；期间拒绝同 tuple 的新 SYN，普通 idle 不提前回收，也不通过收到报文延长保留期。RST 的序号有效性由系统 TCP 校验，NAT 层不会仅凭 RST 标志关闭流。映射释放后端口再隔离 120 秒，防止旧 TCP 包落入新连接。lwIP 的正常双向关闭保留 TCP 排空及 TIME_WAIT 所需映射；两种栈关闭后保留的槽位均计入 flow_limit，显式关闭入站或 engine stop 会立即回收，不等待 TIME_WAIT。
 
 Apple NetworkExtension 不会把扩展进程自己的流量送进它的隧道，system 的转发 listener 绑定在 TUN 地址上，回包 `A:P → B:natPort` 可能按路由从物理网卡发出，握手无法完成。Apple 宿主须在 options 中填写 utun 的 `interface_index`：system 在 listen 前以 `IP_BOUND_IF` / `IPV6_BOUND_IF` 绑定 listener，accept 出的连接继承该绑定。其他平台的非零值返回 ENOTSUP。UDP、ICMP 和 lwIP 在用户态处理，不受此影响。
 
@@ -62,7 +62,7 @@ prepare 只暂存结构性变更（`source_interrupted=1`），可放弃或因 b
 - 至少一个 `address4` / `address6`；不启用的地址族保持 family=0。system 还需要 `peer4` / `peer6`。
 - `device.kind=0` 与 `emit`，使用裸 IP 包收发；lwIP 的 MTU 至少 1280；system 的 IPv4 可低至 576，启用 IPv6 时至少 1280。
 
-宿主把输入拷贝或保留到 owner 执行时，再调用 `solaris_tun_input`。输入和 emit 的 packet 指针只借用到函数返回；异步写入必须自行复制。emit 返回 EAGAIN 表示有界输出拥塞，TCP 由栈重传；UDP 不自动重放。input/emit 内同步重入 input 返回 EBUSY，新的包应排队到 owner；emit 内允许关闭。
+宿主把输入拷贝或保留到 owner 执行时，再调用 `solaris_tun_input`。输入字节借用到返回；内部 emit 借用裸 IP `solaris_buffer_t`，成功时异步 sink 可以 retain 队列引用，调用方释放自己的引用。SDK 的 `emit` 字节指针仍只借用到回调返回。emit 返回 EAGAIN 表示有界输出拥塞，TCP 由栈重传；UDP 不自动重放。input/emit 内同步重入 input 返回 EBUSY，新的包应排队到 owner；emit 内允许关闭。
 
 关闭前停止生产者并排空或撤销宿主排队的输入。排队任务执行时检查宿主保存的 live handle 和 generation，不能捕获裸指针并跨过 on_close 使用。`solaris_tun_close` 开始排空；`on_close` 是内部 device、stack、TCP、UDP 和已接纳 I/O 的最后屏障，返回后句柄失效。宿主自行排队的任务不属于这个屏障。engine stop 使用相同取消路径。
 
@@ -88,7 +88,7 @@ lwIP 可在入站 options 中直接指定 native 设备，成功后通过 `solar
 
 ## 报文范围
 
-IPv4/IPv6 TCP、UDP 校验总长度、校验和及支持的扩展头。IPv4 source-route、IPv6 routing/fragment/AH/ESP、输入 IP 分片明确拒绝，不声称重组。UDP 支持空包与多目标固定 association；超过 MTU 的 UDP 回复分片输出，部分输出失败视为丢包，不重放已输出片段。ICMP echo 只回复配置的接口地址，不伪造远端可达性；ICMP 错误转译及 PMTU discovery 尚未实现。
+IPv4/IPv6 TCP、UDP 校验总长度、校验和及支持的扩展头。两种 TCP 栈仍在 TUN 入站边界拒绝坏校验包，重写后不再全量求和。IPv4 source-route、IPv6 routing/fragment/AH/ESP、输入 IP 分片明确拒绝，不声称重组。UDP 支持空包与多目标固定 association；超过 MTU 的 UDP 回复分片输出，部分输出失败视为丢包，不重放已输出片段。ICMP echo 只回复配置的接口地址，不伪造远端可达性；ICMP 错误转译及 PMTU discovery 尚未实现。
 
 ## 构建与验证
 

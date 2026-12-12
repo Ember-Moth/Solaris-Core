@@ -8,10 +8,10 @@
 typedef struct solaris_tun_stack solaris_tun_stack_t;
 struct solaris_ip_packet;
 enum { SOLARIS_TUN_STACK_LWIP = 1, SOLARIS_TUN_STACK_SYSTEM = 2, SOLARIS_TUN_DEFAULT_MTU = 9000 };
-/* All methods and callbacks are owner-only. Packets are bare IP, borrowed
- * until return. emit must copy before returning if it queues a packet.
+/* All methods and callbacks are owner-only. Emit borrows a bare IP buffer;
+ * on success a sink may retain it for queued output without copying.
  * EAGAIN is bounded output congestion; TCP retransmission remains in stack. */
-typedef solaris_status_t (*solaris_tun_emit_fn)(void *context, const uint8_t *packet, size_t length);
+typedef solaris_status_t (*solaris_tun_emit_fn)(void *context, const solaris_buffer_t *packet);
 /* Called for an established client. On success install callbacks/context for
  * a new stream; on_open is deferred and on_close is its release barrier.
  * Accepted streams start with reading disabled. Rejection has no callbacks. */

@@ -28,8 +28,9 @@ typedef struct solaris_tun_device_options {
  * No callbacks after rejected open. Success on_close is the release barrier. */
 solaris_status_t solaris_tun_device_open(const solaris_tun_device_options_t *options,
                                         solaris_tun_device_t **out);
-solaris_status_t solaris_tun_device_write(solaris_tun_device_t *device,
-                                         const uint8_t *packet, size_t length);
+/* Borrow a bare IP buffer. Success retains it until send or cancellation;
+ * failure leaves it untouched. The caller releases its own reference. */
+solaris_status_t solaris_tun_device_write(solaris_tun_device_t *device, const solaris_buffer_t *packet);
 void solaris_tun_device_close(solaris_tun_device_t *device);
 const char *solaris_tun_device_name(const solaris_tun_device_t *device);
 #endif

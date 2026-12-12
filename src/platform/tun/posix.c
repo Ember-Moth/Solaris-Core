@@ -44,12 +44,14 @@ static void poll_events(posix_device_t *p);
 static void flush(posix_device_t *p)
 {
     solaris_tun_device_t *d = &p->device;
-    for (unsigned int count = 0u; count < 32u && !d->closing && d->head != NULL; ++count) {
-        solaris_tun_packet_t *packet = d->head;
+    for (unsigned int count = 0u; count < 32u && !d->closing && d->pending_packets != 0u; ++count) {
+        const solaris_buffer_t *packet = solaris_tun_device_peek(d);
+        const uint8_t *data = solaris_buffer_data(packet);
+        size_t length = solaris_buffer_length(packet);
         /* Darwin's kernel ABI uses network-order AF_INET=2 / AF_INET6=30,
          * including when an adopted Darwin-framed fd is tested elsewhere. */
-        uint8_t prefix[4] = {0u, 0u, 0u, (uint8_t)((packet->data[0] >> 4) == 4u ? 2u : 30u)};
-        struct iovec vectors[2] = {{prefix, sizeof(prefix)}, {packet->data, packet->length}};
+        uint8_t prefix[4] = {0u, 0u, 0u, (uint8_t)((data[0] >> 4) == 4u ? 2u : 30u)};
+        struct iovec vectors[2] = {{prefix, sizeof(prefix)}, {(void *)data, length}};
         int prefixed = d->options.framing == SOLARIS_TUN_FRAMING_DARWIN;
         ssize_t written;
         do {
@@ -65,7 +67,7 @@ static void flush(posix_device_t *p)
         }
         /* Device writes are packet-atomic. Replaying the suffix would inject
          * a new malformed IP packet and corrupt framing. */
-        if ((size_t)written != packet->length + (prefixed ? 4u : 0u)) { solaris_tun_device_fail(d, SOLARIS_EIO); return; }
+        if ((size_t)written != length + (prefixed ? 4u : 0u)) { solaris_tun_device_fail(d, SOLARIS_EIO); return; }
         solaris_tun_device_pop(d);
     }
     solaris_tun_device_writable(d);
@@ -107,7 +109,7 @@ static void poll_ready(uv_poll_t *handle, int status, int events)
 }
 static void poll_events(posix_device_t *p)
 {
-    int rc = uv_poll_start(&p->poll, UV_READABLE | (p->device.head != NULL ? UV_WRITABLE : 0), poll_ready);
+    int rc = uv_poll_start(&p->poll, UV_READABLE | (p->device.pending_packets != 0u ? UV_WRITABLE : 0), poll_ready);
     if (rc != 0) solaris_tun_device_fail(&p->device, SOLARIS_EIO);
 }
 static void poll_closed(uv_handle_t *handle)

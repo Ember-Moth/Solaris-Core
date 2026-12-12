@@ -45,7 +45,7 @@ struct environment {
     solaris_stream_t *stream;
     solaris_tun_stack_options_t options;
     solaris_address_t original_source, original_destination, mapped_source, mapped_destination;
-    solaris_test_event_t ready, step, opened, child_done, complete;
+    solaris_test_event_t ready, step, opened, child_done, complete, swept;
     solaris_deferred_t cancel;
     listener_fixture_t listeners[2];
     atomic_uint_fast64_t clock;
@@ -85,9 +85,10 @@ static solaris_status_t input(environment_t *env, const solaris_address_t *sourc
     solaris_ip_packet_t parsed; CHECK(solaris_ip_parse(bytes, size, 1, &parsed) == SOLARIS_OK);
     return env->stack->ops->input(env->stack->state, bytes, size, &parsed);
 }
-static solaris_status_t emit(void *context, const uint8_t *bytes, size_t size)
+static solaris_status_t emit(void *context, const solaris_buffer_t *buffer)
 {
     environment_t *env = context;
+    const uint8_t *bytes = solaris_buffer_data(buffer); size_t size = solaris_buffer_length(buffer);
     if (env->emit_failure) { env->emit_failure = 0; return SOLARIS_EAGAIN; }
     solaris_ip_packet_t packet; CHECK(solaris_ip_parse(bytes, size, 1, &packet) == SOLARIS_OK);
     if (env->reentrant_emit) CHECK(env->stack->ops->input(env->stack->state, bytes, size, &packet) == SOLARIS_EBUSY);
@@ -225,18 +226,34 @@ static void exercise_packets(environment_t *env)
     CHECK(input(env, &env->original_source, &env->original_destination, 16u, 17u) == SOLARIS_OK);
     atomic_fetch_add(&env->clock, UINT64_C(600000000));
     CHECK(input(env, &mapped_destination, &expired, 16u, 17u) == SOLARIS_EACCESS);
-    other.port += 2u;
+    /* Still in one owner callback: the timer cannot have swept. Test the
+     * other expired slot via forward lookup, then reuse its tuple. */
+    other.port++;
+    CHECK(input(env, &other, &env->original_destination, 16u, 17u) == SOLARIS_EACCESS);
+    CHECK(input(env, &other, &env->original_destination, 2u, 18u) == SOLARIS_OK);
+    other.port++;
     env->emit_failure = 1; CHECK(input(env, &other, &env->original_destination, 2u, 17u) == SOLARIS_EAGAIN);
     CHECK(input(env, &other, &env->original_destination, 2u, 17u) == SOLARIS_OK && env->mapped_source.port != expired.port);
     CHECK(input(env, &other, &env->original_destination, 4u, 17u) == SOLARIS_OK);
     env->mapped_source = mapped_source; env->mapped_destination = mapped_destination;
     env->reentrant_emit = 0;
 }
+static void admission_released(void *context)
+{
+    environment_t *env = context;
+    if (atomic_load(&env->clock) == UINT64_C(3000000000)) solaris_test_event_signal(&env->swept);
+}
+static solaris_status_t capture(void *context, solaris_inbound_admission_t *out)
+{
+    *out = (solaris_inbound_admission_t){.context = context, .release = admission_released};
+    return SOLARIS_OK;
+}
 static void start(void *context, solaris_status_t status)
 {
     environment_t *env = context; CHECK(status == SOLARIS_OK);
     env->options = (solaris_tun_stack_options_t){.owner = env->owner, .context = env, .emit = emit, .accept = accept_connection,
         .on_close = closed, .flow_limit = 3u, .pending_byte_limit = 65536u, .idle_timeout_ms = 1000u, .mtu = 1500u};
+    if (env->mode == IDLE) env->options.capture = capture;
     CHECK(solaris_address_parse("127.0.0.1", 0u, &env->options.address4) == SOLARIS_OK);
     CHECK(solaris_address_parse("127.0.0.2", 0u, &env->options.peer4) == SOLARIS_OK);
     CHECK(solaris_address_parse("::1", 0u, &env->options.address6) == SOLARIS_OK);
@@ -353,7 +370,8 @@ static void run(int mode, int family, int failure)
 {
     environment_t env = {.mode = mode, .family = family}; atomic_init(&env.clock, 0u); atomic_init(&env.presented_port, 0u); atomic_init(&env.spoof_ip, 0);
     CHECK(solaris_test_event_init(&env.ready, 0u) == 0 && solaris_test_event_init(&env.step, 0u) == 0 &&
-        solaris_test_event_init(&env.opened, 0u) == 0 && solaris_test_event_init(&env.child_done, 0u) == 0 && solaris_test_event_init(&env.complete, 0u) == 0);
+        solaris_test_event_init(&env.opened, 0u) == 0 && solaris_test_event_init(&env.child_done, 0u) == 0 &&
+        solaris_test_event_init(&env.complete, 0u) == 0 && solaris_test_event_init(&env.swept, 0u) == 0);
     solaris_runtime_services_t services; solaris_runtime_services_init(&services);
     services.context = &env; services.allocate = allocate; services.now_ns = now;
     CHECK(solaris_budget_create(8u * 1024u * 1024u, &services, &env.budget) == SOLARIS_OK);
@@ -369,7 +387,10 @@ static void run(int mode, int family, int failure)
         atomic_store(&env.spoof_ip, 0);
         reject_client(&env, (uint16_t)(env.mapped_source.port + 10u));
         if (mode == IDLE) {
-            atomic_store(&env.clock, UINT64_C(2000000000)); solaris_executor_wake(env.owner);
+            atomic_store(&env.clock, UINT64_C(3000000000)); solaris_executor_wake(env.owner);
+            /* A retained admission must be released by the timer without any
+             * input or accept to run the lazy expiry checks. */
+            solaris_test_event_wait(&env.swept);
             CHECK(solaris_executor_post(env.owner, expire, &env) == SOLARIS_OK); solaris_test_event_wait(&env.step);
             reject_client(&env, env.old_port);
         }
@@ -393,7 +414,7 @@ static void run(int mode, int family, int failure)
     else CHECK(env.closes == 0u && env.accepted == 0u);
     CHECK(solaris_budget_used(env.budget) == 0u); solaris_budget_release(env.budget);
     solaris_test_event_destroy(&env.ready); solaris_test_event_destroy(&env.step); solaris_test_event_destroy(&env.opened);
-    solaris_test_event_destroy(&env.child_done); solaris_test_event_destroy(&env.complete);
+    solaris_test_event_destroy(&env.child_done); solaris_test_event_destroy(&env.complete); solaris_test_event_destroy(&env.swept);
 }
 int main(void)
 {

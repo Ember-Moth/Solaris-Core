@@ -39,6 +39,29 @@ static inline uint16_t solaris_checksum_native(const void *bytes, size_t length)
     return solaris_checksum_fold(sum);
 }
 
+/* lwIP tcp_write copies a non-overlapping range of at most UINT16_MAX
+ * bytes. Sum the same words as we copy, including unaligned/odd ranges. */
+static inline uint16_t solaris_checksum_copy(void *dest, const void *src, uint16_t length)
+{
+    uint8_t *out = dest;
+    const uint8_t *in = src;
+    uint64_t sum = 0;
+    while (length >= 8u) {
+        uint64_t word;
+        memcpy(&word, in, sizeof(word));
+        memcpy(out, &word, sizeof(word));
+        sum += (uint32_t)word + (word >> 32u);
+        in += 8u; out += 8u; length -= 8u;
+    }
+    if (length) {
+        uint64_t word = 0;
+        memcpy(&word, in, length);
+        memcpy(out, &word, length);
+        sum += (uint32_t)word + (word >> 32u);
+    }
+    return solaris_checksum_fold(sum);
+}
+
 /* Convert between native byte order and the network-order numeric sum. */
 static inline uint16_t solaris_checksum_order(uint16_t sum)
 {

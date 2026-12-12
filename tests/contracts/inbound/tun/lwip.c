@@ -66,15 +66,19 @@ static void written(void *context, solaris_status_t status)
     completion_t *completion = context;
     status_event(completion->connection->test, 'W', completion->token, status); free(completion);
 }
-static solaris_status_t emit(void *context, const uint8_t *bytes, size_t length)
+static solaris_status_t emit(void *context, const solaris_buffer_t *packet)
 {
     fixture_t *test = context;
+    const uint8_t *bytes = solaris_buffer_data(packet); size_t length = solaris_buffer_length(packet);
     if (test->emit_mode == 1) return SOLARIS_EAGAIN;
     if (test->emit_mode == 2) test->stack->ops->close(test->stack->state);
-    if (test->emit_mode == 3) {
-        solaris_ip_packet_t parsed; CHECK(solaris_ip_parse(bytes, length, 1, &parsed) == SOLARIS_OK);
-        CHECK(test->stack->ops->input(test->stack->state, bytes, length, &parsed) == SOLARIS_EBUSY);
-    }
+    /* Compare every emitted packet, including data/retries, with the old
+     * whole-packet rewrite. Only the checksum fields may be recomputed. */
+    solaris_ip_packet_t parsed; CHECK(solaris_ip_parse(bytes, length, 1, &parsed) == SOLARIS_OK);
+    uint8_t full[1500]; CHECK(length <= sizeof(full)); memcpy(full, bytes, length);
+    CHECK(solaris_ip_rewrite(full, length, &parsed.source, &parsed.destination) == SOLARIS_OK);
+    CHECK(memcmp(bytes, full, length) == 0);
+    if (test->emit_mode == 3) CHECK(test->stack->ops->input(test->stack->state, bytes, length, &parsed) == SOLARIS_EBUSY);
     event(context, 'P', bytes, (uint32_t)length); return SOLARIS_OK;
 }
 static solaris_status_t accept_connection(void *context, const solaris_address_t *source, const solaris_address_t *destination,

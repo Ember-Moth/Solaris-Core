@@ -187,16 +187,18 @@ static err_t emit_packet(struct netif *netif, struct pbuf *p)
     solaris_buffer_t *buffer = NULL;
     if (solaris_buffer_allocate(solaris_executor_budget(stack->options.owner), p->tot_len, &buffer) != SOLARIS_OK) return ERR_MEM;
     uint8_t *bytes = solaris_buffer_mutable_data(buffer);
-    pbuf_copy_partial(p, bytes, p->tot_len, 0u);
-    solaris_ip_packet_t parsed = {0};
-    solaris_status_t rc = solaris_ip_parse(bytes, p->tot_len, 0, &parsed);
-    lwip_flow_t *flow = stack->flows;
-    while (flow != NULL && (flow->port != parsed.destination.port || flow->source.family != parsed.destination.family)) flow = flow->next;
-    if (rc == SOLARIS_OK && parsed.protocol == SOLARIS_IP_TCP && flow != NULL) {
-        rc = solaris_ip_rewrite(bytes, p->tot_len, &flow->destination, &flow->source);
-        if (rc == SOLARIS_OK) {
+    u16_t length = pbuf_copy_partial(p, bytes, p->tot_len, 0u);
+    solaris_ip_packet_t parsed;
+    solaris_status_t rc = length == p->tot_len ? solaris_ip_parse(bytes, length, 0, &parsed) : SOLARIS_EINVAL;
+    if (rc == SOLARIS_OK && parsed.protocol == SOLARIS_IP_TCP) {
+        lwip_flow_t *flow = stack->flows;
+        while (flow != NULL && (flow->port != parsed.destination.port || flow->source.family != parsed.destination.family)) flow = flow->next;
+        if (flow == NULL) rc = SOLARIS_EINVAL;
+        else {
+            solaris_ip_rewrite_incremental(bytes, &parsed, &flow->destination, &flow->source);
+            (void)solaris_buffer_set_length(buffer, length);
             stack->emitting = 1;
-            rc = stack->options.emit(stack->options.context, bytes, p->tot_len);
+            rc = stack->options.emit(stack->options.context, buffer);
             stack->emitting = 0;
             if (rc == SOLARIS_OK && parsed.payload_length && flow->established && flow->rto_at == 0u) {
                 struct tcp_pcb *pcb = flow_pcb(flow);
