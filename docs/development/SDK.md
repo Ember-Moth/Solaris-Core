@@ -51,7 +51,7 @@ cmake --build host-build
 - **命名。** `*_info_t` 是调用方持有、不含指针的普通结构体，由 `get_info` 等函数拷贝输出；`*_snapshot_t` 是 owned、不可变、带 retain/release 的句柄，通过 `get_info`（连接快照为 `count`）与按下标的 `get_<元素>(snapshot, index, &out)` 读取，越界返回 EINVAL，可在 engine 销毁后读取。配置 image、prepared 候选、诊断和 Fake-IP 检查点是按用途命名的 owned 对象。
 - **异步操作。** prepare、commit、apply、set_mode、select、check_now、probe、关闭连接与 Fake-IP 导出都遵循同一形式：接纳时写入非零 operation ID；拒绝时写零，不持有任何输入，也没有回调或事件。每个操作恰好完成一次，可用 `solaris_engine_cancel` 请求取消。
 - **回调形状。** typed callback 统一为 `(context, status, result, error)`，一律可省略（NULL）。它在控制 owner 上先于通用 OPERATION 事件执行。成功时 `result` 非 NULL、`error` 为 NULL；失败时 `error` 借用到回调返回，`result` 为 NULL，除非该操作说明了部分结果（probe 报告已观察到的节点/时延，关闭连接报告已请求关闭的数量）。省略回调时，owned 结果（prepared 候选、检查点）由 core 释放。
-- **ABI 版本。** `SOLARIS_ABI_VERSION`（`<solaris/version.h>`）与 `solaris_abi_version()` 是精确匹配的守卫：公开结构体、枚举、常量、回调或函数签名的任何变化都必须递增它。`abi_version_contract` 对去掉注释与空白的公开头文件计算指纹，与 `modules/builtin.json` 记录的版本和指纹比对，不递增就失败。它不是兼容范围，也没有结构体大小或版本字段。当前为 2：在 1 的基础上为代理链增加了 `solaris_config_node_info_t.underlying_id`、`solaris_connection_info_t.hop_ids/hop_count` 与常量 `SOLARIS_CONNECTION_HOP_LIMIT`，导出函数不变。
+- **ABI 版本。** `SOLARIS_ABI_VERSION`（`<solaris/version.h>`）与 `solaris_abi_version()` 是精确匹配的守卫：公开结构体、枚举、常量、回调或函数签名的任何变化都必须递增它。`abi_version_contract` 对去掉注释与空白的公开头文件计算指纹，与 `modules/builtin.json` 记录的版本和指纹比对，不递增就失败。它不是兼容范围，也没有结构体大小或版本字段。当前为 1。正式发布前，公开接口的改动不递增版本号，只在 `modules/builtin.json` 中重新记录版本 1 的指纹；正式发布之后才按上述规则递增。
 - **状态与文本。** `solaris_status_string`、`solaris_log_level_string`、`solaris_log_event_string` 返回进程级静态英文文本，未知码返回固定字符串；记录本身只含代码，宿主自行本地化。
 
 ## 已实现入口

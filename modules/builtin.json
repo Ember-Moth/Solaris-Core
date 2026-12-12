@@ -963,8 +963,8 @@
     "include/solaris/api.h"
   ],
   "abi": {
-    "version": 2,
-    "headers_sha256": "34057897263a049eecb84dfe38a7ebbe3e6fd45b2523c0fb3a10ed4969fd24c0"
+    "version": 1,
+    "headers_sha256": "606ebb1e5670c2131947f543a057979c60069a759bd3872a34fbb19e0d5912d3"
   },
   "exports": [
     "solaris_engine_create",

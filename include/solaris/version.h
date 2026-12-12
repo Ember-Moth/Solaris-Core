@@ -17,7 +17,7 @@ SOLARIS_API const char *solaris_version_string(void);
  * until it does. A host compares the value its headers define with the loaded
  * library's solaris_abi_version() and rejects any mismatch; there is no
  * compatibility range and no struct-size negotiation. */
-#define SOLARIS_ABI_VERSION 2u
+#define SOLARIS_ABI_VERSION 1u
 SOLARIS_API uint32_t solaris_abi_version(void);
 
 /* What this build contains. FEATURE entries name every enabled prunable
