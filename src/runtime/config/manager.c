@@ -894,7 +894,7 @@ static void request_complete(void *context, solaris_status_t status, uint64_t re
         /* Without a callback the output stays here and dispose releases it. */
         solaris_prepared_config_t *output = status == SOLARIS_OK ? request->output : NULL;
         if (request->prepare_callback) {
-            request->output = NULL;
+            if (output) request->output = NULL; /* only a delivered candidate changes owner */
             request->prepare_callback(request->user, status, output, error);
         }
     } else if (request->commit_callback) {

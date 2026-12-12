@@ -52,8 +52,9 @@ static void export_done(void *context, solaris_status_t status, uint64_t revisio
     (void)revision;
     if (request->error.code != status) solaris_error_set(&request->error, status, 0, NULL);
     if (!request->callback) return; /* dispose releases an unclaimed checkpoint */
+    /* Hand over only a successful checkpoint; dispose releases a failed one. */
     solaris_fakeip_checkpoint_t *checkpoint = status == SOLARIS_OK ? request->output : NULL;
-    request->output = NULL;
+    if (checkpoint) request->output = NULL;
     request->callback(request->context, status, checkpoint, status == SOLARIS_OK ? NULL : &request->error);
 }
 

@@ -52,7 +52,7 @@ static solaris_status_t active_listener(solaris_engine_t *engine, uint64_t *revi
                                         solaris_config_listener_info_t *out)
 {
     solaris_control_snapshot_t *snapshot = NULL;
-    solaris_control_info_t info;
+    solaris_control_info_t info = {0};
     solaris_status_t rc = solaris_engine_get_control_snapshot(engine, &snapshot, NULL);
     if (rc == SOLARIS_OK) rc = solaris_control_snapshot_get_info(snapshot, &info);
     if (rc == SOLARIS_OK && revision) *revision = info.config_revision;
