@@ -139,8 +139,8 @@ static int builtin_references(void) {
         solaris_status_t rc = solaris_config_compile_bytes(cases[i].text, strlen(cases[i].text), NULL, &image, &diag, NULL);
         int ok = rc == cases[i].expected;
         if (rc == SOLARIS_OK) {
-            solaris_config_snapshot_t snap = {0};
-            ok &= solaris_config_get_snapshot(image, &snap) == SOLARIS_OK &&
+            solaris_config_info_t snap = {0};
+            ok &= solaris_config_get_info(image, &snap) == SOLARIS_OK &&
                   snap.node_count == (size_t)SOLARIS_HAS_DIRECT + (size_t)SOLARIS_HAS_BLOCK &&
                   snap.rule_count == cases[i].rules;
         } else {
@@ -216,9 +216,9 @@ int main(void) {
     int available = SOLARIS_HAS_DIRECT;
     int failed = status != (available ? SOLARIS_OK : SOLARIS_ENOTSUP) || error.code != status;
     if (available) {
-        solaris_config_snapshot_t snapshot = {0};
+        solaris_config_info_t snapshot = {0};
         solaris_config_node_info_t node;
-        failed |= !config || solaris_config_get_snapshot(config, &snapshot) != SOLARIS_OK;
+        failed |= !config || solaris_config_get_info(config, &snapshot) != SOLARIS_OK;
         if (!failed)
             failed |= snapshot.node_count != 1u + (size_t)SOLARIS_HAS_BLOCK || snapshot.listener_count != 0;
         solaris_config_retain(config);

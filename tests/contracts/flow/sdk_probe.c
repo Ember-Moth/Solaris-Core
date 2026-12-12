@@ -18,6 +18,7 @@ typedef struct fixture {
     solaris_engine_t *engine;
     solaris_prepared_config_t *prepared;
     solaris_probe_result_t result;
+    solaris_status_t status;
     atomic_int fail_after;
     atomic_uint typed, generic;
     solaris_test_event_t gate_entered, gate_release, typed_entered, typed_release, generic_entered, generic_release;
@@ -38,7 +39,7 @@ static void event(void *context, const solaris_event_t *event)
     if (event->operation != SOLARIS_OPERATION_PROBE)
         return;
     CHECK(!event->config_revision && atomic_load(&f->typed) == 1 && !atomic_load(&f->generic));
-    CHECK(event->status == f->result.status);
+    CHECK(event->status == f->status);
     atomic_fetch_add(&f->generic, 1);
     if (f->block_generic) {
         solaris_test_event_signal(&f->generic_entered);
@@ -53,17 +54,22 @@ static void prepared(void *context, solaris_status_t status, solaris_prepared_co
     CHECK(status == SOLARIS_OK && prepared);
     f->prepared = prepared;
 }
-static void committed(void *context, solaris_status_t status, uint64_t revision, const solaris_error_t *error)
+static void committed(void *context, solaris_status_t status, const solaris_config_commit_result_t *result,
+                      const solaris_error_t *error)
 {
+    uint64_t revision = result ? result->config_revision : 0;
     fixture_t *f = context;
     (void)error;
     CHECK(status == SOLARIS_OK && revision);
     f->revision = revision;
 }
-static void probed(void *context, const solaris_probe_result_t *result)
+static void probed(void *context, solaris_status_t status, const solaris_probe_result_t *result,
+                   const solaris_error_t *error)
 {
     fixture_t *f = context;
     CHECK(atomic_fetch_add(&f->typed, 1) == 0 && !atomic_load(&f->generic));
+    CHECK(result && (status == SOLARIS_OK ? !error : error && error->code == status));
+    f->status = status;
     f->result = *result;
     CHECK(solaris_engine_flush(f->engine, 0, NULL) == SOLARIS_EDEADLOCK);
     CHECK(solaris_engine_destroy(f->engine, NULL) == SOLARIS_EDEADLOCK);
@@ -97,6 +103,7 @@ static void gate(fixture_t *f)
 static void reset(fixture_t *f)
 {
     memset(&f->result, 0, sizeof(f->result));
+    f->status = SOLARIS_OK;
     atomic_store(&f->typed, 0);
     atomic_store(&f->generic, 0);
 }
@@ -240,9 +247,9 @@ static void unit(void)
     options.url = "http://127.0.0.1:1/health";
     CHECK(solaris_engine_probe(f.engine, &options, probed, &f, &id, NULL) == SOLARIS_OK);
     CHECK(solaris_engine_flush(f.engine, 5000, NULL) == SOLARIS_OK);
-    CHECK(f.result.status == SOLARIS_EACCESS && atomic_load(&f.generic) == 1 && f.result.config_revision == f.revision);
-    solaris_engine_snapshot_t baseline;
-    CHECK(solaris_engine_get_snapshot(f.engine, &baseline, NULL) == SOLARIS_OK);
+    CHECK(f.status == SOLARIS_EACCESS && atomic_load(&f.generic) == 1 && f.result.config_revision == f.revision);
+    solaris_engine_info_t baseline;
+    CHECK(solaris_engine_get_info(f.engine, &baseline, NULL) == SOLARIS_OK);
     for (int failure = 1; failure <= 32; ++failure) {
         reset(&f);
         gate(&f);
@@ -252,9 +259,9 @@ static void unit(void)
         CHECK(solaris_engine_flush(f.engine, 5000, NULL) == SOLARIS_OK);
         atomic_store(&f.fail_after, 0);
         CHECK(atomic_load(&f.typed) == 1 && atomic_load(&f.generic) == 1);
-        CHECK(f.result.status == SOLARIS_ENOMEM || f.result.status == SOLARIS_EACCESS);
-        solaris_engine_snapshot_t after;
-        CHECK(solaris_engine_get_snapshot(f.engine, &after, NULL) == SOLARIS_OK);
+        CHECK(f.status == SOLARIS_ENOMEM || f.status == SOLARIS_EACCESS);
+        solaris_engine_info_t after;
+        CHECK(solaris_engine_get_info(f.engine, &after, NULL) == SOLARIS_OK);
         CHECK(!after.pending_operations && after.io_buffer_bytes == baseline.io_buffer_bytes);
     }
     reset(&f);
@@ -262,7 +269,7 @@ static void unit(void)
     CHECK(solaris_engine_probe(f.engine, &options, probed, &f, &id, NULL) == SOLARIS_OK);
     CHECK(solaris_engine_cancel(f.engine, id, NULL) == SOLARIS_OK);
     solaris_test_event_signal(&f.gate_release);
-    CHECK(solaris_engine_flush(f.engine, 5000, NULL) == SOLARIS_OK && f.result.status == SOLARIS_ECANCELLED);
+    CHECK(solaris_engine_flush(f.engine, 5000, NULL) == SOLARIS_OK && f.status == SOLARIS_ECANCELLED);
     for (unsigned i = 0; i < 64; ++i) {
         reset(&f);
         CHECK(solaris_engine_probe(f.engine, &options, probed, &f, &id, NULL) == SOLARIS_OK);
@@ -270,7 +277,7 @@ static void unit(void)
         CHECK(cancelled == SOLARIS_OK || cancelled == SOLARIS_ECLOSED);
         CHECK(solaris_engine_flush(f.engine, 5000, NULL) == SOLARIS_OK);
         CHECK(atomic_load(&f.typed) == 1 && atomic_load(&f.generic) == 1);
-        CHECK(f.result.status == SOLARIS_ECANCELLED || f.result.status == SOLARIS_EACCESS);
+        CHECK(f.status == SOLARIS_ECANCELLED || f.status == SOLARIS_EACCESS);
     }
     reset(&f);
     f.block_typed = f.block_generic = 1;
@@ -330,7 +337,7 @@ static void endpoint(const char *url, const char *pem_file, int expected)
     }
     if (rc == SOLARIS_OK) {
         CHECK(solaris_engine_flush(f.engine, 7000, NULL) == SOLARIS_OK);
-        rc = f.result.status;
+        rc = f.status;
         CHECK(atomic_load(&f.generic) == 1);
     } else
         CHECK(!id && !atomic_load(&f.typed));

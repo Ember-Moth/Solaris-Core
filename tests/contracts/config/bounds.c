@@ -146,9 +146,9 @@ static void retained_input(void) {
     solaris_diagnostics_release(diagnostics);
     solaris_config_retain(image);
     solaris_config_release(image);
-    solaris_config_snapshot_t info;
+    solaris_config_info_t info;
     solaris_config_node_info_t node;
-    CHECK(solaris_config_get_snapshot(image, &info) == SOLARIS_OK && info.mode == SOLARIS_MODE_DIRECT &&
+    CHECK(solaris_config_get_info(image, &info) == SOLARIS_OK && info.mode == SOLARIS_MODE_DIRECT &&
           info.node_count >= 2);
     CHECK(solaris_config_get_node(image, info.node_count - 1, &node) == SOLARIS_OK && !strcmp(node.name, "kept-node"));
     solaris_config_release(image);

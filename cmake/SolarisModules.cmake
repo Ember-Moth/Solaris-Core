@@ -54,8 +54,10 @@ set(solaris_dns_runtime "NULL")
 set(solaris_tun_backend_symbols)
 set(solaris_tun_backend_entries "")
 string(APPEND solaris_registry_declarations "#include \"contracts/inbound/tun_stack.h\"\n")
+string(APPEND solaris_registry_declarations "#include \"api/common/build.h\"\n")
 string(APPEND solaris_registry_declarations "#include \"api/observe/probe.h\"\n#include \"runtime/config/service.h\"\n#include \"runtime/config/control.h\"\n#include \"config/image/internal.h\"\n#include \"contracts/dns/module.h\"\n")
 set(solaris_registry_entries "")
+set(solaris_feature_entries "")
 set(solaris_module_defines "#ifndef SOLARIS_BUILTIN_MODULES_H\n#define SOLARIS_BUILTIN_MODULES_H\n")
 foreach(index RANGE 0 ${solaris_module_last})
     string(JSON name GET "${solaris_manifest}" modules ${index} name)
@@ -144,6 +146,10 @@ foreach(index RANGE 0 ${solaris_module_last})
     else()
         string(APPEND solaris_module_defines "#define SOLARIS_HAS_${upper_name} 0\n")
         continue()
+    endif()
+    string(JSON build_option ERROR_VARIABLE no_option GET "${solaris_manifest}" modules ${index} option)
+    if(NOT no_option)
+        string(APPEND solaris_feature_entries "    \"${name}\",\n")
     endif()
     solaris_json_array(sources modules ${index} sources)
     solaris_json_array(dependencies modules ${index} dependencies)
@@ -328,6 +334,10 @@ set(solaris_elf_exports "{\n  global:\n")
 set(solaris_apple_exports "")
 set(solaris_windows_exports "EXPORTS\n")
 set(solaris_expected_exports "")
+# The public function table (include/solaris/api.h) is built from this same
+# list: one member per export, named without its solaris_ prefix.
+set(solaris_api_members "")
+set(solaris_api_member_count 0)
 foreach(symbol IN LISTS SOLARIS_EXPORTS)
     if(NOT symbol MATCHES "^solaris_[a-z0-9_]+$" OR symbol IN_LIST solaris_seen_exports)
         message(FATAL_ERROR "Invalid or duplicate Solaris export: ${symbol}")
@@ -337,7 +347,15 @@ foreach(symbol IN LISTS SOLARIS_EXPORTS)
     string(APPEND solaris_apple_exports "_${symbol}\n")
     string(APPEND solaris_windows_exports "    ${symbol}\n")
     string(APPEND solaris_expected_exports "${symbol}\n")
+    if(NOT symbol STREQUAL "solaris_get_api")
+        string(REGEX REPLACE "^solaris_" "" member "${symbol}")
+        string(APPEND solaris_api_members "SOLARIS_API_MEMBER(${member})\n")
+        math(EXPR solaris_api_member_count "${solaris_api_member_count} + 1")
+    endif()
 endforeach()
+if(NOT "solaris_get_api" IN_LIST SOLARIS_EXPORTS)
+    message(FATAL_ERROR "The exports list must contain solaris_get_api")
+endif()
 string(APPEND solaris_elf_exports "  local: *;\n};\n")
 file(MAKE_DIRECTORY "${PROJECT_BINARY_DIR}/generated")
 string(APPEND solaris_module_defines "#endif\n")
@@ -419,8 +437,38 @@ const solaris_tun_backend_t *solaris_tun_backend_find(uint32_t kind)
     return NULL;
 }
 ]=])
+file(APPEND "${PROJECT_BINARY_DIR}/generated/solaris_builtin_modules.c"
+    "\nstatic const char *const features[] = {\n${solaris_feature_entries}    NULL\n};\n")
+file(APPEND "${PROJECT_BINARY_DIR}/generated/solaris_builtin_modules.c" [=[
+
+/* Build contents in a fixed kind order; every registry array ends with NULL. */
+const char *solaris_builtin_module_at(size_t index, uint32_t *kind)
+{
+#define SOLARIS_BUILD_KIND(id, array, field)  \
+    for (size_t i = 0; array[i]; ++i, --index) \
+        if (!index) {                          \
+            if (kind)                          \
+                *kind = id;                    \
+            return array[i] field;             \
+        }
+    SOLARIS_BUILD_KIND(SOLARIS_MODULE_FEATURE, features, )
+    SOLARIS_BUILD_KIND(SOLARIS_MODULE_OUTBOUND, modules, ->name)
+    SOLARIS_BUILD_KIND(SOLARIS_MODULE_LISTENER, inbound_modules, ->name)
+    SOLARIS_BUILD_KIND(SOLARIS_MODULE_NETWORK, proxy_networks, ->name)
+    SOLARIS_BUILD_KIND(SOLARIS_MODULE_GROUP, group_modules, ->name)
+    SOLARIS_BUILD_KIND(SOLARIS_MODULE_RULE, rule_modules, ->name)
+    SOLARIS_BUILD_KIND(SOLARIS_MODULE_DNS_TRANSPORT, dns_transports, ->scheme)
+    SOLARIS_BUILD_KIND(SOLARIS_MODULE_PLUGIN, stream_plugins, ->name)
+#undef SOLARIS_BUILD_KIND
+    return NULL;
+}
+]=])
 list(APPEND SOLARIS_SOURCES "${PROJECT_BINARY_DIR}/generated/solaris_builtin_modules.c")
 file(WRITE "${PROJECT_BINARY_DIR}/generated/solaris.map" "${solaris_elf_exports}")
 file(WRITE "${PROJECT_BINARY_DIR}/generated/solaris.exports" "${solaris_apple_exports}")
 file(WRITE "${PROJECT_BINARY_DIR}/generated/solaris.def" "${solaris_windows_exports}")
 file(WRITE "${PROJECT_BINARY_DIR}/generated/exports.txt" "${solaris_expected_exports}")
+file(WRITE "${PROJECT_BINARY_DIR}/generated/solaris_api_members.h"
+    "/* Generated from modules/builtin.json exports; define SOLARIS_API_MEMBER(name) to expand. */\n"
+    "#define SOLARIS_API_MEMBER_COUNT ${solaris_api_member_count}u\n"
+    "#ifdef SOLARIS_API_MEMBER\n${solaris_api_members}#endif\n")

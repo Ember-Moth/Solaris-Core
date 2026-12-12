@@ -35,6 +35,10 @@ solaris_network_snapshot_t *solaris_runtime_network_acquire(solaris_engine_t *en
 /* Control-owner, under the successful publication fence; not during prepare. */
 void solaris_runtime_network_committed(solaris_engine_t *engine, const solaris_network_snapshot_t *network);
 
+/* Control-owner only. Delivers a LISTENER or SELECTION event to the host;
+ * fills state and time. Producers coalesce before posting to the owner. */
+void solaris_runtime_emit(solaris_engine_t *engine, const solaris_event_t *event);
+
 solaris_status_t solaris_runtime_create(
     const solaris_engine_options_t *options, const solaris_host_t *host,
     const solaris_runtime_services_t *services,
@@ -42,9 +46,9 @@ solaris_status_t solaris_runtime_create(
 solaris_status_t solaris_runtime_submit(solaris_engine_t *engine,
                                         solaris_operation_t operation,
                                         uint64_t *id, solaris_error_t *error);
-solaris_status_t solaris_runtime_snapshot(solaris_engine_t *engine,
-                                          solaris_engine_snapshot_t *snapshot,
-                                          solaris_error_t *error);
+solaris_status_t solaris_runtime_info(solaris_engine_t *engine,
+                                      solaris_engine_info_t *out,
+                                      solaris_error_t *error);
 solaris_status_t solaris_runtime_flush(solaris_engine_t *engine,
                                        uint64_t timeout_ms,
                                        solaris_error_t *error);

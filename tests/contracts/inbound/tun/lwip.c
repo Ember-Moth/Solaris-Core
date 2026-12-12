@@ -183,8 +183,8 @@ int main(void)
     CHECK(solaris_engine_stop(test.engine, &operation, NULL) == SOLARIS_OK);
     CHECK(solaris_engine_flush(test.engine, 5000u, NULL) == SOLARIS_OK);
     CHECK(test.stack == NULL);
-    solaris_engine_snapshot_t snapshot;
-    CHECK(solaris_engine_get_snapshot(test.engine, &snapshot, NULL) == SOLARIS_OK && snapshot.io_buffer_bytes == 0u);
+    solaris_engine_info_t snapshot;
+    CHECK(solaris_engine_get_info(test.engine, &snapshot, NULL) == SOLARIS_OK && snapshot.io_buffer_bytes == 0u);
     CHECK(solaris_engine_destroy(test.engine, NULL) == SOLARIS_OK);
     event(&test, 'Z', NULL, 0u); solaris_test_event_destroy(&test.ready); uv_mutex_destroy(&test.output); return 0;
 }

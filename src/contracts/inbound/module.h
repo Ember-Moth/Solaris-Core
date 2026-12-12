@@ -90,6 +90,9 @@ typedef struct solaris_inbound_services {
     uint64_t source_generation;
     int (*active)(void *context);
     solaris_status_t (*capture)(void *context, solaris_inbound_admission_t *out);
+    /* Optional, module-owned packet source only: called on the owner when the
+     * instance has finished closing, with the status that closed it. */
+    void (*closed)(void *context, solaris_status_t status);
 } solaris_inbound_services_t;
 
 typedef struct solaris_inbound_sender {

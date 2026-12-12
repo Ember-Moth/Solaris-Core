@@ -83,8 +83,8 @@ solaris_status_t solaris_config_admission_get_state(const solaris_config_admissi
     if (!admission || !out)
         return SOLARIS_EINVAL;
     solaris_config_bundle_t *bundle = admission->bundle;
-    solaris_config_snapshot_t image;
-    (void)solaris_config_get_snapshot(solaris_config_module_set_image(bundle->set), &image);
+    solaris_config_info_t image;
+    (void)solaris_config_get_info(solaris_config_module_set_image(bundle->set), &image);
     *out = (solaris_control_info_t){.config_revision = bundle->revision,
                                     .selection_revision = admission->control->revision,
                                     .runtime_generation = bundle->runtime_generation,

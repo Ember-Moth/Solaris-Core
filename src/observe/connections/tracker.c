@@ -204,7 +204,7 @@ solaris_status_t solaris_tracker_create(solaris_budget_t *budget, size_t active_
     *out = tracker;
     return SOLARIS_OK;
 }
-solaris_status_t solaris_tracker_snapshot(solaris_tracker_t *tracker, uint64_t id, solaris_connection_snapshot_t *out)
+solaris_status_t solaris_tracker_snapshot(solaris_tracker_t *tracker, uint64_t id, solaris_connection_record_t *out)
 {
     if (!tracker || !id || !out)
         return SOLARIS_EINVAL;
@@ -227,14 +227,14 @@ solaris_status_t solaris_tracker_snapshot(solaris_tracker_t *tracker, uint64_t i
     return SOLARIS_ECLOSED;
 }
 solaris_status_t solaris_tracker_snapshot_key(solaris_tracker_t *tracker, const solaris_connection_id_t *key,
-                                              solaris_connection_snapshot_t *out)
+                                              solaris_connection_record_t *out)
 {
     if (!key || !key->id || !key->generation)
         return SOLARIS_EINVAL;
     solaris_status_t rc = solaris_tracker_snapshot(tracker, key->id, out);
     return rc == SOLARIS_OK && out->generation != key->generation ? SOLARIS_EAGAIN : rc;
 }
-static void copy_locked(solaris_tracker_t *tracker, int closed, solaris_connection_snapshot_t *out, size_t capacity)
+static void copy_locked(solaris_tracker_t *tracker, int closed, solaris_connection_record_t *out, size_t capacity)
 {
     size_t used = 0;
     for (solaris_observed_plan_t *plan = tracker->head; plan && used < capacity; plan = plan->next) {
@@ -248,7 +248,7 @@ static void copy_locked(solaris_tracker_t *tracker, int closed, solaris_connecti
                 tracker->history[(tracker->history_next + tracker->history_limit - 1 - i) % tracker->history_limit];
 }
 solaris_status_t solaris_tracker_list(solaris_tracker_t *tracker, int include_closed,
-                                      solaris_connection_snapshot_t *out, size_t capacity, size_t *count)
+                                      solaris_connection_record_t *out, size_t capacity, size_t *count)
 {
     if (!tracker || !count || (!out && capacity))
         return SOLARIS_EINVAL;
@@ -260,7 +260,7 @@ solaris_status_t solaris_tracker_list(solaris_tracker_t *tracker, int include_cl
     return rc;
 }
 solaris_status_t solaris_tracker_capture(solaris_tracker_t *tracker, int include_closed,
-                                         solaris_connection_snapshot_t **out, size_t *count)
+                                         solaris_connection_record_t **out, size_t *count)
 {
     if (!tracker || !out || !count || (include_closed != 0 && include_closed != 1))
         return SOLARIS_EINVAL;
@@ -268,7 +268,7 @@ solaris_status_t solaris_tracker_capture(solaris_tracker_t *tracker, int include
     *count = 0;
     uv_mutex_lock(&tracker->mutex);
     size_t n = tracker->active_count + (include_closed ? tracker->history_count : 0);
-    solaris_connection_snapshot_t *copy = n ? malloc(n * sizeof(*copy)) : NULL;
+    solaris_connection_record_t *copy = n ? malloc(n * sizeof(*copy)) : NULL;
     if (n && !copy) {
         uv_mutex_unlock(&tracker->mutex);
         return SOLARIS_ENOMEM;
@@ -279,7 +279,7 @@ solaris_status_t solaris_tracker_capture(solaris_tracker_t *tracker, int include
     *count = n;
     return SOLARIS_OK;
 }
-void solaris_tracker_capture_free(solaris_connection_snapshot_t *snapshot)
+void solaris_tracker_capture_free(solaris_connection_record_t *snapshot)
 {
     free(snapshot);
 }
@@ -506,7 +506,7 @@ solaris_status_t solaris_tracker_admit(solaris_tracker_t *tracker, solaris_execu
         solaris_memory_free(plan);
         return rc;
     }
-    plan->info = (solaris_connection_snapshot_t){.generation = solaris_executor_generation(owner),
+    plan->info = (solaris_connection_record_t){.generation = solaris_executor_generation(owner),
                                                  .worker_id = solaris_executor_id(owner),
                                                  .kind = options->kind,
                                                  .purpose = options->purpose,

@@ -165,8 +165,10 @@ static solaris_status_t owner_fence(solaris_engine_t *engine, int timers)
     }
     return SOLARIS_OK;
 }
-static void gate_closed(void *context, solaris_status_t status, uint64_t matched, const solaris_error_t *error)
+static void gate_closed(void *context, solaris_status_t status, const solaris_connection_close_result_t *result,
+                        const solaris_error_t *error)
 {
+    uint64_t matched = result->matched;
     (void)error;
     gate_fixture_t *f = context;
     atomic_store(&f->close_status, status);
@@ -231,8 +233,8 @@ static int acceptance_command(solaris_engine_t *engine, unsigned kind, const uns
             atomic_store(&f->fail_remaining, (int)failure);
             atomic_store(&f->fail_owner, (int)owner);
         }
-        solaris_engine_snapshot_t memory;
-        CHECK(solaris_engine_get_snapshot(engine, &memory, NULL) == SOLARIS_OK);
+        solaris_engine_info_t memory;
+        CHECK(solaris_engine_get_info(engine, &memory, NULL) == SOLARIS_OK);
         printf("{\"status\":0,\"failed\":%d,\"owner_allocations\":%d,\"buffer_bytes\":%llu}\n", atomic_load(&f->failed),
                atomic_load(&f->fail_seen), (unsigned long long)memory.io_buffer_bytes);
         return 1;
@@ -261,8 +263,8 @@ static int acceptance_command(solaris_engine_t *engine, unsigned kind, const uns
     }
     if (kind == 'm') {
         CHECK(!length);
-        solaris_engine_snapshot_t snapshot;
-        solaris_status_t status = solaris_engine_get_snapshot(engine, &snapshot, NULL);
+        solaris_engine_info_t snapshot;
+        solaris_status_t status = solaris_engine_get_info(engine, &snapshot, NULL);
         printf("{\"status\":%d,\"state\":%u,\"generation\":%llu,\"buffer_bytes\":%llu}\n", status, snapshot.state,
                (unsigned long long)snapshot.generation, (unsigned long long)snapshot.io_buffer_bytes);
         return 1;

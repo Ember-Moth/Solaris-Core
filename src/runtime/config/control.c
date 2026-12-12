@@ -1,4 +1,5 @@
 #include "runtime/config/control.h"
+#include "runtime/config/manager_internal.h"
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,8 +34,8 @@ solaris_status_t solaris_control_view_create(solaris_budget_t *budget, solaris_c
         return SOLARIS_EINVAL;
     size_t count;
     const solaris_config_group_t *groups = solaris_config_groups(image, &count);
-    solaris_config_snapshot_t info;
-    solaris_status_t rc = solaris_config_get_snapshot(image, &info);
+    solaris_config_info_t info;
+    solaris_status_t rc = solaris_config_get_info(image, &info);
     if (rc != SOLARIS_OK)
         return rc;
     size_t alive = 0, health = 0;
@@ -134,6 +135,7 @@ void solaris_health_snapshot_release(solaris_health_snapshot_t *snapshot)
 struct solaris_control_snapshot {
     atomic_size_t references;
     solaris_control_info_t info;
+    solaris_config_listener_info_t *listeners;
     solaris_config_node_info_t *nodes;
     solaris_group_info_t *groups;
     uint64_t *offsets;
@@ -146,18 +148,18 @@ static int add_size(size_t *size, size_t count, size_t unit)
     *size += count * unit;
     return 1;
 }
-solaris_status_t solaris_control_snapshot_copy(solaris_config_t *image, const solaris_control_view_t *view,
-                                               const solaris_health_snapshot_t *health, uint64_t config_revision,
-                                               uint64_t runtime_generation,
+solaris_status_t solaris_control_snapshot_copy(solaris_config_bundle_t *bundle, const solaris_control_view_t *view,
+                                               const solaris_health_snapshot_t *health,
                                                solaris_control_snapshot_t **out)
 {
     if (!out)
         return SOLARIS_EINVAL;
     *out = NULL;
-    if (!image || !view)
+    if (!bundle || !view)
         return SOLARIS_EINVAL;
-    solaris_config_snapshot_t info;
-    solaris_status_t rc = solaris_config_get_snapshot(image, &info);
+    solaris_config_t *image = solaris_config_module_set_image(bundle->set);
+    solaris_config_info_t info;
+    solaris_status_t rc = solaris_config_get_info(image, &info);
     if (rc != SOLARIS_OK)
         return rc;
     size_t count;
@@ -170,7 +172,8 @@ solaris_status_t solaris_control_snapshot_copy(solaris_config_t *image, const so
         members += groups[i].member_count;
     }
     size_t bytes = sizeof(solaris_control_snapshot_t);
-    if (!add_size(&bytes, info.node_count, sizeof(solaris_config_node_info_t)) ||
+    if (!add_size(&bytes, bundle->binding_count, sizeof(solaris_config_listener_info_t)) ||
+        !add_size(&bytes, info.node_count, sizeof(solaris_config_node_info_t)) ||
         !add_size(&bytes, count, sizeof(solaris_group_info_t)) || !add_size(&bytes, count, sizeof(uint64_t)) ||
         !add_size(&bytes, members, sizeof(solaris_group_member_info_t)))
         return SOLARIS_EOVERFLOW;
@@ -179,13 +182,19 @@ solaris_status_t solaris_control_snapshot_copy(solaris_config_t *image, const so
     if (!snapshot)
         return SOLARIS_ENOMEM;
     atomic_init(&snapshot->references, 1);
-    snapshot->info = (solaris_control_info_t){.config_revision = config_revision,
+    snapshot->info = (solaris_control_info_t){.config_revision = bundle->revision,
                                               .selection_revision = view->revision,
-                                              .runtime_generation = runtime_generation,
+                                              .runtime_generation = bundle->runtime_generation,
                                               .mode = view->mode,
+                                              .listener_count = bundle->binding_count,
                                               .node_count = info.node_count,
                                               .group_count = count};
-    snapshot->nodes = (void *)(snapshot + 1);
+    snapshot->listeners = (void *)(snapshot + 1);
+    snapshot->nodes = (void *)(snapshot->listeners + bundle->binding_count);
+    for (size_t i = 0; i < bundle->binding_count; ++i) {
+        snapshot->listeners[i] = bundle->infos[i];
+        solaris_config_binding_state(&bundle->bindings[i], &snapshot->listeners[i]);
+    }
     snapshot->groups = (void *)(snapshot->nodes + info.node_count);
     snapshot->offsets = (void *)(snapshot->groups + count);
     snapshot->members = (void *)(snapshot->offsets + count);
@@ -235,6 +244,14 @@ solaris_status_t solaris_control_snapshot_get_info(const solaris_control_snapsho
     if (!snapshot || !out)
         return SOLARIS_EINVAL;
     *out = snapshot->info;
+    return SOLARIS_OK;
+}
+solaris_status_t solaris_control_snapshot_get_listener(const solaris_control_snapshot_t *snapshot, size_t index,
+                                                       solaris_config_listener_info_t *out)
+{
+    if (!snapshot || !out || index >= snapshot->info.listener_count)
+        return SOLARIS_EINVAL;
+    *out = snapshot->listeners[index];
     return SOLARIS_OK;
 }
 solaris_status_t solaris_control_snapshot_get_node(const solaris_control_snapshot_t *snapshot, size_t index,

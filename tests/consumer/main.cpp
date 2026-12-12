@@ -1,7 +1,7 @@
 #include <solaris/core.h>
 #include <type_traits>
 
-static_assert(std::is_standard_layout<solaris_engine_snapshot_t>::value,
+static_assert(std::is_standard_layout<solaris_engine_info_t>::value,
               "SDK snapshot must be a plain C value");
 static_assert(std::is_standard_layout<solaris_connection_info_t>::value &&
               std::is_standard_layout<solaris_probe_result_t>::value &&

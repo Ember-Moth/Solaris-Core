@@ -42,8 +42,10 @@ static void prepared(void *context, solaris_status_t status, solaris_prepared_co
     f->prepared = value;
     solaris_test_event_signal(&f->callback);
 }
-static void committed(void *context, solaris_status_t status, uint64_t revision, const solaris_error_t *error)
+static void committed(void *context, solaris_status_t status, const solaris_config_commit_result_t *result,
+                      const solaris_error_t *error)
 {
+    uint64_t revision = result ? result->config_revision : 0;
     fixture_t *f = context;
     (void)error;
     f->status = status;
@@ -54,13 +56,12 @@ static void controlled(void *context, solaris_status_t status, const solaris_con
                        const solaris_error_t *error)
 {
     fixture_t *f = context;
-    (void)error;
     f->status = status;
-    f->result = *result;
+    /* The common callback contract: a result only on success, an error only on failure. */
+    CHECK((status == SOLARIS_OK) == (result != NULL) && (status == SOLARIS_OK) == (error == NULL));
+    CHECK(!error || error->code == status);
+    f->result = result ? *result : (solaris_control_result_t){0};
     atomic_fetch_add(&f->completed_controls, 1);
-    if (status != SOLARIS_OK)
-        CHECK(!result->config_revision && !result->selection_revision && !result->mode && !result->group_id &&
-              !result->selected_id);
     solaris_test_event_signal(&f->callback);
 }
 static void wait_callback(fixture_t *f, solaris_status_t expected)
@@ -366,8 +367,8 @@ int main(void)
     CHECK(solaris_engine_commit_config(f.engine, candidate, committed, &f, &id, NULL) == SOLARIS_OK);
     wait_callback(&f, SOLARIS_EINVAL);
     CHECK(f.committed == 0);
-    solaris_prepared_config_snapshot_t rejected_candidate;
-    CHECK(solaris_prepared_config_get_snapshot(candidate, &rejected_candidate) == SOLARIS_OK &&
+    solaris_prepared_config_info_t rejected_candidate;
+    CHECK(solaris_prepared_config_get_info(candidate, &rejected_candidate) == SOLARIS_OK &&
           rejected_candidate.state == SOLARIS_PREPARED_CLOSED);
     solaris_prepared_config_release(candidate);
     s = snapshot(&f, &info);

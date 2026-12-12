@@ -81,10 +81,12 @@ static int checkpoint(void *context, solaris_runtime_point_t point)
 static void event(void *context, const solaris_event_t *result)
 {
     fixture_t *f = context; owner(f);
+    /* Reloads, port swaps and stop never look like a listener failure. */
+    CHECK(result->kind == SOLARIS_EVENT_OPERATION);
     if (result->operation == SOLARIS_OPERATION_START && f->block_start) {
         solaris_test_event_signal(&f->start_entered); solaris_test_event_wait(&f->start_release);
     }
-    if (result->operation == SOLARIS_OPERATION_CONFIG_PREPARE || result->operation == SOLARIS_OPERATION_CONFIG_APPLY) {
+    if (result->operation == SOLARIS_OPERATION_CONFIG_PREPARE || result->operation == SOLARIS_OPERATION_CONFIG_COMMIT) {
         operation_t *operation = f->typed_operation;
         CHECK(operation && operation->typed == 1 && !operation->generic && operation->id == result->operation_id);
         CHECK(operation->status == result->status && operation->applied == result->config_revision);
@@ -115,6 +117,7 @@ static void typed(operation_t *operation, solaris_status_t status, uint64_t appl
     CHECK(solaris_engine_flush(f->engine, 0, NULL) == SOLARIS_EDEADLOCK);
     CHECK(solaris_engine_destroy(f->engine, NULL) == SOLARIS_EDEADLOCK);
     operation->status = status; operation->applied = applied;
+    CHECK((status == SOLARIS_OK) == (error == NULL));
     if (error) { operation->error = *error; CHECK(error->code == status); }
     operation->typed = 1; f->typed_operation = operation;
     if (operation->block_typed) {
@@ -127,8 +130,10 @@ static void prepared(void *context, solaris_status_t status, solaris_prepared_co
     CHECK((status == SOLARIS_OK) == (result != NULL)); operation->prepared = result;
     typed(operation, status, 0, error);
 }
-static void committed(void *context, solaris_status_t status, uint64_t applied, const solaris_error_t *error)
+static void committed(void *context, solaris_status_t status, const solaris_config_commit_result_t *result,
+                      const solaris_error_t *error)
 {
+    uint64_t applied = result ? result->config_revision : 0;
     CHECK(status == SOLARIS_OK || applied == 0); typed(context, status, applied, error);
 }
 static void fixture_init(fixture_t *f)
@@ -184,7 +189,7 @@ static void prepare_ready(operation_t *operation, solaris_config_t *image, int e
 {
     prepare_submit(operation, image, ephemeral); flush(operation->fixture);
     CHECK(operation->typed == 1 && operation->generic == 1 && operation->status == SOLARIS_OK && operation->prepared);
-    solaris_prepared_config_snapshot_t snapshot; CHECK(solaris_prepared_config_get_snapshot(operation->prepared, &snapshot) == SOLARIS_OK);
+    solaris_prepared_config_info_t snapshot; CHECK(solaris_prepared_config_get_info(operation->prepared, &snapshot) == SOLARIS_OK);
     CHECK(snapshot.state == SOLARIS_PREPARED_READY);
 }
 static void commit_submit(operation_t *operation, solaris_prepared_config_t *candidate)
@@ -197,9 +202,27 @@ static void commit_ready(operation_t *operation, solaris_prepared_config_t *cand
     commit_submit(operation, candidate); flush(operation->fixture);
     CHECK(operation->typed == 1 && operation->generic == 1 && operation->status == SOLARIS_OK && operation->applied);
 }
-static solaris_active_config_snapshot_t active(fixture_t *f)
+typedef struct active_view {
+    uint64_t active_revision, runtime_generation;
+    size_t listener_count;
+    solaris_config_listener_info_t listener; /* The first one, if any. */
+} active_view_t;
+/* The active configuration through the control snapshot; zeros when none. */
+static active_view_t active(fixture_t *f)
 {
-    solaris_active_config_snapshot_t snapshot; CHECK(solaris_engine_get_config_snapshot(f->engine, &snapshot, NULL) == SOLARIS_OK); return snapshot;
+    active_view_t view; memset(&view, 0, sizeof(view));
+    solaris_control_snapshot_t *snapshot = NULL;
+    solaris_status_t rc = solaris_engine_get_control_snapshot(f->engine, &snapshot, NULL);
+    CHECK(rc == SOLARIS_OK || (rc == SOLARIS_ECLOSED && !snapshot));
+    if (rc != SOLARIS_OK) return view;
+    solaris_control_info_t info; CHECK(solaris_control_snapshot_get_info(snapshot, &info) == SOLARIS_OK);
+    view.active_revision = info.config_revision; view.runtime_generation = info.runtime_generation;
+    view.listener_count = info.listener_count;
+    if (info.listener_count) CHECK(solaris_control_snapshot_get_listener(snapshot, 0, &view.listener) == SOLARIS_OK);
+    CHECK(solaris_control_snapshot_get_listener(snapshot, info.listener_count, &view.listener) == SOLARIS_EINVAL ||
+          !info.listener_count);
+    solaris_control_snapshot_release(snapshot);
+    return view;
 }
 static void rejection_copy_and_callbacks(void)
 {
@@ -229,13 +252,14 @@ static void rejection_copy_and_callbacks(void)
     CHECK(listener.configured_port == 45731 && !listener.requested_port && listener.binding_overridden);
     CHECK(!active(&f).active_revision);
     commit_ready(&commit, request.prepared);
-    solaris_active_config_snapshot_t snapshot = active(&f);
+    active_view_t snapshot = active(&f);
     CHECK(snapshot.active_revision == commit.applied && snapshot.listener_count == 1 && snapshot.runtime_generation == 1);
-    CHECK(solaris_engine_get_bound_listener(f.engine, snapshot.active_revision + 1, 0, &listener, NULL) == SOLARIS_EAGAIN);
-    CHECK(solaris_engine_get_bound_listener(f.engine, snapshot.active_revision, 0, &listener, NULL) == SOLARIS_OK && listener.port);
+    CHECK(snapshot.listener.port && snapshot.listener.worker_id != UINT32_MAX);
+    CHECK(snapshot.listener.state == SOLARIS_LISTENER_ACTIVE && snapshot.listener.last_error == SOLARIS_OK);
+    CHECK(listener.state == SOLARIS_LISTENER_INACTIVE); /* the prepared record */
     fixture_destroy(&f);
-    solaris_prepared_config_snapshot_t held; CHECK(solaris_prepared_config_get_snapshot(request.prepared, &held) == SOLARIS_OK);
-    CHECK(held.state == SOLARIS_PREPARED_COMMITTED && held.applied_revision == commit.applied);
+    solaris_prepared_config_info_t held; CHECK(solaris_prepared_config_get_info(request.prepared, &held) == SOLARIS_OK);
+    CHECK(held.state == SOLARIS_PREPARED_COMMITTED && held.committed_revision == commit.applied);
     CHECK(solaris_prepared_config_get_listener(request.prepared, 0, &listener) == SOLARIS_OK && listener.port);
     operation_done(&rejected); operation_done(&request); operation_done(&commit);
 }
@@ -251,12 +275,12 @@ static void queued_cancel_reuse_and_stale(void)
     CHECK(solaris_engine_cancel(f.engine, cancelled.id, NULL) == SOLARIS_OK);
     solaris_test_event_signal(&gate.typed_release); flush(&f);
     CHECK(cancelled.status == SOLARIS_ECANCELLED && !cancelled.applied && cancelled.typed == 1 && cancelled.generic == 1);
-    solaris_prepared_config_snapshot_t snapshot; CHECK(solaris_prepared_config_get_snapshot(candidate.prepared, &snapshot) == SOLARIS_OK);
+    solaris_prepared_config_info_t snapshot; CHECK(solaris_prepared_config_get_info(candidate.prepared, &snapshot) == SOLARIS_OK);
     CHECK(snapshot.state == SOLARIS_PREPARED_READY);
     commit_ready(&applied, candidate.prepared);
     commit_submit(&stale, gate.prepared); flush(&f);
     CHECK(stale.status == SOLARIS_EAGAIN && !stale.applied);
-    CHECK(solaris_prepared_config_get_snapshot(gate.prepared, &snapshot) == SOLARIS_OK && snapshot.state == SOLARIS_PREPARED_CLOSED);
+    CHECK(solaris_prepared_config_get_info(gate.prepared, &snapshot) == SOLARIS_OK && snapshot.state == SOLARIS_PREPARED_CLOSED);
     CHECK(active(&f).active_revision == applied.applied);
     solaris_status_t rc = solaris_engine_commit_config(f.engine, candidate.prepared, committed, &duplicate, &duplicate.id, NULL);
     if (rc == SOLARIS_OK) { flush(&f); CHECK(duplicate.status != SOLARIS_OK && !duplicate.applied); }
@@ -273,7 +297,7 @@ static void failures_preserve_active(void)
     operation_init(&prepared_active, &f); operation_init(&applied, &f); operation_init(&conflict, &f);
     operation_init(&gate, &f); operation_init(&allocation, &f);
     prepare_ready(&prepared_active, image, 1); commit_ready(&applied, prepared_active.prepared);
-    solaris_config_listener_info_t bound; CHECK(solaris_engine_get_bound_listener(f.engine, applied.applied, 0, &bound, NULL) == SOLARIS_OK);
+    solaris_config_listener_info_t bound = active(&f).listener; CHECK(bound.port);
     reserved_port_t occupied; CHECK(reserve(&occupied, 0)); solaris_config_t *conflicting = compile(occupied.port);
     prepare_submit(&conflict, conflicting, 0); solaris_config_release(conflicting); flush(&f);
     CHECK(conflict.status != SOLARIS_OK && !conflict.prepared && conflict.typed == 1 && conflict.generic == 1);
@@ -300,18 +324,18 @@ static void abandon_ready_and_stop_handles(void)
     uint64_t deadline = uv_hrtime() + UINT64_C(5000000000);
     while (!reserve(&probe, port)) CHECK(uv_hrtime() < deadline);
     unreserve(&probe);
-    solaris_engine_snapshot_t state; CHECK(solaris_engine_get_snapshot(f.engine, &state, NULL) == SOLARIS_OK && state.state == SOLARIS_ENGINE_RUNNING);
+    solaris_engine_info_t state; CHECK(solaris_engine_get_info(f.engine, &state, NULL) == SOLARIS_OK && state.state == SOLARIS_ENGINE_RUNNING);
     prepare_ready(&held, image, 1); solaris_config_release(image);
-    solaris_prepared_config_snapshot_t before; CHECK(solaris_prepared_config_get_snapshot(held.prepared, &before) == SOLARIS_OK);
+    solaris_prepared_config_info_t before; CHECK(solaris_prepared_config_get_info(held.prepared, &before) == SOLARIS_OK);
     uint64_t stop; CHECK(solaris_engine_stop(f.engine, &stop, NULL) == SOLARIS_OK); flush(&f);
     CHECK(!active(&f).active_revision);
-    solaris_prepared_config_snapshot_t after; CHECK(solaris_prepared_config_get_snapshot(held.prepared, &after) == SOLARIS_OK);
+    solaris_prepared_config_info_t after; CHECK(solaris_prepared_config_get_info(held.prepared, &after) == SOLARIS_OK);
     CHECK(after.state == SOLARIS_PREPARED_CLOSED && after.base_revision == before.base_revision && after.runtime_generation == before.runtime_generation);
     CHECK(solaris_prepared_config_get_listener(held.prepared, 0, &info) == SOLARIS_OK);
     CHECK(solaris_engine_commit_config(f.engine, held.prepared, committed, &commit, &commit.id, NULL) != SOLARIS_OK);
     CHECK(!commit.id && !commit.typed && !commit.generic);
     fixture_destroy(&f);
-    CHECK(solaris_prepared_config_get_snapshot(held.prepared, &after) == SOLARIS_OK && after.state == SOLARIS_PREPARED_CLOSED);
+    CHECK(solaris_prepared_config_get_info(held.prepared, &after) == SOLARIS_OK && after.state == SOLARIS_PREPARED_CLOSED);
     CHECK(solaris_prepared_config_get_listener(held.prepared, 0, &info) == SOLARIS_OK && info.port);
     operation_done(&abandoned); operation_done(&held); operation_done(&commit);
 }
@@ -338,9 +362,9 @@ static void background_cancel(unsigned destroy)
     } else {
         uint64_t stop; CHECK(solaris_engine_stop(f.engine, &stop, NULL) == SOLARIS_OK);
         uint64_t deadline = uv_hrtime() + UINT64_C(5000000000);
-        solaris_engine_snapshot_t state;
+        solaris_engine_info_t state;
         do {
-            CHECK(solaris_engine_get_snapshot(f.engine, &state, NULL) == SOLARIS_OK);
+            CHECK(solaris_engine_get_info(f.engine, &state, NULL) == SOLARIS_OK);
             CHECK(state.state == SOLARIS_ENGINE_RUNNING || state.state == SOLARIS_ENGINE_STOPPING);
             CHECK(uv_hrtime() < deadline);
         } while (state.state != SOLARIS_ENGINE_STOPPING);
@@ -348,7 +372,7 @@ static void background_cancel(unsigned destroy)
         CHECK(!request.typed && !request.generic);
         solaris_test_event_signal(&f.work_release); flush(&f);
         CHECK(!active(&f).active_revision);
-        CHECK(solaris_engine_get_snapshot(f.engine, &state, NULL) == SOLARIS_OK && state.state == SOLARIS_ENGINE_STOPPED);
+        CHECK(solaris_engine_get_info(f.engine, &state, NULL) == SOLARIS_OK && state.state == SOLARIS_ENGINE_STOPPED);
     }
     CHECK(request.typed == 1 && request.generic == 1 && request.status == SOLARIS_ECANCELLED && !request.prepared);
     fixture_destroy(&f); operation_done(&request);
@@ -359,7 +383,9 @@ static void background_base_revision(void)
     operation_t earlier, pending, applied, stale;
     operation_init(&earlier, &f); operation_init(&pending, &f); operation_init(&applied, &f); operation_init(&stale, &f);
     prepare_ready(&earlier, image, 1);
-    uint64_t base = active(&f).publication_revision;
+    solaris_prepared_config_info_t earlier_info;
+    CHECK(solaris_prepared_config_get_info(earlier.prepared, &earlier_info) == SOLARIS_OK);
+    uint64_t base = earlier_info.base_revision;
     atomic_store(&f.gate_background, 1); prepare_submit(&pending, image, 1);
     solaris_test_event_wait(&f.work_entered);
     commit_submit(&applied, earlier.prepared);
@@ -369,8 +395,8 @@ static void background_base_revision(void)
     CHECK(solaris_engine_flush(f.engine, 0, NULL) == SOLARIS_ETIMEDOUT);
     solaris_test_event_signal(&f.work_release); flush(&f);
     CHECK(pending.status == SOLARIS_OK && pending.prepared && pending.typed == 1 && pending.generic == 1);
-    solaris_prepared_config_snapshot_t snapshot;
-    CHECK(solaris_prepared_config_get_snapshot(pending.prepared, &snapshot) == SOLARIS_OK);
+    solaris_prepared_config_info_t snapshot;
+    CHECK(solaris_prepared_config_get_info(pending.prepared, &snapshot) == SOLARIS_OK);
     CHECK(snapshot.base_revision == base && snapshot.state == SOLARIS_PREPARED_READY);
     commit_submit(&stale, pending.prepared); flush(&f);
     CHECK(stale.status == SOLARIS_EAGAIN && !stale.applied && active(&f).active_revision == applied.applied);

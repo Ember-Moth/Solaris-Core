@@ -8,7 +8,7 @@
 #include <string.h>
 #include <uv.h>
 
-struct solaris_connection_list {
+struct solaris_connection_snapshot {
   atomic_size_t references;
   size_t count;
   solaris_connection_info_t entries[];
@@ -32,7 +32,7 @@ static void endpoint(const solaris_address_t *source, solaris_endpoint_t *out) {
     return;
   out->port = source->port;
 }
-static void connection(const solaris_connection_snapshot_t *source,
+static void connection(const solaris_connection_record_t *source,
                        solaris_connection_info_t *out) {
   memset(out, 0, sizeof(*out));
   out->key = (solaris_connection_id_t){source->generation, source->id};
@@ -72,7 +72,7 @@ static void connection(const solaris_connection_snapshot_t *source,
 }
 solaris_status_t solaris_engine_get_connections(solaris_engine_t *engine,
                                                 int include_closed,
-                                                solaris_connection_list_t **out,
+                                                solaris_connection_snapshot_t **out,
                                                 solaris_error_t *error) {
   if (out)
     *out = NULL;
@@ -81,20 +81,20 @@ solaris_status_t solaris_engine_get_connections(solaris_engine_t *engine,
   solaris_config_manager_t *manager = solaris_config_manager_find(engine);
   solaris_tracker_t *tracker =
       manager ? solaris_config_manager_tracker(manager) : NULL;
-  solaris_connection_snapshot_t *copy = NULL;
+  solaris_connection_record_t *copy = NULL;
   size_t count = 0;
   solaris_status_t rc =
       tracker ? solaris_tracker_capture(tracker, include_closed, &copy, &count)
               : SOLARIS_OK;
   if (rc != SOLARIS_OK)
     return solaris_error_set(error, rc, 0, NULL);
-  if (count > (SIZE_MAX - sizeof(solaris_connection_list_t)) /
+  if (count > (SIZE_MAX - sizeof(solaris_connection_snapshot_t)) /
                   sizeof(solaris_connection_info_t)) {
     solaris_tracker_capture_free(copy);
     return solaris_error_set(error, SOLARIS_EOVERFLOW, 0, NULL);
   }
   /* Public snapshots must outlive the engine's injected allocator context. */
-  solaris_connection_list_t *list =
+  solaris_connection_snapshot_t *list =
       calloc(1, sizeof(*list) + count * sizeof(*list->entries));
   if (!list) {
     solaris_tracker_capture_free(copy);
@@ -108,21 +108,22 @@ solaris_status_t solaris_engine_get_connections(solaris_engine_t *engine,
   *out = list;
   return solaris_error_set(error, SOLARIS_OK, 0, NULL);
 }
-void solaris_connection_list_retain(solaris_connection_list_t *list) {
+void solaris_connection_snapshot_retain(solaris_connection_snapshot_t *list) {
   if (list)
     atomic_fetch_add_explicit(&list->references, 1, memory_order_relaxed);
 }
-void solaris_connection_list_release(solaris_connection_list_t *list) {
+void solaris_connection_snapshot_release(solaris_connection_snapshot_t *list) {
   if (list && atomic_fetch_sub_explicit(&list->references, 1,
                                         memory_order_acq_rel) == 1)
     free(list);
 }
-size_t solaris_connection_list_count(const solaris_connection_list_t *list) {
+size_t
+solaris_connection_snapshot_count(const solaris_connection_snapshot_t *list) {
   return list ? list->count : 0;
 }
-solaris_status_t
-solaris_connection_list_get(const solaris_connection_list_t *list, size_t index,
-                            solaris_connection_info_t *out) {
+solaris_status_t solaris_connection_snapshot_get_connection(
+    const solaris_connection_snapshot_t *list, size_t index,
+    solaris_connection_info_t *out) {
   if (!list || !out || index >= list->count)
     return SOLARIS_EINVAL;
   *out = list->entries[index];
@@ -138,7 +139,7 @@ solaris_status_t solaris_engine_get_connection(
   solaris_config_manager_t *manager = solaris_config_manager_find(engine);
   solaris_tracker_t *tracker =
       manager ? solaris_config_manager_tracker(manager) : NULL;
-  solaris_connection_snapshot_t copy;
+  solaris_connection_record_t copy;
   solaris_status_t rc = tracker
                             ? solaris_tracker_snapshot_key(tracker, id, &copy)
                             : SOLARIS_ECLOSED;
@@ -198,7 +199,7 @@ solaris_status_t solaris_engine_get_traffic(solaris_engine_t *engine,
 typedef struct close_request {
   solaris_runtime_operation_t *operation;
   solaris_connection_id_t key;
-  solaris_connections_close_callback_t callback;
+  solaris_connection_close_callback_t callback;
   void *context;
   uint64_t matched;
   int single;
@@ -234,13 +235,15 @@ static void close_complete(void *context, solaris_status_t status,
   (void)revision;
   solaris_error_t error;
   (void)solaris_error_set(&error, status, 0, NULL);
+  const solaris_connection_close_result_t result = {.matched = request->matched};
   if (request->callback)
-    request->callback(request->context, status, request->matched, &error);
+    request->callback(request->context, status, &result,
+                      status == SOLARIS_OK ? NULL : &error);
 }
 static void close_dispose(void *context) { solaris_memory_free(context); }
 static solaris_status_t
 close_submit(solaris_engine_t *engine, const solaris_connection_id_t *id,
-             solaris_connections_close_callback_t callback, void *context,
+             solaris_connection_close_callback_t callback, void *context,
              uint64_t *operation_id, solaris_error_t *error) {
   if (operation_id)
     *operation_id = 0;
@@ -272,7 +275,7 @@ close_submit(solaris_engine_t *engine, const solaris_connection_id_t *id,
 }
 solaris_status_t solaris_engine_close_connection(
     solaris_engine_t *engine, const solaris_connection_id_t *id,
-    solaris_connections_close_callback_t callback, void *context,
+    solaris_connection_close_callback_t callback, void *context,
     uint64_t *operation_id, solaris_error_t *error) {
   if (!id) {
     if (operation_id)
@@ -282,7 +285,7 @@ solaris_status_t solaris_engine_close_connection(
   return close_submit(engine, id, callback, context, operation_id, error);
 }
 solaris_status_t solaris_engine_close_connections(
-    solaris_engine_t *engine, solaris_connections_close_callback_t callback,
+    solaris_engine_t *engine, solaris_connection_close_callback_t callback,
     void *context, uint64_t *operation_id, solaris_error_t *error) {
   return close_submit(engine, NULL, callback, context, operation_id, error);
 }

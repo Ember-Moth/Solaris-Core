@@ -52,8 +52,9 @@ void solaris_control_view_retain(solaris_control_view_t *view);
 void solaris_control_view_release(solaris_control_view_t *view);
 void solaris_control_view_migrate(solaris_control_view_t *view, solaris_config_t *image,
                                   const solaris_control_view_t *old, solaris_config_t *old_image, uint64_t revision);
-solaris_status_t solaris_control_snapshot_copy(solaris_config_t *image, const solaris_control_view_t *view,
-                                               const solaris_health_snapshot_t *health, uint64_t config_revision,
-                                               uint64_t runtime_generation,
+/* Copies the active bundle's listeners (with live state), nodes, groups and
+ * the given control/health views into an owned public snapshot. */
+solaris_status_t solaris_control_snapshot_copy(struct solaris_config_bundle *bundle, const solaris_control_view_t *view,
+                                               const solaris_health_snapshot_t *health,
                                                solaris_control_snapshot_t **out);
 #endif

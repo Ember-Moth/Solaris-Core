@@ -4,6 +4,8 @@
 static void on_event(void *context, const solaris_event_t *event)
 {
     (void)context;
+    if (event->kind != SOLARIS_EVENT_OPERATION)
+        return; /* No configuration here, so no listener or selection events. */
     printf("operation=%llu result=%s state=%u\n",
            (unsigned long long)event->operation_id,
            solaris_status_string(event->status), (unsigned int)event->state);

@@ -47,31 +47,6 @@ solaris_status_t solaris_prepared_config_get_listener(const solaris_prepared_con
     *out = prepared->listeners[index];
     return SOLARIS_OK;
 }
-solaris_status_t solaris_engine_get_bound_listener(solaris_engine_t *engine, uint64_t active_revision, size_t index,
-                                                   solaris_config_listener_info_t *out, solaris_error_t *error)
-{
-    if (!engine || !out)
-        return solaris_error_set(error, SOLARIS_EINVAL, 0, NULL);
-    memset(out, 0, sizeof(*out));
-    solaris_config_manager_t *manager = solaris_config_manager_find(engine);
-    if (!manager)
-        return solaris_error_set(error, SOLARIS_ECLOSED, 0, NULL);
-    solaris_snapshot_ref_t active;
-    solaris_status_t rc = solaris_publication_acquire(manager->publication, &active);
-    if (rc != SOLARIS_OK)
-        return solaris_error_set(error, rc, 0, NULL);
-    solaris_config_bundle_t *bundle = active.context;
-    if (!bundle)
-        rc = SOLARIS_ECLOSED;
-    else if (active.revision != active_revision)
-        rc = SOLARIS_EAGAIN;
-    else if (index >= bundle->binding_count)
-        rc = SOLARIS_EINVAL;
-    else
-        *out = bundle->infos[index];
-    solaris_snapshot_ref_release(&active);
-    return solaris_error_set(error, rc, 0, NULL);
-}
 static int auth_equal(const solaris_inbound_auth_t *a, const solaris_inbound_auth_t *b)
 {
     if (!a || !b)
@@ -185,6 +160,8 @@ solaris_status_t solaris_config_plan_bindings(solaris_config_bundle_t *bundle, s
     for (size_t i = 0; i < listener_count; ++i) {
         solaris_config_binding_t *binding = &bundle->bindings[i];
         binding->definition = &listeners[i];
+        atomic_init(&binding->failure, SOLARIS_OK);
+        atomic_init(&binding->event_pending, 0);
         binding->key.address = listeners[i].listen;
         binding->key.transports = transports(&listeners[i]);
         binding->key.profile = listeners[i].info.socket_profile;

@@ -276,8 +276,8 @@ static void finish(environment_t *environment)
     stop_engine(environment);
     CHECK(solaris_engine_flush(environment->engine, 5000u, NULL) == SOLARIS_OK);
     CHECK(solaris_udp_dispatcher_destroy(environment->dispatcher) == SOLARIS_OK);
-    solaris_engine_snapshot_t snapshot;
-    CHECK(solaris_engine_get_snapshot(environment->engine, &snapshot, NULL) == SOLARIS_OK && snapshot.io_buffer_bytes == 0u);
+    solaris_engine_info_t snapshot;
+    CHECK(solaris_engine_get_info(environment->engine, &snapshot, NULL) == SOLARIS_OK && snapshot.io_buffer_bytes == 0u);
     CHECK(solaris_engine_destroy(environment->engine, NULL) == SOLARIS_OK);
     CHECK(atomic_load(&environment->references) == 1u);
     solaris_test_event_t *events[] = {&environment->sent, &environment->closed, &environment->opened,

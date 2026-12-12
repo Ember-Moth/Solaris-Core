@@ -22,8 +22,8 @@ static solaris_status_t commit_seal(void *context, uint64_t *revision)
 static solaris_status_t start_export(void *context, solaris_engine_t *engine, solaris_runtime_operation_t *operation)
 {
     export_request_t *request = context;
-    solaris_engine_snapshot_t state;
-    solaris_status_t rc = solaris_runtime_snapshot(engine, &state, &request->error);
+    solaris_engine_info_t state;
+    solaris_status_t rc = solaris_runtime_info(engine, &state, &request->error);
     if (rc != SOLARIS_OK) return rc;
     if (state.state == SOLARIS_ENGINE_IDLE)
         return solaris_error_set(&request->error, SOLARIS_ECLOSED, 0, "no committed Fake-IP pool");
@@ -51,9 +51,10 @@ static void export_done(void *context, solaris_status_t status, uint64_t revisio
     export_request_t *request = context;
     (void)revision;
     if (request->error.code != status) solaris_error_set(&request->error, status, 0, NULL);
+    if (!request->callback) return; /* dispose releases an unclaimed checkpoint */
     solaris_fakeip_checkpoint_t *checkpoint = status == SOLARIS_OK ? request->output : NULL;
-    if (checkpoint) request->output = NULL;
-    request->callback(request->context, status, checkpoint, &request->error);
+    request->output = NULL;
+    request->callback(request->context, status, checkpoint, status == SOLARIS_OK ? NULL : &request->error);
 }
 
 static void dispose_export(void *context)

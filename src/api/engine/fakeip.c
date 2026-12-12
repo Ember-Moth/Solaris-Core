@@ -21,7 +21,7 @@ solaris_status_t solaris_engine_export_fakeip_checkpoint(solaris_engine_t *engin
     solaris_fakeip_export_callback_t callback, void *context, uint64_t *operation_id, solaris_error_t *error)
 {
     if (operation_id) *operation_id = 0;
-    if (!engine || !seal_id || !callback || !operation_id) return solaris_error_set(error, SOLARIS_EINVAL, 0, NULL);
+    if (!engine || !seal_id || !operation_id) return solaris_error_set(error, SOLARIS_EINVAL, 0, NULL);
     if (!solaris_dns_runtime)
         return solaris_error_set(error, SOLARIS_ENOTSUP, 0, "DNS and Fake-IP are disabled in this build");
     return solaris_dns_runtime->export_checkpoint(engine, seal_id, callback, context, operation_id, error);

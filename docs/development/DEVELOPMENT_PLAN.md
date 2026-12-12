@@ -458,7 +458,7 @@ HTTP 入站已经支持 WebSocket 不等于 VLESS 等出站已经支持 `network
    compiled image 不暴露 libyaml 类型；共享不可变对象使用线程安全引用，owner 的 scope 不充当跨线程引用计数。
    读取 active 指针与取得 lease 必须由同一锁/epoch 规则保护，避免先 load 后 retain 与退休释放竞争。
 2. **首次激活顺序。** 保留 `engine_start` 启动控制/I/O 运行时的含义。宿主先离线 compile，再 start、prepare/apply；
-   `active_revision=0` 表示没有代理业务配置，不能将 RUNNING 单独当作监听就绪。parked/stopped worker 不接纳运行资源 prepare。
+   控制快照返回 ECLOSED（没有 active 配置）表示没有代理业务配置，不能将 RUNNING 单独当作监听就绪。parked/stopped worker 不接纳运行资源 prepare。
    首次准备失败清理全部候选，运行时可重试；已有 active 配置时准备失败保持旧业务。
 3. **代际与身份。** 分开 engine runtime generation、config/route revision、mode/selection revision、inbound instance 和 auth policy revision。
    连接/节点身份不能使用跨代数组下标；快照、命中规则、实际节点及最终操作结果可关联到对应 revision。

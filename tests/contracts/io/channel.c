@@ -454,7 +454,7 @@ int main(int argc, char **argv)
     CHECK(solaris_engine_flush(engine, 5000u, NULL) == SOLARIS_OK);
     CHECK(idle_tcp.closes == 1u && idle_tcp.close_status == SOLARIS_ECANCELLED);
     CHECK(idle_udp.closes == 1u && idle_udp.close_status == SOLARIS_ECANCELLED);
-    solaris_engine_snapshot_t snapshot; CHECK(solaris_engine_get_snapshot(engine, &snapshot, NULL) == SOLARIS_OK);
+    solaris_engine_info_t snapshot; CHECK(solaris_engine_get_info(engine, &snapshot, NULL) == SOLARIS_OK);
     CHECK(snapshot.io_buffer_bytes == 0u);
     CHECK(solaris_engine_destroy(engine, NULL) == SOLARIS_OK);
     test_timeout(ports[0]);

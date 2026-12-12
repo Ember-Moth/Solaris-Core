@@ -35,7 +35,7 @@ struct solaris_tracker {
     int closing;
     solaris_observed_plan_t *head;
     solaris_tracker_worker_t workers[32];
-    solaris_connection_snapshot_t history[];
+    solaris_connection_record_t history[];
 };
 struct solaris_observed_plan {
     solaris_outbound_t outbound;
@@ -45,7 +45,7 @@ struct solaris_observed_plan {
     solaris_tracker_atomic_totals_t *totals;
     solaris_dial_plan_t source;
     uv_mutex_t mutex;
-    solaris_connection_snapshot_t info;
+    solaris_connection_record_t info;
     solaris_observed_plan_t *next, *previous;
     solaris_tracked_channel_t *channels;
     size_t channel_count, channel_limit;

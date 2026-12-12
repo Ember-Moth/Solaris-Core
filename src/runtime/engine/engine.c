@@ -303,7 +303,8 @@ static void deliver(solaris_engine_t *engine, solaris_runtime_operation_t *opera
     uv_mutex_lock(&engine->mutex);
     assert(operation->state == OPERATION_RESULT);
     operation->state = OPERATION_DELIVERING;
-    event = (solaris_event_t){.operation_id = operation->id,
+    event = (solaris_event_t){.kind = SOLARIS_EVENT_OPERATION,
+                              .operation_id = operation->id,
                               .monotonic_time_ns = now_ns(engine),
                               .operation = operation->kind,
                               .status = operation->status,
@@ -327,6 +328,17 @@ static void deliver(solaris_engine_t *engine, solaris_runtime_operation_t *opera
     refresh_requested_locked(engine);
     uv_cond_broadcast(&engine->condition);
     uv_mutex_unlock(&engine->mutex);
+}
+void solaris_runtime_emit(solaris_engine_t *engine, const solaris_event_t *input)
+{
+    assert(is_control_owner(engine) && input->kind != SOLARIS_EVENT_OPERATION);
+    solaris_event_t event = *input;
+    uv_mutex_lock(&engine->mutex);
+    event.state = engine->state;
+    event.monotonic_time_ns = now_ns(engine);
+    uv_mutex_unlock(&engine->mutex);
+    if (engine->host.on_event)
+        engine->host.on_event(engine->host.context, &event);
 }
 static void drain_tick(uv_timer_t *timer)
 {
@@ -837,7 +849,7 @@ solaris_status_t solaris_runtime_request_submit(solaris_engine_t *engine, const 
     if (id)
         *id = 0;
     if (!request || !request->start || request->operation < SOLARIS_OPERATION_CONFIG_PREPARE ||
-        request->operation > SOLARIS_OPERATION_FAKEIP_EXPORT ||
+        request->operation > SOLARIS_OPERATION_CONFIG_APPLY ||
         (request->requires_running != 0 && request->requires_running != 1))
         return solaris_error_set(error, SOLARIS_EINVAL, 0, NULL);
     return submit(engine, request->operation, request, id, error);
@@ -872,8 +884,8 @@ uint64_t solaris_runtime_operation_id(const solaris_runtime_operation_t *operati
 {
     return operation ? operation->id : 0;
 }
-solaris_status_t solaris_runtime_snapshot(solaris_engine_t *engine, solaris_engine_snapshot_t *snapshot,
-                                          solaris_error_t *error)
+solaris_status_t solaris_runtime_info(solaris_engine_t *engine, solaris_engine_info_t *snapshot,
+                                      solaris_error_t *error)
 {
     if (!engine || !snapshot)
         return solaris_error_set(error, SOLARIS_EINVAL, 0, NULL);

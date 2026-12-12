@@ -122,7 +122,7 @@ static void report(void *context, solaris_status_t status)
             (unsigned long long)udp.accepted, (unsigned long long)udp.sent, (unsigned long long)udp.failed,
             (unsigned long long)udp.received, (unsigned long long)udp.reply_dropped, udp.mappings, udp.active_lanes,
             udp.pending_packets);
-    solaris_connection_snapshot_t connection;
+    solaris_connection_record_t connection;
     if (solaris_tracker_snapshot(f->tracker, slot->connection_id, &connection) == SOLARIS_OK)
         fprintf(stderr, "  connection channels=%zu written=%llu read=%llu\n", connection.active_channels,
             (unsigned long long)connection.packets_written, (unsigned long long)connection.packets_read);
@@ -362,7 +362,7 @@ int main(int argc, char **argv)
         CHECK(snapshot.mapping_mode == SOLARIS_UDP_ASSOCIATION_LANES);
         if (uot) CHECK(snapshot.ipv4_local_port == 0u && snapshot.ipv6_local_port == 0u);
         slot->id = snapshot.id;
-        solaris_connection_snapshot_t connection;
+        solaris_connection_record_t connection;
         CHECK(solaris_tracker_snapshot(f.tracker, slot->connection_id, &connection) == SOLARIS_OK);
         CHECK(connection.node_id == 7u && connection.worker_id == i && connection.active_channels == 3u &&
             connection.packets_written == PACKETS && connection.packets_read == PACKETS);
@@ -383,7 +383,7 @@ int main(int argc, char **argv)
         CHECK(slot->final.accepted == slot->final.sent + slot->final.failed);
         CHECK(slot->final.pending_bytes == 0u && slot->final.pending_packets == 0u && slot->final.active_lanes == 0u);
         CHECK(atomic_load(&slot->references) == 1u);
-        solaris_connection_snapshot_t connection;
+        solaris_connection_record_t connection;
         CHECK(solaris_tracker_snapshot(f.tracker, slot->connection_id, &connection) == SOLARIS_OK && connection.state == SOLARIS_CONNECTION_CLOSED);
         CHECK(connection.active_channels == 0u && connection.pending_requests == 0u && connection.pending_bytes == 0u);
         CHECK(solaris_tracker_close_connection(f.tracker, slot->connection_id) == SOLARIS_ECLOSED);

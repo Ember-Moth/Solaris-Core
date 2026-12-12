@@ -32,7 +32,7 @@ struct cfg_node {
 struct solaris_config {
     atomic_size_t references;
     cfg_arena_t arena;
-    solaris_config_snapshot_t snapshot;
+    solaris_config_info_t snapshot;
     solaris_config_node_t *nodes;
     solaris_config_group_t *groups;
     size_t *group_order;

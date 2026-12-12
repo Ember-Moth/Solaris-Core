@@ -200,3 +200,23 @@ solaris_status_t solaris_log_snapshot_get_record(const solaris_log_snapshot_t *s
     *out = snapshot->records[index];
     return SOLARIS_OK;
 }
+const char *solaris_log_level_string(uint32_t level)
+{
+    switch (level) {
+    case SOLARIS_LOG_INFO: return "info";
+    case SOLARIS_LOG_WARNING: return "warning";
+    case SOLARIS_LOG_ERROR: return "error";
+    default: return "unknown";
+    }
+}
+const char *solaris_log_event_string(uint32_t event)
+{
+    switch (event) {
+    case SOLARIS_LOG_DIAGNOSTIC: return "module diagnostic";
+    case SOLARIS_LOG_PREPARE: return "configuration prepare";
+    case SOLARIS_LOG_COMMIT: return "configuration commit";
+    case SOLARIS_LOG_CONTROL: return "mode or selection change";
+    case SOLARIS_LOG_PROBE: return "probe";
+    default: return "unknown";
+    }
+}

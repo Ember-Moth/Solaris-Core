@@ -13,6 +13,8 @@ typedef struct host {
     solaris_engine_t *engine;
     solaris_event_t event;
     atomic_uint_fast64_t completed;
+    /* LISTENER and SELECTION events; status shows the listener states. */
+    atomic_uint_fast64_t runtime_events;
     void *trust;
     size_t trust_length;
     char *configuration;
@@ -26,7 +28,6 @@ typedef struct completion {
     atomic_int done;
     solaris_status_t status;
     solaris_error_t error;
-    solaris_prepared_config_t *prepared;
     uint64_t revision, matched;
     solaris_probe_result_t probe;
 } completion_t;
@@ -118,6 +119,11 @@ static int number(const char *text, uint64_t *out)
 static void event(void *context, const solaris_event_t *result)
 {
     host_t *host = context;
+    if (result->kind != SOLARIS_EVENT_OPERATION) {
+        /* The core's own changes, e.g. a failed listener. Poll status for details. */
+        atomic_fetch_add_explicit(&host->runtime_events, 1, memory_order_relaxed);
+        return;
+    }
     host->event = *result;
     atomic_store_explicit(&host->completed, result->operation_id, memory_order_release);
 }
@@ -128,17 +134,11 @@ static void done(completion_t *completion, solaris_status_t status, const solari
         completion->error = *error;
     atomic_store_explicit(&completion->done, 1, memory_order_release);
 }
-static void prepared(void *context, solaris_status_t status, solaris_prepared_config_t *prepared,
-                     const solaris_error_t *error)
+static void committed(void *context, solaris_status_t status, const solaris_config_commit_result_t *result,
+                      const solaris_error_t *error)
 {
     completion_t *c = context;
-    c->prepared = prepared;
-    done(c, status, error);
-}
-static void committed(void *context, solaris_status_t status, uint64_t revision, const solaris_error_t *error)
-{
-    completion_t *c = context;
-    c->revision = revision;
+    c->revision = result ? result->config_revision : 0;
     done(c, status, error);
 }
 static void controlled(void *context, solaris_status_t status, const solaris_control_result_t *result,
@@ -148,17 +148,19 @@ static void controlled(void *context, solaris_status_t status, const solaris_con
     c->revision = result ? result->selection_revision : 0;
     done(c, status, error);
 }
-static void closed(void *context, solaris_status_t status, uint64_t matched, const solaris_error_t *error)
+static void closed(void *context, solaris_status_t status, const solaris_connection_close_result_t *result,
+                   const solaris_error_t *error)
 {
     completion_t *c = context;
-    c->matched = matched;
+    c->matched = result->matched;
     done(c, status, error);
 }
-static void probed(void *context, const solaris_probe_result_t *result)
+static void probed(void *context, solaris_status_t status, const solaris_probe_result_t *result,
+                   const solaris_error_t *error)
 {
     completion_t *c = context;
     c->probe = *result;
-    done(c, result->status, NULL);
+    done(c, status, error);
 }
 static void completion_init(completion_t *completion)
 {
@@ -214,29 +216,48 @@ static void print_listener(const solaris_config_listener_info_t *listener)
     printf(",\"type\":");
     quote(listener->type);
     printf(",\"port\":%u,\"id\":%" PRIu64 ",\"udp\":%u,\"worker\":%u,"
-           "\"configured_port\":%u,\"requested_port\":%u,\"overridden\":%u}",
+           "\"configured_port\":%u,\"requested_port\":%u,\"overridden\":%u,\"state\":%u,\"error\":%d}",
            (unsigned)listener->port, listener->id, listener->udp_enabled, listener->worker_id,
-           (unsigned)listener->configured_port, (unsigned)listener->requested_port, listener->binding_overridden);
+           (unsigned)listener->configured_port, (unsigned)listener->requested_port, listener->binding_overridden,
+           listener->state, (int)listener->last_error);
+}
+/* The active configuration revision, or zero when none is active. */
+static solaris_status_t active_revision(host_t *host, uint64_t *revision, solaris_error_t *error)
+{
+    solaris_control_snapshot_t *snapshot = NULL;
+    solaris_control_info_t info = {0};
+    solaris_status_t rc = solaris_engine_get_control_snapshot(host->engine, &snapshot, error);
+    if (rc == SOLARIS_OK)
+        rc = solaris_control_snapshot_get_info(snapshot, &info);
+    solaris_control_snapshot_release(snapshot);
+    *revision = info.config_revision;
+    return rc == SOLARIS_ECLOSED ? SOLARIS_OK : rc;
 }
 static void status(host_t *host, const char *command)
 {
-    solaris_engine_snapshot_t runtime;
-    solaris_active_config_snapshot_t active = {0};
-    solaris_status_t rc = solaris_engine_get_snapshot(host->engine, &runtime, NULL);
+    /* One control snapshot is a coherent view of the active configuration. */
+    solaris_engine_info_t runtime;
+    solaris_control_snapshot_t *snapshot = NULL;
+    solaris_control_info_t active = {0};
+    solaris_status_t rc = solaris_engine_get_info(host->engine, &runtime, NULL);
     if (rc == SOLARIS_OK)
-        rc = solaris_engine_get_config_snapshot(host->engine, &active, NULL);
-    if (rc != SOLARIS_OK) {
+        rc = solaris_engine_get_control_snapshot(host->engine, &snapshot, NULL);
+    if (rc == SOLARIS_OK)
+        rc = solaris_control_snapshot_get_info(snapshot, &active);
+    if (rc != SOLARIS_OK && rc != SOLARIS_ECLOSED) { /* ECLOSED: nothing active */
+        solaris_control_snapshot_release(snapshot);
         response(command, rc, NULL);
         return;
     }
     printf("{\"command\":");
     quote(command);
-    printf(",\"status\":0,\"state\":%u,\"generation\":%" PRIu64 ",\"revision\":%" PRIu64 ",\"publication\":%" PRIu64
+    printf(",\"status\":0,\"state\":%u,\"generation\":%" PRIu64 ",\"revision\":%" PRIu64 ",\"events\":%" PRIu64
            ",\"listeners\":[",
-           runtime.state, runtime.generation, active.active_revision, active.publication_revision);
+           runtime.state, runtime.generation, active.config_revision,
+           (uint64_t)atomic_load_explicit(&host->runtime_events, memory_order_relaxed));
     for (size_t i = 0; i < active.listener_count; ++i) {
         solaris_config_listener_info_t listener;
-        if (solaris_engine_get_bound_listener(host->engine, active.active_revision, i, &listener, NULL) != SOLARIS_OK)
+        if (solaris_control_snapshot_get_listener(snapshot, i, &listener) != SOLARIS_OK)
             break;
         if (i)
             putchar(',');
@@ -244,11 +265,12 @@ static void status(host_t *host, const char *command)
     }
     puts("]}");
     fflush(stdout);
+    solaris_control_snapshot_release(snapshot);
 }
 static solaris_status_t activate(host_t *host, solaris_config_t *image, solaris_error_t *error)
 {
-    solaris_config_snapshot_t info = {0};
-    solaris_status_t rc = solaris_config_get_snapshot(image, &info);
+    solaris_config_info_t info = {0};
+    solaris_status_t rc = solaris_config_get_info(image, &info);
     if (rc != SOLARIS_OK)
         return rc;
     solaris_config_bind_override_t *bindings = NULL;
@@ -274,23 +296,13 @@ static solaris_status_t activate(host_t *host, solaris_config_t *image, solaris_
     options.fakeip_flags = host->fakeip_flags;
     options.bindings = bindings;
     options.binding_count = bindings ? info.listener_count : 0;
+    /* One operation prepares and commits; a failure keeps the old configuration. */
     completion_t completion;
     completion_init(&completion);
     uint64_t operation = 0;
-    rc = solaris_engine_prepare_config(host->engine, image, &options, prepared, &completion, &operation, error);
+    rc = solaris_engine_apply_config(host->engine, image, &options, committed, &completion, &operation, error);
     free(bindings);
     rc = wait_operation(host, rc, operation, &completion);
-    if (rc != SOLARIS_OK) {
-        if (completion.error.code)
-            *error = completion.error;
-        solaris_prepared_config_release(completion.prepared);
-        return rc;
-    }
-    solaris_prepared_config_t *candidate = completion.prepared;
-    completion_init(&completion);
-    rc = solaris_engine_commit_config(host->engine, candidate, committed, &completion, &operation, error);
-    rc = wait_operation(host, rc, operation, &completion);
-    solaris_prepared_config_release(candidate);
     if (rc != SOLARIS_OK && completion.error.code)
         *error = completion.error;
     return rc;
@@ -426,16 +438,16 @@ static void select_or_probe(host_t *host, int count, char **words)
 }
 static void connections(host_t *host)
 {
-    solaris_connection_list_t *list = NULL;
+    solaris_connection_snapshot_t *list = NULL;
     solaris_status_t rc = solaris_engine_get_connections(host->engine, 1, &list, NULL);
     if (rc != SOLARIS_OK) {
         response("connections", rc, NULL);
         return;
     }
     printf("{\"command\":\"connections\",\"status\":0,\"connections\":[");
-    for (size_t i = 0; i < solaris_connection_list_count(list); ++i) {
+    for (size_t i = 0; i < solaris_connection_snapshot_count(list); ++i) {
         solaris_connection_info_t connection;
-        (void)solaris_connection_list_get(list, i, &connection);
+        (void)solaris_connection_snapshot_get_connection(list, i, &connection);
         if (i)
             putchar(',');
         printf("{\"id\":%" PRIu64 ",\"generation\":%" PRIu64 ",\"revision\":%" PRIu64
@@ -445,7 +457,7 @@ static void connections(host_t *host)
     }
     puts("]}");
     fflush(stdout);
-    solaris_connection_list_release(list);
+    solaris_connection_snapshot_release(list);
 }
 static void traffic(host_t *host)
 {
@@ -570,14 +582,14 @@ static int command(host_t *host, int count, char **words)
                               : !strcmp(words[1], "global") ? SOLARIS_MODE_GLOBAL
                               : !strcmp(words[1], "direct") ? SOLARIS_MODE_DIRECT
                                                             : 0;
-        solaris_active_config_snapshot_t active = {0};
+        uint64_t revision = 0;
         solaris_error_t error = {0};
         completion_t c;
         completion_init(&c);
         uint64_t id = 0;
-        solaris_status_t rc = mode ? solaris_engine_get_config_snapshot(host->engine, &active, &error) : SOLARIS_EINVAL;
+        solaris_status_t rc = mode ? active_revision(host, &revision, &error) : SOLARIS_EINVAL;
         if (rc == SOLARIS_OK)
-            rc = solaris_engine_set_mode(host->engine, active.active_revision, mode, controlled, &c, &id, &error);
+            rc = solaris_engine_set_mode(host->engine, revision, mode, controlled, &c, &id, &error);
         response("mode", wait_operation(host, rc, id, &c), error.message);
     } else if ((count == 2 || count == 3) && !strcmp(words[0], "close")) {
         solaris_connection_id_t key;
@@ -598,18 +610,18 @@ static int command(host_t *host, int count, char **words)
         solaris_status_t rc = solaris_engine_stop(host->engine, &id, NULL);
         response("stop", wait_operation(host, rc, id, NULL), NULL);
     } else if (count == 1 && !strcmp(words[0], "start")) {
-        solaris_engine_snapshot_t runtime;
-        solaris_status_t rc = solaris_engine_get_snapshot(host->engine, &runtime, NULL);
+        solaris_engine_info_t runtime;
+        solaris_status_t rc = solaris_engine_get_info(host->engine, &runtime, NULL);
         if (rc == SOLARIS_OK && runtime.state != SOLARIS_ENGINE_RUNNING) {
             uint64_t id = 0;
             rc = solaris_engine_start(host->engine, &id, NULL);
             rc = wait_operation(host, rc, id, NULL);
         }
-        solaris_active_config_snapshot_t active = {0};
+        uint64_t revision = 0;
         solaris_error_t error = {0};
         if (rc == SOLARIS_OK)
-            rc = solaris_engine_get_config_snapshot(host->engine, &active, &error);
-        if (rc == SOLARIS_OK && !active.active_revision)
+            rc = active_revision(host, &revision, &error);
+        if (rc == SOLARIS_OK && !revision)
             rc = load(host, host->configuration, &error);
         if (rc == SOLARIS_OK)
             status(host, "start");
@@ -669,6 +681,7 @@ int main(int argc, char **argv)
     }
     host_t host = {.ephemeral = ephemeral, .fakeip_flags = fakeip_flags};
     atomic_init(&host.completed, 0);
+    atomic_init(&host.runtime_events, 0);
     host.configuration = copy_string(path);
     if (!host.configuration) {
         solaris_config_release(image);

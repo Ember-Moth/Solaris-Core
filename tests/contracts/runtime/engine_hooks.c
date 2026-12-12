@@ -135,8 +135,8 @@ typedef struct full_queue {
 static void complete_full(void *context)
 {
     full_queue_t *f = context;
-    solaris_engine_snapshot_t snapshot;
-    CHECK(solaris_engine_get_snapshot(f->requests[0].engine, &snapshot, NULL) == SOLARIS_OK &&
+    solaris_engine_info_t snapshot;
+    CHECK(solaris_engine_get_info(f->requests[0].engine, &snapshot, NULL) == SOLARIS_OK &&
           snapshot.pending_operations == 3);
     for (unsigned i = 0; i < 3; ++i)
         solaris_runtime_operation_complete(f->requests[i].operation, SOLARIS_OK, 0);
@@ -186,8 +186,8 @@ static void chain(void *context)
 {
     attachment_t *a = context;
     unsigned calls = atomic_fetch_add(&a->chain_calls, 1) + 1;
-    solaris_engine_snapshot_t snapshot;
-    CHECK(solaris_engine_get_snapshot(a->engine, &snapshot, NULL) == SOLARIS_OK);
+    solaris_engine_info_t snapshot;
+    CHECK(solaris_engine_get_info(a->engine, &snapshot, NULL) == SOLARIS_OK);
     if (calls % 2)
         CHECK(solaris_runtime_control_post(a->engine, &a->chain) == SOLARIS_OK);
 }
@@ -210,8 +210,8 @@ static int attachment_drained(void *context)
 {
     attachment_t *a = context;
     CHECK(solaris_runtime_control_loop(a->engine));
-    solaris_engine_snapshot_t snapshot;
-    CHECK(solaris_engine_get_snapshot(a->engine, &snapshot, NULL) == SOLARIS_OK);
+    solaris_engine_info_t snapshot;
+    CHECK(solaris_engine_get_info(a->engine, &snapshot, NULL) == SOLARIS_OK);
     return atomic_load(&a->drained);
 }
 static void attachment_destroy(void *context)
@@ -222,8 +222,8 @@ static void attachment_destroy(void *context)
     CHECK(atomic_load(&a->drained) && atomic_load(&a->tail_calls) == 2 && atomic_load(&a->chain_calls) == 4);
     for (unsigned i = 0; i < 2; ++i)
         CHECK(solaris_executor_is_quiescent(a->workers[i]));
-    solaris_engine_snapshot_t snapshot;
-    CHECK(solaris_engine_get_snapshot(a->engine, &snapshot, NULL) == SOLARIS_OK &&
+    solaris_engine_info_t snapshot;
+    CHECK(solaris_engine_get_info(a->engine, &snapshot, NULL) == SOLARIS_OK &&
           snapshot.state == SOLARIS_ENGINE_STOPPED);
     CHECK(solaris_runtime_worker_count(a->engine) == 2);
     atomic_fetch_add(&a->destroy_calls, 1);

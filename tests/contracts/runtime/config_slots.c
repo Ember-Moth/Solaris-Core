@@ -280,7 +280,7 @@ int main(void)
         CHECK(solaris_executor_create(&options, &f.owners[i]) == SOLARIS_OK);
         CHECK(solaris_executor_activate(f.owners[i], 1) == SOLARIS_OK);
     }
-    CHECK(solaris_config_slots_create(f.budget, accept_stream, unexpected_packet, &f, &f.slots) == SOLARIS_OK);
+    CHECK(solaris_config_slots_create(f.budget, accept_stream, unexpected_packet, NULL, &f, &f.slots) == SOLARIS_OK);
     CHECK(solaris_address_parse("127.0.0.1", 0, &f.first.address) == SOLARIS_OK);
     f.first.ephemeral_id = 1;
     f.first.transports = SOLARIS_INBOUND_STREAM;

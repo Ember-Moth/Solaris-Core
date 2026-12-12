@@ -70,11 +70,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     }
     solaris_diagnostics_release(diagnostics);
     if (config) {
-        solaris_config_snapshot_t before, after;
-        assert(solaris_config_get_snapshot(config, &before) == SOLARIS_OK);
+        solaris_config_info_t before, after;
+        assert(solaris_config_get_info(config, &before) == SOLARIS_OK);
         solaris_config_retain(config);
         solaris_config_release(config);
-        assert(solaris_config_get_snapshot(config, &after) == SOLARIS_OK);
+        assert(solaris_config_get_info(config, &after) == SOLARIS_OK);
         assert(before.fingerprint == after.fingerprint && before.node_count == after.node_count);
         for (size_t i = 0; i < after.node_count; ++i) {
             solaris_config_node_info_t node;

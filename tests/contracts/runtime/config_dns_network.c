@@ -182,8 +182,10 @@ static void prepared(void *context, solaris_status_t status, solaris_prepared_co
     CHECK(status == SOLARIS_OK && config);
     f->prepared = config;
 }
-static void committed(void *context, solaris_status_t status, uint64_t revision, const solaris_error_t *error)
+static void committed(void *context, solaris_status_t status, const solaris_config_commit_result_t *result,
+                      const solaris_error_t *error)
 {
+    uint64_t revision = result ? result->config_revision : 0;
     (void)error;
     fixture_t *f = context;
     CHECK(status == SOLARIS_OK && revision > f->revision);
@@ -323,8 +325,8 @@ static void hold_and_reply(fixture_t *f, upstream_t *s1, query_t *q, solaris_con
 
 int main(void)
 {
-    solaris_platform_capabilities_t capabilities;
-    CHECK(solaris_platform_get_capabilities(&capabilities) == SOLARIS_OK);
+    solaris_platform_info_t capabilities;
+    CHECK(solaris_platform_get_info(&capabilities) == SOLARIS_OK);
     int policies = capabilities.async_socket_policy_status == SOLARIS_OK;
     upstream_t s1, s2;
     upstream_start(&s1, 1);

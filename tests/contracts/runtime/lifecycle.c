@@ -104,6 +104,7 @@ static solaris_runtime_services_t services(fixture_t *f)
 static void event_cb(void *context, const solaris_event_t *event)
 {
     capture_t *c = context;
+    CHECK(event->kind == SOLARIS_EVENT_OPERATION);
     CHECK(c->count < sizeof(c->events) / sizeof(c->events[0]));
     CHECK(event->operation_id == c->count + 1u);
     c->events[c->count++] = *event;
@@ -112,10 +113,10 @@ static void event_cb(void *context, const solaris_event_t *event)
         uv_sem_wait(&c->release);
     }
     if (c->reenter && event->operation == SOLARIS_OPERATION_START && event->status == SOLARIS_OK) {
-        solaris_engine_snapshot_t snapshot;
+        solaris_engine_info_t snapshot;
         solaris_error_t error;
         uint64_t id;
-        CHECK(solaris_engine_get_snapshot(c->engine, &snapshot, &error) == SOLARIS_OK);
+        CHECK(solaris_engine_get_info(c->engine, &snapshot, &error) == SOLARIS_OK);
         CHECK(snapshot.state == SOLARIS_ENGINE_RUNNING);
         CHECK(solaris_engine_flush(c->engine, 0, &error) == SOLARIS_EDEADLOCK);
         CHECK(solaris_engine_destroy(c->engine, &error) == SOLARIS_EDEADLOCK);
@@ -170,7 +171,7 @@ static void test_validation(void)
     uint64_t id = 999u;
     CHECK(solaris_engine_start(NULL, &id, &error) == SOLARIS_EINVAL && id == 0u);
     CHECK(solaris_engine_start(engine, NULL, &error) == SOLARIS_EINVAL);
-    CHECK(solaris_engine_get_snapshot(engine, NULL, &error) == SOLARIS_EINVAL);
+    CHECK(solaris_engine_get_info(engine, NULL, &error) == SOLARIS_EINVAL);
     CHECK(solaris_engine_flush(NULL, 0, &error) == SOLARIS_EINVAL);
     CHECK(solaris_engine_flush(engine, UINT64_MAX - 1u, &error) == SOLARIS_EINVAL);
     CHECK(solaris_engine_flush(engine, 0, &error) == SOLARIS_OK);
@@ -219,8 +220,8 @@ static void test_rejection_rollback_and_clock(void)
     uv_mutex_unlock(&f.mutex);
     solaris_error_t error; uint64_t id = 123u;
     CHECK(solaris_engine_start(engine, &id, &error) == SOLARIS_EIO && id == 0u);
-    solaris_engine_snapshot_t snapshot;
-    CHECK(solaris_engine_get_snapshot(engine, &snapshot, NULL) == SOLARIS_OK);
+    solaris_engine_info_t snapshot;
+    CHECK(solaris_engine_get_info(engine, &snapshot, NULL) == SOLARIS_OK);
     CHECK(snapshot.accepted_operations == 0u && snapshot.pending_operations == 0u);
     CHECK(snapshot.state == SOLARIS_ENGINE_IDLE && snapshot.uptime_ns == 800u);
     CHECK(solaris_engine_start(engine, &id, &error) == SOLARIS_OK && id == 1u);
@@ -244,8 +245,8 @@ static void test_backpressure_and_callback_barrier(void)
     CHECK(solaris_engine_stop(engine, &id, NULL) == SOLARIS_EBUSY && id == 0u);
     CHECK(solaris_engine_flush(engine, 0u, NULL) == SOLARIS_ETIMEDOUT);
     CHECK(solaris_engine_flush(engine, 1u, NULL) == SOLARIS_ETIMEDOUT);
-    solaris_engine_snapshot_t snapshot;
-    CHECK(solaris_engine_get_snapshot(engine, &snapshot, NULL) == SOLARIS_OK);
+    solaris_engine_info_t snapshot;
+    CHECK(solaris_engine_get_info(engine, &snapshot, NULL) == SOLARIS_OK);
     CHECK(snapshot.pending_operations == 3u && snapshot.completed_operations == 0u);
     uv_sem_post(&c.release);
     CHECK(solaris_engine_flush(engine, SOLARIS_TIMEOUT_INFINITE, NULL) == SOLARIS_OK);
@@ -339,8 +340,8 @@ static void test_independent_instances(void)
     uint64_t id;
     CHECK(solaris_engine_start(a, &id, NULL) == SOLARIS_OK && id == 1u);
     CHECK(solaris_engine_flush(a, 5000u, NULL) == SOLARIS_OK);
-    solaris_engine_snapshot_t snapshot;
-    CHECK(solaris_engine_get_snapshot(b, &snapshot, NULL) == SOLARIS_OK);
+    solaris_engine_info_t snapshot;
+    CHECK(solaris_engine_get_info(b, &snapshot, NULL) == SOLARIS_OK);
     CHECK(snapshot.state == SOLARIS_ENGINE_IDLE && snapshot.accepted_operations == 0u);
     CHECK(solaris_engine_destroy(a, NULL) == SOLARIS_OK);
     CHECK(solaris_engine_start(b, &id, NULL) == SOLARIS_OK && id == 1u);

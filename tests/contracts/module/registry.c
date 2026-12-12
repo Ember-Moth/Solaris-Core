@@ -331,8 +331,8 @@ static void factory_lifecycle(solaris_budget_t *budget)
         CHECK(cases[i].closes == 1u && cases[i].instance == NULL);
         solaris_test_event_destroy(&cases[i].ready);
     }
-    solaris_engine_snapshot_t snapshot;
-    CHECK(solaris_engine_get_snapshot(engine, &snapshot, NULL) == SOLARIS_OK && snapshot.io_buffer_bytes == 0u);
+    solaris_engine_info_t snapshot;
+    CHECK(solaris_engine_get_info(engine, &snapshot, NULL) == SOLARIS_OK && snapshot.io_buffer_bytes == 0u);
     CHECK(solaris_engine_destroy(engine, NULL) == SOLARIS_OK);
     CHECK(atomic_load(&states) == 0u && atomic_load(&configs) == 0u);
     CHECK(atomic_load(&retires) == 4u && atomic_load(&destroys) == 4u);
