@@ -261,12 +261,13 @@ SOCKS5 UDP 控制 TCP 保留自身零业务字节记录，UDP association 单独
 
 ## 健康检查、单次测速与日志
 
-`solaris_engine_check_now` 提交非零配置 revision 和节点/组 ID，立即刷新匹配的已配置检查（节点按其已配置 URL；自动组按自己的 URL；手动组及其叶节点复用已存在的检查）。
+`solaris_engine_check_now` 提交非零配置 revision 和节点/组 ID，立即刷新匹配的已配置检查：节点按其已配置的 URL；组的每个直接成员一条路径，成员节点本身，成员组取它当前路由到的叶节点（路径经过 load-balance 时没有单一叶节点，刷新其下全部叶节点）；自动组按自己的 URL，手动组复用这些叶节点已存在的检查。自动组中成员组的健康结果就是其当前叶节点的结果，计数也按这些路径。
 已在途的相同检查由多个调用共享；取消只移除当前调用的等待，不取消共享检查。完成回调报告成功/失败探测数量，探测 FAIL 本身不算操作失败；无配置检查时异步返回 ENOTSUP。检查结果若改变了自动组的选择，宿主另收到 `SOLARIS_EVENT_SELECTION`。
 提交不同 `network_revision` 的宿主网络快照时，健康结果置为 UNKNOWN 并立即重探测，旧检查等待返回 ENETWORK_CHANGED。
 `network_revision` 不变则保留仍存在的探测键及其时延，旧配置的检查等待返回 EAGAIN；stop 取消等待和检查。裁掉健康服务后 `check_now` 返回 ENOTSUP。
 
 需要对任意节点/组和任意 URL 做独立测量时，初始化 `solaris_probe_options_t` 并调用 `solaris_engine_probe`；单次测速不写入策略组健康状态。
+目标可以是任意节点或策略组（包括 GLOBAL 与嵌套组）：组按它当前路由到的路径测量，逐层沿选择解析到叶节点（结果的 `node_id`），并经过该节点完整的 `underlying-proxy` 链；load-balance 以测速 URL 的目的选择成员。宿主要测一个组的全部成员时，对每个成员各发一次测速：成员组得到的就是其当前叶节点的结果。
 config_revision 为 0 时在操作开始捕获当前配置；非零时检查该 revision，过期返回 EAGAIN。
 URL 最多 2048 字节、PEM 最多 256 KiB，接纳前复制，宿主可在调用返回后释放输入。
 HTTPS 要求显式 trust PEM 并验证证书链及目标身份；TLS 被裁剪时 HTTPS 返回 ENOTSUP。

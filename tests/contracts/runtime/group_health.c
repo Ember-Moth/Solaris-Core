@@ -491,6 +491,16 @@ int main(void)
     (void)group(&f, "Rotate", members, NULL);
     CHECK(members[1].health.state == SOLARIS_HEALTH_PASS && members[1].health.latency_ns == UINT64_C(15000000));
     CHECK(atomic_load(&f.starts[0]) == 4 && atomic_load(&f.starts[1]) == 3);
+    /* A group's check covers one path per member: Auto's member Manual now
+     * routes to B, so only B is probed, once, and counted once. */
+    CHECK(solaris_engine_check_now(f.engine, f.revision, automatic.id, checked, &f, &operation, NULL) == SOLARIS_OK);
+    wait_count(&f.starts[1], 4);
+    respond(&f, 1, SOLARIS_OK, UINT64_C(5000000));
+    solaris_test_event_wait(&f.done);
+    CHECK(f.status == SOLARIS_OK && f.check.passed == 1 && !f.check.failed && atomic_load(&f.starts[0]) == 4);
+    (void)group(&f, "Auto", members, NULL);
+    CHECK(members[0].id == manual && members[0].health.latency_ns == UINT64_C(5000000) &&
+          members[1].health.latency_ns == UINT64_C(5000000));
     CHECK(solaris_engine_check_now(f.engine, f.revision, f.leaves[0], checked, &f, &operation, NULL) == SOLARIS_OK);
     wait_count(&f.starts[0], 5);
     CHECK(solaris_engine_stop(f.engine, &operation, NULL) == SOLARIS_OK);

@@ -698,6 +698,23 @@ static void mark_request(solaris_health_plan_t *plan, health_request_t *request,
                 request->pending[i] = 1;
     }
 }
+/* The leaf a group currently routes to, or zero when its path reaches a FLOW
+ * group (or a selection that is no longer a member). */
+static uint64_t current_leaf(const solaris_config_group_t *groups, const solaris_control_view_t *control, size_t index)
+{
+    for (size_t depth = 0; depth < control->count; ++depth) {
+        const solaris_config_group_t *group = &groups[index];
+        size_t member = (group->module->needs & SOLARIS_GROUP_FLOW)
+                            ? SIZE_MAX
+                            : current_member(group, control->groups[index].selected);
+        if (member == SIZE_MAX)
+            return 0;
+        index = group->member_groups[member];
+        if (index == SIZE_MAX)
+            return group->members[member];
+    }
+    return 0;
+}
 static solaris_status_t check_request(solaris_config_manager_t *manager, health_request_t *request)
 {
     solaris_config_admission_t *admission = NULL;
@@ -734,10 +751,21 @@ static solaris_status_t check_request(solaris_config_manager_t *manager, health_
         }
         mark_request(plan, request, target, NULL);
     } else {
-        const char *url = groups[index].config ? groups[index].config->url : NULL;
+        /* One path per member: a leaf, or the leaf a member group routes to
+         * now. Only a path through a load-balance group (no single current
+         * leaf) refreshes every leaf below that member. */
+        const solaris_config_group_t *top = &groups[index];
+        const char *url = top->config ? top->config->url : NULL;
         size_t depth = 0;
         memset(plan->seen, 0, count);
-        push_group(plan, &depth, index);
+        for (size_t i = 0; i < top->member_count; ++i) {
+            size_t child = top->member_groups[i];
+            uint64_t leaf = child == SIZE_MAX ? top->members[i] : current_leaf(groups, admission->control, child);
+            if (leaf)
+                mark_request(plan, request, leaf, url);
+            else
+                push_group(plan, &depth, child);
+        }
         while (depth) {
             const solaris_config_group_t *group = &groups[plan->stack[--depth]];
             for (size_t i = 0; i < group->member_count; ++i) {
