@@ -179,6 +179,32 @@ Linux aarch64 Lima VM（Ubuntu、7.3.0-9、GCC 15.3），用同一公开 SDK 宿
 
 Linux 64 KiB 单流配对 **48–172×**；8 流 11.7 (11.4–11.7) → 126 (39.9–201) MiB/s。持续流另一次 5 对 `--scale 8 --loopback-packets`：单/8 流吞吐配对中位 −16%/−21%（各 4/5 对退化），宿主 CPU 比值 1.36/1.35×。同期 `/proc/net/dev` loopback TX 每 MiB **196 (165–302) → 315 (258–365)**、**295 (226–343) → 417 (378–469)**，每对均增；PPS 中位单/8 流 46/44 → 51/50 kpps。这个接口计数含两段 TCP、ACK 和 VM 上其他 loopback 流量，不是逐 socket 的包数；macOS 计数 pass 仅见宿主单流读/写调用各 198→204/MiB（连续流），不能当作 PPS。短流持续传输的另一轮波动方向不同；Linux 64 流初轮在预热时一对超时，不拿不完整的格作结论。Linux 明确改善 64 KiB 交互，但持续带宽场景包数和 CPU 代价过高；**未过默认开关的门槛，不提交 socket 默认改动**。保留连续流 fixture 和同进程测试 peer 的 FD 复用防误判（`tests/contracts/transport/socket_policy_io.c:321`）。MinGW x64 裁剪构建编译了候选；未测 MSVC 或 Windows RTT。
 
+#### 复测：`TCP_NODELAY` + 同轮聚写
+
+A 为 `cdad7cb`，B 为两处 `TCP_NODELAY` 默认值和聚写候选。出站在宿主策略前设置；不在 connect 后重复写。物理 TCP 在 owner 的 poll 后最多 gather 64 个 slice / 256 KiB，不计时等包；短写先完成已写完的前缀，再用 libuv 等待队首剩余数据可写，然后聚合后续请求。超过聚写上限的单次请求仍可单独发送。relay 原先每方向只允许一笔未完成写入；改为在目标的请求数/字节背压范围内连续提交，并让稳态 SOCKS5 原样传递同轮 native read。桥接仍串行。没有设置 `TCP_NOTSENT_LOWAT`。
+
+同机 `RelWithDebInfo`、公开 SDK host、`--compare-host --workers 1 --flows 1,8 --repeats 5`，所有计时均持宿主 `/tmp/solaris-bench.lock`。Linux Lima arm64 的 `tcp-bulk` 使用 `--scale 8`（64 MiB/格）、`--loopback-packets`；其余 scale 1，SS/VLESS 对端为 sing-box v1.12.12。表中 A → B 为中位数 [min–max]。
+
+| 负载 / 流数 | Linux MiB/s | macOS MiB/s |
+| --- | ---: | ---: |
+| `tcp` / 1 | 1.49 [1.47–1.51] → 287 [182–367] | 287 [213–344] → 454 [293–527] |
+| `tcp` / 8 | 11.8 [11.8–12.0] → 641 [560–866] | 359 [334–392] → 833 [776–943] |
+| `tcp-bulk` / 1 | 289 [273–383] → 934 [331–1080] | 538 [372–601] → 1220 [1000–1410] |
+| `tcp-bulk` / 8 | 230 [214–330] → 424 [246–563] | 554 [529–671] → 687 [671–726] |
+| `ss` / 1 | 1.48 [1.47–1.49] → 154 [124–162] | 185 [129–215] → 189 [138–204] |
+| `ss` / 8 | 11.7 [11.6–12.0] → 286 [141–299] | 314 [286–333] → 361 [334–370] |
+| `vless-tls` / 1 | 1.49 [1.48–1.51] → 124 [118–192] | 171 [166–174] → 177 [167–185] |
+| `vless-tls` / 8 | 11.8 [11.7–11.9] → 241 [157–273] | 252 [178–290] → 315 [273–341] |
+
+| `tcp-bulk` / 流数 | Linux 宿主 CPU ms/MiB | Linux loopback TX/MiB | macOS 宿主 CPU ms/MiB |
+| --- | ---: | ---: | ---: |
+| 1 | 2.77 [2.55–3.25] → 1.03 [0.88–2.57] | 161 [141–170] → 109 [108–113] | 1.78 [1.62–2.41] → 0.75 [0.65–0.80] |
+| 8 | 3.32 [2.14–3.65] → 2.16 [1.59–3.37] | 180 [153–191] → 115 [112–120] | 1.56 [1.35–1.66] → 1.04 [0.98–1.07] |
+
+Linux 64 KiB 回显配对中位 **192× / 54.5×**（120–250× / 47.2–73.3×）；持续流吞吐 **+184% / +56%**、CPU/MiB **−66% / −25%**、TX/MiB **−31% / −36%**，满足 Direct 门槛。loopback 计数取 `/proc/net/dev`，含双向 ACK 和其它 `lo` 流量，不是逐 socket 计数。SS、VLESS 的回显通过完整性检查，但其 TX/MiB 配对中位仍分别增加 29%/20% 和 34%/15%，8 流 SS 的 CPU/MiB 配对中位为 +6.7%；不把 Direct 的收益外推到加密链路。macOS 吞吐和 CPU/MiB 无退化；单流 VLESS 1 KiB p95 182 [167–199] → 195 [178–261] μs，未证明小包延迟普遍改善。
+
+macOS 全量 151/151，ASan/UBSan 相关合约 5/5，MinGW x64 裁剪版链接通过。Linux 非 root 全量未过门槛：`proxy_inbound_contract` 的 curl 证书验证及 `socks5_interop_contract` 的 `localhost` 到仅 IPv6 UDP 控制连接均在 A 原样复现；TProxy 特权测试按预期跳过。新的聚写、关闭根因、宿主策略和 relay 合约在 Linux 通过。
+
 ### 2. 完整 immutable buffer：通过计数门槛
 
 - SOCKS5（`src/adapters/inbound/proxy/server.c:509,632`）：只在连接成功、回复与 prefix 均已排空时保留完整读 buffer，仍由同一 deferred pump 交付，保持 read pause 和 EOF 顺序；取消时释放（`:27`）。握手共包 prefix + 200 KiB 稳态写 + 半关闭合约校验完整顺序。

@@ -627,8 +627,16 @@ static void native_data(void *context, solaris_stream_t *stream, const solaris_b
         solaris_proxy_cancel(c, SOLARIS_ECANCELLED);
     if (c->scope.cancelled)
         return;
-    (void)solaris_stream_set_reading(stream, 0);
     size_t n = solaris_buffer_length(buffer);
+    c->activity_ns = solaris_executor_now_ns(c->scope.owner);
+    if (n && c->protocol == SOLARIS_INBOUND_SOCKS5 && c->state == PROXY_STREAM && c->reading &&
+        !c->reply && !c->input_length && !c->stream_pending) {
+        /* No handshake prefix to drain. Relay can take successive native read
+         * buffers on this turn, and pauses us at destination backpressure. */
+        c->callbacks.on_data(c->callback_context, &c->stream, buffer);
+        return;
+    }
+    (void)solaris_stream_set_reading(stream, 0);
     size_t pending = c->stream_pending ? solaris_buffer_length(c->stream_pending) : 0u;
     if (n > c->input_capacity - c->input_length - pending) {
         solaris_proxy_cancel(c, SOLARIS_EOVERFLOW);
@@ -643,7 +651,6 @@ static void native_data(void *context, solaris_stream_t *stream, const solaris_b
         memcpy(c->input + c->input_length, solaris_buffer_data(buffer), n);
         c->input_length += n;
     }
-    c->activity_ns = solaris_executor_now_ns(c->scope.owner);
     solaris_proxy_schedule(c);
 }
 static void native_eof(void *context, solaris_stream_t *stream)
@@ -663,7 +670,10 @@ static void native_closed(void *context, solaris_stream_t *stream, solaris_statu
     proxy_connection_t *c = context;
     (void)stream;
     c->native = NULL;
-    solaris_proxy_cancel(c, status);
+    /* Both native halves can finish while the relay still owns uplink
+     * writes. Forward the clean stream close without cancelling that drain. */
+    if (status != SOLARIS_OK || !c->relay || !c->eof_delivered)
+        solaris_proxy_cancel(c, status);
     solaris_proxy_schedule(c);
     solaris_scope_release(&c->scope);
 }

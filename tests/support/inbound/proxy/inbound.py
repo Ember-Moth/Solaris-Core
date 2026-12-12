@@ -321,6 +321,24 @@ def edges(h, tcp, origin, udp):
             conn.sendall(payload); conn.shutdown(socket.SHUT_WR); assert all_bytes(conn) == payload
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
         list(pool.map(transfer, range(16)))
+    # The downstream FIN can reach the client before it submits the uplink
+    # burst. The proxy's native stream may then close while the relay still
+    # has uplink writes to complete; the destination must get them before FIN.
+    drain = threading.Event()
+    received = queue.Queue()
+    def read_after_fin(conn):
+        conn.shutdown(socket.SHUT_WR)
+        assert drain.wait(5)
+        received.put(all_bytes(conn))
+    sink = Peer(read_after_fin)
+    with socks(h, sink)[0] as conn:
+        assert conn.recv(1) == b''
+        payload = bytes(range(256)) * 1024
+        conn.sendall(payload)
+        conn.shutdown(socket.SHUT_WR)
+        drain.set()
+        assert received.get(timeout=5) == payload
+    sink.check()
     h.stop()
     h.start(handshake=100, idle=100, limit=1, header=1024)
     with h.connect() as conn:

@@ -12,16 +12,24 @@
 #include <sys/socket.h>
 #endif
 
+typedef struct solaris_tcp_write solaris_tcp_write_t;
+typedef struct solaris_tcp_shutdown solaris_tcp_shutdown_t;
+
+enum { TCP_WRITE_IOV = 64, TCP_WRITE_BYTES = 256 * 1024 };
+
 typedef struct solaris_tcp {
     solaris_stream_t stream;
     solaris_scope_t scope;
     solaris_scope_t *parent;
-    solaris_deferred_t opened;
+    solaris_deferred_t opened, flush;
     solaris_dialer_options_t options;
     solaris_stream_callbacks_t callbacks;
     void *context;
     uv_tcp_t native;
     uv_connect_t connect;
+    uv_write_t write;
+    solaris_tcp_write_t *write_head, *write_tail;
+    solaris_tcp_shutdown_t *shutdown;
     void *resolve;
     solaris_socket_token_t *preparation;
     solaris_address_t attempt;
@@ -35,25 +43,24 @@ typedef struct solaris_tcp {
     solaris_status_t open_status, close_status;
     int accepted, open_settled, initialized, native_closing, retrying;
     int connected, reading, read_desired, shutdown_requested, shutdown_done;
-    int close_requested, writable_requested;
+    int close_requested, writable_requested, write_active;
     int policy_retained;
 } solaris_tcp_t;
 
-typedef struct solaris_tcp_write {
-    uv_write_t native;
-    solaris_tcp_t *tcp;
-    const solaris_buffer_t *buffer;
-    size_t length;
+struct solaris_tcp_write {
+    solaris_tcp_write_t *next;
+    solaris_slice_t slice;
+    size_t sent;
     solaris_io_done_fn callback;
     void *context;
-} solaris_tcp_write_t;
+};
 
-typedef struct solaris_tcp_shutdown {
+struct solaris_tcp_shutdown {
     uv_shutdown_t native;
     solaris_tcp_t *tcp;
     solaris_io_done_fn callback;
     void *context;
-} solaris_tcp_shutdown_t;
+};
 
 static solaris_status_t set_reading(void *state, int enabled);
 static void close_with_status(solaris_tcp_t *tcp, solaris_status_t status);
@@ -286,6 +293,9 @@ static solaris_status_t start_attempt(solaris_tcp_t *tcp)
         rc = uv_tcp_bind(&tcp->native, (const struct sockaddr *)&local, 0u);
         if (rc != 0) { tcp->stats.last_system_error = rc; return solaris_socket_status(rc); }
     }
+    /* Set the default once, before either host policy can override it. */
+    rc = uv_tcp_nodelay(&tcp->native, 1);
+    if (rc != 0) { tcp->stats.last_system_error = rc; return solaris_socket_status(rc); }
     solaris_status_t status = solaris_socket_prepare(&tcp->options, (uv_handle_t *)&tcp->native,
                                                     destination->family, SOLARIS_SOCKET_TCP);
     if (status != SOLARIS_OK) return status;
@@ -336,26 +346,107 @@ static solaris_status_t completion_status(const solaris_tcp_t *tcp, int status)
     return mapped;
 }
 
-static void on_write(uv_write_t *native, int status)
+static void on_shutdown(uv_shutdown_t *native, int status);
+static void flush_writes(void *context);
+
+static void schedule_flush(solaris_tcp_t *tcp)
 {
-    solaris_tcp_write_t *request = native->data;
-    solaris_tcp_t *tcp = request->tcp;
-    tcp->stats.pending_bytes -= request->length;
+    if (tcp->write_active || tcp->flush.queued) return;
+    solaris_scope_retain(&tcp->scope);
+    solaris_executor_end_of_turn(tcp->scope.owner, &tcp->flush);
+}
+
+static void complete_write(solaris_tcp_t *tcp, int status)
+{
+    solaris_tcp_write_t *request = tcp->write_head;
+    tcp->write_head = request->next;
+    if (tcp->write_head == NULL) tcp->write_tail = NULL;
+    tcp->stats.pending_bytes -= request->slice.length;
     tcp->stats.pending_requests--;
     if (status == 0) {
-        tcp->stats.bytes_written += request->length;
-        solaris_traffic_record_write(tcp->options.traffic, SOLARIS_TRAFFIC_STREAM, request->length);
-    }
-    else tcp->stats.last_system_error = status;
+        tcp->stats.bytes_written += request->slice.length;
+        solaris_traffic_record_write(tcp->options.traffic, SOLARIS_TRAFFIC_STREAM, request->slice.length);
+    } else tcp->stats.last_system_error = status;
     request->callback(request->context, completion_status(tcp, status));
     if (status != 0 && !tcp->scope.cancelled) close_with_status(tcp, solaris_socket_status(status));
     if (tcp->writable_requested && !tcp->scope.cancelled && !tcp->shutdown_requested) {
         tcp->writable_requested = 0;
         if (tcp->callbacks.on_writable != NULL) tcp->callbacks.on_writable(tcp->context, &tcp->stream);
     }
-    solaris_buffer_release(request->buffer);
+    solaris_buffer_release(request->slice.buffer);
     solaris_memory_free(request);
+}
+
+static void finish_flush(solaris_tcp_t *tcp)
+{
+    tcp->write_active = 0;
+    if (tcp->scope.cancelled) {
+        while (tcp->write_head != NULL) complete_write(tcp, UV_ECANCELED);
+    }
+    if (tcp->write_head != NULL) schedule_flush(tcp);
+    else if (tcp->shutdown != NULL) {
+        solaris_tcp_shutdown_t *request = tcp->shutdown;
+        tcp->shutdown = NULL;
+        int status = tcp->scope.cancelled ? UV_ECANCELED :
+            uv_shutdown(&request->native, (uv_stream_t *)&tcp->native, on_shutdown);
+        if (status != 0) on_shutdown(&request->native, status);
+    }
     solaris_scope_release(&tcp->scope);
+}
+
+static void on_write(uv_write_t *native, int status)
+{
+    solaris_tcp_t *tcp = native->data;
+    complete_write(tcp, status);
+    finish_flush(tcp);
+}
+
+static uv_buf_t write_buffer(const solaris_tcp_write_t *request)
+{
+    return uv_buf_init((char *)solaris_buffer_data(request->slice.buffer) + request->slice.offset + request->sent,
+                       (unsigned int)(request->slice.length - request->sent));
+}
+
+static void flush_writes(void *context)
+{
+    solaris_tcp_t *tcp = context;
+    tcp->write_active = 1;
+    if (!tcp->scope.cancelled) {
+        uv_buf_t buffers[TCP_WRITE_IOV];
+        unsigned int count = 0u;
+        size_t bytes = 0u;
+        for (solaris_tcp_write_t *r = tcp->write_head; r != NULL && count < TCP_WRITE_IOV; r = r->next) {
+            const size_t length = r->slice.length - r->sent;
+            if (length > TCP_WRITE_BYTES - bytes) break;
+            buffers[count++] = write_buffer(r);
+            bytes += length;
+        }
+        /* Try the bounded vector once. If it is short, finish just the head
+         * with libuv's writable polling, preserving the successful prefix's
+         * per-slice status even if the rest fails. Oversized single requests
+         * also use the ordinary one-buffer path. */
+        uv_stream_t *native = (uv_stream_t *)&tcp->native;
+        int result = count ? uv_try_write(native, buffers, count) : UV_EAGAIN;
+        if (result >= 0) {
+            size_t written = (size_t)result;
+            while (count != 0u && written >= tcp->write_head->slice.length - tcp->write_head->sent) {
+                written -= tcp->write_head->slice.length - tcp->write_head->sent;
+                complete_write(tcp, 0);
+                count--;
+            }
+            if (count != 0u) tcp->write_head->sent += written;
+        }
+        if (!tcp->scope.cancelled && (count != 0u || result == UV_EAGAIN)) {
+            if (result >= 0 || result == UV_EAGAIN) {
+                uv_buf_t head = write_buffer(tcp->write_head);
+                tcp->write.data = tcp;
+                result = uv_write(&tcp->write, native, &head, 1u, on_write);
+                if (result == 0) return; /* The native write inherits the flush reference. */
+            }
+            complete_write(tcp, result);
+        }
+    }
+    finish_flush(tcp);
 }
 
 static solaris_status_t write_stream(void *state, const solaris_slice_t *data,
@@ -373,21 +464,13 @@ static solaris_status_t write_stream(void *state, const solaris_slice_t *data,
     }
     solaris_tcp_write_t *request = solaris_memory_allocate(solaris_executor_budget(tcp->scope.owner), sizeof(*request));
     if (request == NULL) return SOLARIS_ENOMEM;
-    memset(request, 0, sizeof(*request));
-    request->tcp = tcp; request->buffer = data->buffer; request->length = data->length;
-    request->callback = callback; request->context = context; request->native.data = request;
-    solaris_buffer_retain(request->buffer);
-    solaris_scope_retain(&tcp->scope);
-    uv_buf_t buffer = uv_buf_init((char *)solaris_buffer_data(data->buffer) + data->offset, (unsigned int)data->length);
-    int rc = uv_write(&request->native, (uv_stream_t *)&tcp->native, &buffer, 1u, on_write);
-    if (rc != 0) {
-        solaris_buffer_release(request->buffer); solaris_memory_free(request);
-        solaris_scope_release(&tcp->scope);
-        tcp->stats.last_system_error = rc;
-        close_with_status(tcp, solaris_socket_status(rc));
-        return solaris_socket_status(rc);
-    }
+    *request = (solaris_tcp_write_t){.slice = *data, .callback = callback, .context = context};
+    solaris_buffer_retain(data->buffer);
+    if (tcp->write_tail != NULL) tcp->write_tail->next = request;
+    else tcp->write_head = request;
+    tcp->write_tail = request;
     tcp->stats.pending_bytes += data->length; tcp->stats.pending_requests++;
+    schedule_flush(tcp);
     return SOLARIS_OK;
 }
 
@@ -413,6 +496,11 @@ static solaris_status_t shutdown_write(void *state, solaris_io_done_fn callback,
     memset(request, 0, sizeof(*request));
     request->tcp = tcp; request->callback = callback; request->context = context; request->native.data = request;
     solaris_scope_retain(&tcp->scope);
+    if (tcp->write_head != NULL) {
+        tcp->shutdown = request;
+        tcp->shutdown_requested = 1;
+        return SOLARIS_OK;
+    }
     int rc = uv_shutdown(&request->native, (uv_stream_t *)&tcp->native, on_shutdown);
     if (rc != 0) {
         solaris_scope_release(&tcp->scope); solaris_memory_free(request);
@@ -472,6 +560,7 @@ solaris_status_t solaris_dialer_open_stream(solaris_executor_t *executor,
     tcp->destination_port = destination->port;
     tcp->stream.ops = &stream_ops; tcp->stream.state = tcp; tcp->stream.owner = executor;
     tcp->opened.run = deliver_open; tcp->opened.context = tcp;
+    tcp->flush = (solaris_deferred_t){.run = flush_writes, .context = tcp};
     tcp->read_desired = 1;
     tcp->stats.max_message_bytes = selected.pending_byte_limit;
     rc = solaris_scope_init(&tcp->scope, executor, on_cancel, on_done, tcp);
@@ -559,6 +648,7 @@ static solaris_status_t accept_stream(solaris_tcp_listener_t *listener)
     memset(tcp, 0, sizeof(*tcp)); tcp->options = listener->options;
     tcp->stream = (solaris_stream_t){&stream_ops, tcp, owner};
     tcp->opened.run = deliver_open; tcp->opened.context = tcp;
+    tcp->flush = (solaris_deferred_t){.run = flush_writes, .context = tcp};
     tcp->stats.max_message_bytes = tcp->options.pending_byte_limit;
     solaris_status_t rc = solaris_scope_init(&tcp->scope, owner, on_cancel, on_done, tcp);
     if (rc != SOLARIS_OK) { solaris_memory_free(tcp); return rc; }
@@ -568,6 +658,8 @@ static solaris_status_t accept_stream(solaris_tcp_listener_t *listener)
     tcp->native.data = tcp; tcp->initialized = 1; solaris_scope_retain(&tcp->scope);
     uv_status = uv_accept((uv_stream_t *)&listener->native, (uv_stream_t *)&tcp->native);
     if (uv_status != 0) { close_with_status(tcp, solaris_socket_status(uv_status)); return solaris_socket_status(uv_status); }
+    uv_status = uv_tcp_nodelay(&tcp->native, 1);
+    if (uv_status != 0) { close_with_status(tcp, solaris_socket_status(uv_status)); return SOLARIS_OK; }
     tcp->connected = 1;
     struct sockaddr_storage address; int length = sizeof(address); solaris_address_t peer, local;
     uv_status = uv_tcp_getpeername(&tcp->native, (struct sockaddr *)&address, &length);

@@ -25,6 +25,9 @@ struct solaris_executor {
     uv_loop_t loop;
     uv_async_t wake;
     uv_timer_t timer_driver;
+    uv_check_t turn_end;
+    uv_idle_t turn_idle;
+    solaris_deferred_t *turn_head, *turn_tail;
     solaris_task_t *tasks;
     size_t capacity, head, count;
     size_t executing, resources, resource_limit;
@@ -279,6 +282,39 @@ solaris_status_t solaris_executor_defer(solaris_executor_t *executor, solaris_de
     return rc;
 }
 
+static void turn_idle(uv_idle_t *handle) { (void)handle; }
+
+static void turn_end(uv_check_t *handle)
+{
+    solaris_executor_t *executor = handle->data;
+    solaris_deferred_t *work = executor->turn_head;
+    executor->turn_head = executor->turn_tail = NULL;
+    (void)uv_check_stop(handle);
+    (void)uv_idle_stop(&executor->turn_idle);
+    while (work != NULL) {
+        solaris_deferred_t *next = work->next;
+        work->queued = 0;
+        work->next = NULL;
+        work->run(work->context);
+        work = next;
+    }
+}
+
+void solaris_executor_end_of_turn(solaris_executor_t *executor, solaris_deferred_t *work)
+{
+    assert(solaris_executor_is_owner(executor) && !executor->handles_closing && !work->queued);
+    work->queued = 1;
+    work->next = NULL;
+    if (executor->turn_tail != NULL) executor->turn_tail->next = work;
+    else {
+        executor->turn_head = work;
+        /* If queued before poll, ensure poll cannot block on this work. */
+        (void)uv_idle_start(&executor->turn_idle, turn_idle);
+        (void)uv_check_start(&executor->turn_end, turn_end);
+    }
+    executor->turn_tail = work;
+}
+
 static void executor_progress(solaris_executor_t *executor)
 {
     uv_mutex_lock(&executor->mutex);
@@ -304,6 +340,8 @@ static void executor_progress(solaris_executor_t *executor)
         uv_timer_stop(&executor->timer_driver);
         uv_close((uv_handle_t *)&executor->timer_driver, NULL);
         uv_close((uv_handle_t *)&executor->wake, NULL);
+        uv_close((uv_handle_t *)&executor->turn_end, NULL);
+        uv_close((uv_handle_t *)&executor->turn_idle, NULL);
     } else if (executor->count != 0u || executor->deferred_head != NULL ||
                (executor->draining && executor->scopes != NULL)) {
         (void)uv_async_send(&executor->wake);
@@ -357,7 +395,7 @@ static void worker(void *context)
 {
     solaris_executor_t *executor = context;
     current_executor = executor;
-    int loop_ok = 0, wake_ok = 0, timer_ok = 0;
+    int loop_ok = 0, wake_ok = 0, timer_ok = 0, check_ok = 0;
     int rc = fault(executor, SOLARIS_POINT_EXECUTOR_LOOP_INIT);
 #ifdef __linux__
     /* libuv's stream write/writev can raise SIGPIPE on a closed peer. Limit
@@ -379,8 +417,11 @@ static void worker(void *context)
         rc = fault(executor, SOLARIS_POINT_EXECUTOR_TIMER_INIT);
         if (rc == 0) { rc = uv_timer_init(&executor->loop, &executor->timer_driver); timer_ok = rc == 0; }
     }
+    if (rc == 0) { rc = uv_check_init(&executor->loop, &executor->turn_end); check_ok = rc == 0; }
+    if (rc == 0) rc = uv_idle_init(&executor->loop, &executor->turn_idle);
     executor->wake.data = executor;
     executor->timer_driver.data = executor;
+    executor->turn_end.data = executor;
     uv_mutex_lock(&executor->mutex);
     executor->owner = uv_thread_self();
     executor->ready = 1;
@@ -390,6 +431,7 @@ static void worker(void *context)
     if (rc == 0) {
         (void)uv_run(&executor->loop, UV_RUN_DEFAULT);
     } else if (loop_ok) {
+        if (check_ok) uv_close((uv_handle_t *)&executor->turn_end, NULL);
         if (timer_ok) uv_close((uv_handle_t *)&executor->timer_driver, NULL);
         if (wake_ok) uv_close((uv_handle_t *)&executor->wake, NULL);
         (void)uv_run(&executor->loop, UV_RUN_DEFAULT);

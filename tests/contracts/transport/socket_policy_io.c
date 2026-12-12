@@ -53,6 +53,7 @@ int main(void)
 #else
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -101,6 +102,13 @@ static solaris_status_t synchronous_policy(void *context, uintptr_t handle, uint
     if (env->mode == ALLOC_GATE) atomic_store(&env->fail_next, 1);
     return env->mode == SYNC_REJECT ? SOLARIS_EACCESS : SOLARIS_OK;
 }
+static int nodelay(int fd)
+{
+    int enabled = -1;
+    socklen_t length = sizeof(enabled);
+    CHECK(getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, &length) == 0);
+    return enabled;
+}
 static solaris_status_t host_start(void *context, solaris_socket_token_t *token, uintptr_t handle, uint32_t family, uint32_t kind)
 {
     environment_t *env = context; CHECK(solaris_executor_is_owner(env->owner));
@@ -109,6 +117,11 @@ static solaris_status_t host_start(void *context, solaris_socket_token_t *token,
     CHECK((int)handle != env->original && atomic_load(&env->refs) >= 2u);
     env->host_calls++; env->duplicate = (int)handle; env->token = token;
     CHECK(fcntl(env->duplicate, F_GETFL) == fcntl(env->original, F_GETFL));
+    if (kind == SOLARIS_SOCKET_TCP) {
+        CHECK(nodelay(env->duplicate) != 0);
+        const int disabled = 0;
+        CHECK(setsockopt(env->duplicate, IPPROTO_TCP, TCP_NODELAY, &disabled, sizeof(disabled)) == 0);
+    }
     solaris_test_event_signal(&env->host_ready);
     return env->mode == HOST_REJECT ? SOLARIS_EACCESS : SOLARIS_OK;
 }
@@ -146,7 +159,11 @@ static void on_open(environment_t *env, solaris_status_t status)
     solaris_test_event_signal(&env->opened);
 }
 static void tcp_opened(void *context, solaris_stream_t *stream, solaris_status_t status)
-{ environment_t *env = context; CHECK(stream == env->stream); on_open(env, status); }
+{
+    environment_t *env = context; CHECK(stream == env->stream);
+    if (status == SOLARIS_OK) CHECK(nodelay(env->original) == 0);
+    on_open(env, status);
+}
 static void udp_opened(void *context, solaris_datagram_t *datagram, solaris_status_t status)
 { environment_t *env = context; CHECK(datagram == env->datagram); on_open(env, status); }
 static void on_close(environment_t *env, solaris_status_t status)

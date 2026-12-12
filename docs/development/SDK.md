@@ -155,6 +155,8 @@ DNS 服务改用新快照的系统 DNS 服务器与 hosts、地址族和 socket 
 在途查询以及旧配置此后发起的查询返回 ENETWORK_CHANGED，旧网络的答复不写入缓存。`network_revision` 不变时保留缓存与连接；
 修订号只比较是否相同，回到先前的网络也按切换处理。提交失败时 DNS 服务与原配置不变。
 
+物理 TCP 出站和已接纳的入站默认启用 `TCP_NODELAY`。出站每次拨号在宿主 socket policy 前设默认值；宿主可通过借用的 dup fd 关闭，core 在 connect 时不会再覆盖。
+
 宿主可用 `bindings` 按已存在的 listener ID 覆盖数字地址和端口。地址 NULL 保留编译地址，端口 0 明确请求临时端口；
 原生配置的端口 0 被拒绝；禁用监听应移除对应 `[Listener]` 条目。编译、候选与 active 快照的 `solaris_config_listener_info_t.type` 都是模块类型名字符串；宿主仍按 ID/名称识别监听。快照同时提供 configured、requested 和实际地址/端口，以及 `binding_overridden`。
 同地址、端口和传输组合的物理监听可以复用，逻辑入口交换端口和认证变更在 commit 一次切换；重叠端点的传输组合变更或通配地址与具体地址的重叠变更返回 ENOTSUP，需 stop/start。

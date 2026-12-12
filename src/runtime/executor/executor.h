@@ -56,6 +56,9 @@ solaris_status_t solaris_executor_quiesce(solaris_executor_t *executor);
 solaris_status_t solaris_executor_destroy(solaris_executor_t *executor);
 solaris_status_t solaris_executor_post(solaris_executor_t *executor, solaris_task_fn task, void *context);
 solaris_status_t solaris_executor_defer(solaris_executor_t *executor, solaris_deferred_t *completion);
+/* Owner-only, scope-backed work after the current poll's I/O. A node queued
+ * by an end-of-turn callback runs on the following turn. */
+void solaris_executor_end_of_turn(solaris_executor_t *executor, solaris_deferred_t *work);
 void solaris_executor_wake(solaris_executor_t *executor);
 int solaris_executor_is_owner(const solaris_executor_t *executor);
 solaris_executor_t *solaris_executor_current(void);
