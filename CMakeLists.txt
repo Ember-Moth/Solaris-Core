@@ -1262,6 +1262,43 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
             endif()
         endif()
     endif()
+    set(solaris_upgrade_networks)
+    foreach(network ws httpupgrade grpc)
+        if(network IN_LIST solaris_enabled_modules)
+            list(APPEND solaris_upgrade_networks ${network})
+        endif()
+    endforeach()
+    if(solaris_upgrade_networks)
+        string(REPLACE ";" "," solaris_upgrade_network_list "${solaris_upgrade_networks}")
+        add_executable(solaris_proxy_network_tests tests/contracts/transport/proxy_network.c)
+        solaris_configure_target(solaris_proxy_network_tests)
+        target_include_directories(solaris_proxy_network_tests PRIVATE src "${PROJECT_BINARY_DIR}/generated")
+        target_link_libraries(solaris_proxy_network_tests PRIVATE solaris_test_core)
+        add_test(NAME proxy_network_contract COMMAND solaris_proxy_network_tests ${solaris_upgrade_networks})
+        set_tests_properties(proxy_network_contract PROPERTIES TIMEOUT 30 LABELS "M5-02;ws;httpupgrade;grpc")
+        if(SOLARIS_ENABLE_DIRECT AND SOLARIS_ENABLE_BLOCK AND "vless" IN_LIST solaris_enabled_modules AND
+           "trojan" IN_LIST solaris_enabled_modules)
+            add_executable(solaris_proxy_network_config_tests tests/sdk/proxy_network_config.c)
+            solaris_configure_target(solaris_proxy_network_config_tests)
+            target_link_libraries(solaris_proxy_network_config_tests PRIVATE Solaris::core)
+            set(solaris_proxy_network_config_args ${solaris_upgrade_networks})
+            if("reality" IN_LIST solaris_enabled_modules)
+                list(APPEND solaris_proxy_network_config_args reality)
+            endif()
+            add_test(NAME proxy_network_config_contract COMMAND solaris_proxy_network_config_tests
+                ${solaris_proxy_network_config_args})
+            set_tests_properties(proxy_network_config_contract PROPERTIES TIMEOUT 30 LABELS "cfg;M5-02;ws;httpupgrade;grpc")
+        endif()
+        if(TARGET solaris_runtime_proxy_tests AND DEFINED solaris_xray_peer AND DEFINED solaris_tls_profiles_peer AND
+           "proxy_inbound" IN_LIST solaris_enabled_modules AND "vless" IN_LIST solaris_enabled_modules AND
+           "trojan" IN_LIST solaris_enabled_modules AND "reality" IN_LIST solaris_enabled_modules)
+            add_test(NAME runtime_ws_grpc_contract COMMAND "${Python3_EXECUTABLE}"
+                "${PROJECT_SOURCE_DIR}/tests/support/config/runtime_ws_grpc.py" "$<TARGET_FILE:solaris_runtime_proxy_tests>"
+                --peer "${solaris_xray_peer}" --version "${solaris_xray_version}"
+                --camouflage "${solaris_tls_profiles_peer}" --networks "${solaris_upgrade_network_list}")
+            set_tests_properties(runtime_ws_grpc_contract PROPERTIES TIMEOUT 300 LABELS "interop;M5-02;ws;httpupgrade;grpc")
+        endif()
+    endif()
     if(SOLARIS_ENABLE_BLOCK AND TARGET solaris_runtime_proxy_tests AND "proxy_inbound" IN_LIST solaris_enabled_modules AND
        "vless" IN_LIST solaris_enabled_modules AND "shadowsocks" IN_LIST solaris_enabled_modules AND
        "tls" IN_LIST solaris_enabled_modules AND "probe" IN_LIST solaris_enabled_modules)

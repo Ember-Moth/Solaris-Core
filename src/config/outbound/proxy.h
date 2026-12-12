@@ -45,6 +45,10 @@ typedef struct solaris_proxy_transport {
     /* A network stream replaces the TLS stream when set; it is a reference. */
     const solaris_proxy_network_module_t *network;
     void *network_state;
+    /* Static TLS ALPN offer (wire format) a network sets on its own copy;
+     * empty keeps the default Chrome h2,http/1.1 offer. */
+    const uint8_t *alpn;
+    size_t alpn_length;
     uint16_t tls_minimum_version;
     char identity[256];
 } solaris_proxy_transport_t;

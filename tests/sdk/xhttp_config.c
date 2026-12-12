@@ -63,7 +63,7 @@ int main(int argc, char **argv)
     check(HEAD "edge = anytls, proxy.example.com, 443, password=x, network=xhttp\n", SOLARIS_ENOTSUP, "Proxy[0].network");
     check(HEAD "edge = socks5, proxy.example.com, 1080, network=xhttp\n", SOLARIS_ENOTSUP, "Proxy[0].unknown-field");
     check(HEAD "edge = direct, network=xhttp\n", SOLARIS_ENOTSUP, "Proxy[0].network");
-    check(HEAD "edge = vless, proxy.example.com, 443, uuid=00112233-4455-6677-8899-aabbccddeeff, tls=true, network=ws\n",
+    check(HEAD "edge = vless, proxy.example.com, 443, uuid=00112233-4455-6677-8899-aabbccddeeff, tls=true, network=quic\n",
         SOLARIS_ENOTSUP, "Proxy[0].network");
     check(VLESS ", xhttp-mode=stream-down\n", SOLARIS_ENOTSUP, "Proxy[0].xhttp-mode");
     check(VLESS ", xhttp-padding-bytes=0-100\n", SOLARIS_EINVAL, "Proxy[0].xhttp-padding-bytes");

@@ -8,7 +8,7 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
 enum { NORMAL, ACK_EARLY, PAUSED, DELAY, FINAL_DELAY, CANCEL_DELAY, STOP_DELAY,
     CANCEL_WRITE, STOP_WRITE, TIMEOUT, LATE_ACK, PARTIAL_EOF, BAD_ACK, REJECT,
-    RAW_OWN, RAW_CARRIER, RAW_CANCEL, RAW_STOP, RAW_UNSUPPORTED, BURST_OK, BURST_ERROR, BURST_CANCEL, ALLOCATE };
+    RAW_OWN, RAW_CARRIER, RAW_CANCEL, RAW_STOP, RAW_UNSUPPORTED, BURST_OK, BURST_ERROR, BURST_CANCEL, CONTROL, ALLOCATE };
 typedef struct environment environment_t;
 typedef struct burst_write {
     environment_t *env;
@@ -43,8 +43,11 @@ struct environment {
     solaris_test_event_t started, pending, cancelled, complete;
     solaris_deferred_t late, resume, burst_step, burst_shutdown;
     burst_write_t burst[3];
-    solaris_io_done_fn shutdown_done;
-    void *shutdown_context;
+    solaris_io_done_fn shutdown_done, pong_done;
+    void *shutdown_context, *pong_context;
+    const solaris_buffer_t *pong;
+    solaris_deferred_t pong_step;
+    int pongs, pong_finished, local_finished;
     unsigned int burst_accepted, encoded, writable, shutdowns;
     solaris_scope_t parent, *rejected_scope;
     mock_stream_t mock;
@@ -64,7 +67,7 @@ static void *allocate(void *context, size_t size)
     if (env->fail_at > 0 && ++env->fail_count == env->fail_at) { env->fail_at = 0; return NULL; }
     return malloc(size);
 }
-typedef struct codec_state { environment_t *env; solaris_budget_t *budget; int ready, next; uint32_t requests; } codec_state_t;
+typedef struct codec_state { environment_t *env; solaris_budget_t *budget; int ready, next, replied, ponged; uint32_t requests; } codec_state_t;
 static int carrier_raw_mode(int mode) { return mode == RAW_CARRIER || mode == RAW_CANCEL || mode == RAW_STOP || mode == RAW_UNSUPPORTED; }
 static solaris_status_t create(const void *parameters, solaris_budget_t *budget, void **out)
 {
@@ -107,8 +110,16 @@ static solaris_status_t decode(void *state, const uint8_t *wire, size_t size, si
     if (size < 5u) return SOLARIS_EAGAIN;
     CHECK(memcmp(wire, "reply", 5u) == 0);
     solaris_status_t rc = solaris_buffer_copy(codec->budget, wire, 5u, out);
-    if (rc == SOLARIS_OK) *used = 5u;
+    if (rc == SOLARIS_OK) { *used = 5u; codec->replied = 1; }
     return rc;
+}
+/* One codec-originated record after the reply, e.g. a WebSocket pong. */
+static solaris_status_t control(void *state, solaris_buffer_t **out)
+{
+    codec_state_t *codec = state; *out = NULL;
+    if (!codec->replied || codec->ponged) return SOLARIS_OK;
+    codec->ponged = 1;
+    return solaris_buffer_copy(codec->budget, "pong", 4u, out);
 }
 static int ready(void *state) { return ((codec_state_t *)state)->ready; }
 static solaris_status_t finish_codec(void *state) { return ready(state) ? SOLARIS_OK : SOLARIS_EIO; }
@@ -134,6 +145,11 @@ static const solaris_stream_codec_ops_t carrier_codec = {
     .receive_limit = 32768u, .create = create, .start = begin, .encode = encode,
     .decode = decode, .finish = finish_codec, .destroy = destroy_codec, .ready = ready, .next_preface = next,
     .carrier_raw = &codec_carrier_raw
+};
+static const solaris_stream_codec_ops_t control_codec = {
+    .receive_limit = 32768u, .create = create, .start = begin, .encode = encode,
+    .decode = decode, .finish = finish_codec, .destroy = destroy_codec, .ready = ready, .next_preface = next,
+    .control = control, .local_shutdown = 1
 };
 static void mock_opened(void *context)
 {
@@ -209,6 +225,15 @@ static void start_burst(void *context)
         queue(env, &env->burst_step, finish_burst, env);
     }
 }
+static void control_close(environment_t *env)
+{ if (env->pong_finished && env->local_finished) CHECK(solaris_stream_close(env->channel) == SOLARIS_OK); }
+static void pong_written(void *context)
+{
+    environment_t *env = context;
+    const solaris_buffer_t *buffer = env->pong; env->pong = NULL;
+    env->pong_done(env->pong_context, SOLARIS_OK); solaris_buffer_release(buffer);
+    env->pong_finished = 1; control_close(env);
+}
 static solaris_status_t mock_write(void *state, const solaris_slice_t *slice, solaris_io_done_fn done, void *context)
 {
     mock_stream_t *mock = state; environment_t *env = mock->env;
@@ -220,6 +245,13 @@ static solaris_status_t mock_write(void *state, const solaris_slice_t *slice, so
         CHECK(slice->length == 4u && solaris_buffer_data(slice->buffer)[slice->offset] == (uint8_t)('0' + i));
         burst_write_t *write = &env->burst[i]; write->slice = *slice; write->done = done; write->context = context;
         solaris_buffer_retain(slice->buffer); env->burst_accepted++;
+        return SOLARIS_OK;
+    }
+    if (env->mode == CONTROL && slice->length == 4u && !memcmp(solaris_buffer_data(slice->buffer) + slice->offset, "pong", 4u)) {
+        /* Written between whole records, independent of the record slot. */
+        CHECK(env->data == 1u && env->pongs++ == 0);
+        env->pong = slice->buffer; solaris_buffer_retain(slice->buffer); env->pong_done = done; env->pong_context = context;
+        queue(env, &env->pong_step, pong_written, env);
         return SOLARIS_OK;
     }
     if (!mock->pressured) { mock->pressured = 1; queue(env, &mock->writable, mock_writable, mock); return SOLARIS_EAGAIN; }
@@ -311,7 +343,7 @@ static solaris_status_t mock_open(void *context, solaris_executor_t *owner, cons
     queue(env, &mock->opened, mock_opened, mock); return SOLARIS_OK;
 }
 static void maybe_finish(environment_t *env)
-{ if (!burst_mode(env->mode) && env->data == 1u && env->completions == (env->mode == RAW_OWN ? 2u : 1u)) CHECK(solaris_stream_close(env->channel) == SOLARIS_OK); }
+{ if (!burst_mode(env->mode) && env->mode != CONTROL && env->data == 1u && env->completions == (env->mode == RAW_OWN ? 2u : 1u)) CHECK(solaris_stream_close(env->channel) == SOLARIS_OK); }
 static void sent(void *context, solaris_status_t status)
 {
     environment_t *env = context;
@@ -386,11 +418,20 @@ static void opened(void *context, solaris_stream_t *channel, solaris_status_t st
     CHECK(solaris_stream_write(channel, &slice, sent, env) == SOLARIS_EAGAIN);
     solaris_buffer_release(buffer);
 }
+/* A local shutdown follows earlier writes and leaves the carrier open. */
+static void local_done(void *context, solaris_status_t status)
+{
+    environment_t *env = context; CHECK(status == SOLARIS_OK && env->completions == 1u && env->shutdowns == 0u);
+    solaris_io_snapshot_t stats;
+    CHECK(solaris_stream_get_snapshot(env->channel, &stats) == SOLARIS_OK && stats.write_shutdown);
+    env->local_finished = 1; control_close(env);
+}
 static void data(void *context, solaris_stream_t *channel, const solaris_buffer_t *buffer)
 {
     environment_t *env = context; CHECK(channel == env->channel && env->successes == 1u);
     CHECK(solaris_buffer_length(buffer) == 5u && memcmp(solaris_buffer_data(buffer), "reply", 5u) == 0);
     CHECK(solaris_buffer_mutable_data((solaris_buffer_t *)buffer) == NULL); env->data++; maybe_finish(env);
+    if (env->mode == CONTROL) CHECK(solaris_stream_shutdown_write(channel, local_done, env) == SOLARIS_OK);
 }
 static void closed(void *context, solaris_stream_t *channel, solaris_status_t status)
 {
@@ -418,7 +459,8 @@ static void start(void *context, solaris_status_t status)
     solaris_address_t peer; CHECK(solaris_address_parse("127.0.0.1", 123u, &peer) == SOLARIS_OK);
     env->fail_at = env->initial_failure; env->fail_count = 0;
     env->submit_status = solaris_filter_open(env->owner, &factory, &options, &peer,
-        carrier_raw_mode(env->mode) ? &carrier_codec : &codec, env, &callbacks, env, &env->channel);
+        carrier_raw_mode(env->mode) ? &carrier_codec : env->mode == CONTROL ? &control_codec : &codec, env, &callbacks, env,
+        &env->channel);
     if (env->mode == REJECT) {
         CHECK(env->submit_status == SOLARIS_EACCESS);
         solaris_scope_cancel(&env->parent);
@@ -476,7 +518,8 @@ static void run(int mode, int failure)
             CHECK(env.successes == 1u && env.completions == 3u);
             CHECK(env.writable == (mode == BURST_CANCEL ? 0u : 1u) && env.shutdowns == (mode == BURST_OK ? 1u : 0u));
             CHECK(env.close_status == (mode == BURST_ERROR ? SOLARIS_EACCESS : SOLARIS_OK));
-        } else if (mode == NORMAL || mode == ACK_EARLY || mode == PAUSED || mode == DELAY || mode == FINAL_DELAY || mode == RAW_OWN || mode == RAW_CARRIER)
+        } else if (mode == NORMAL || mode == ACK_EARLY || mode == PAUSED || mode == DELAY || mode == FINAL_DELAY || mode == RAW_OWN ||
+            mode == RAW_CARRIER || mode == CONTROL)
             CHECK(env.successes == 1u && env.data == 1u && env.close_status == SOLARIS_OK);
         else if (mode == RAW_CANCEL || mode == RAW_STOP)
             CHECK(env.successes == 1u && env.close_status == (mode == RAW_STOP ? SOLARIS_ECANCELLED : SOLARIS_OK));
@@ -489,6 +532,7 @@ static void run(int mode, int failure)
             else if (mode == STOP_DELAY || mode == STOP_WRITE) CHECK(env.close_status == SOLARIS_ECANCELLED);
             else CHECK(env.close_status == SOLARIS_OK);
         }
+        if (mode == CONTROL) CHECK(env.pongs == 1 && env.pong_finished && env.local_finished && env.shutdowns == 0u);
         if (mode == RAW_OWN) CHECK(env.codec_read == 1u && env.codec_write == 1u && env.barrier_done == 1u);
         if (mode == RAW_CARRIER || mode == RAW_CANCEL || mode == RAW_STOP) CHECK(env.carrier_read == 1u && env.carrier_write == 1u);
     } else CHECK(env.opens == 0u && atomic_load(&env.closed) == 0u && (mode == REJECT || mode == ALLOCATE));
@@ -501,5 +545,5 @@ int main(void)
 {
     for (int mode = NORMAL; mode < ALLOCATE; ++mode) run(mode, 0);
     for (int allocation = 1; allocation <= 6; ++allocation) run(ALLOCATE, allocation);
-    puts("Stream filter: open, preface, read, EOF, deadline, write burst and cancellation contracts passed"); return 0;
+    puts("Stream filter: open, preface, read, EOF, deadline, write burst, control, local shutdown and cancellation contracts passed"); return 0;
 }

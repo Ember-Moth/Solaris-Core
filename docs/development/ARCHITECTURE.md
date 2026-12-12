@@ -244,12 +244,14 @@ Shadowsocks 和 VLESS 分别在 `src/adapters/outbound/shadowsocks/`、`src/adap
 | Trojan | `src/adapters/outbound/trojan/` 内编译凭据并实现请求、分帧；复用共享出站 TLS | Trojan 帧保留在协议模块；共享流式 datagram 后端管理队列、背压与关闭 |
 | NaiveProxy | `src/adapters/outbound/naive/` 实现 CONNECT 头、认证和 padding codec；组合共享出站 TLS、HTTP/2 client、session pool 与 record filter | 经 CONNECT 子流接入共享 UoT v2，不拨号到 UoT 特殊目标 |
 | XHTTP（代理网络） | `src/transport/xhttp/` 的 config/request/pool/stream：字段编译、请求头与填充、XMUX 连接池（HTTP/2 client）、三种模式的单条字节流 | 不改变上层封装：VLESS 仍用 XUDP、Trojan 仍用自身 UDP 帧 |
+| WS / HTTP Upgrade（代理网络） | `src/transport/upgrade/`：`client.c` 是两者共用的 HTTP/1.1 Upgrade 握手（字段编译、Chrome 请求、101 校验，`http1_upgrade` 辅助模块），`ws.c`/`httpupgrade.c` 各为一个 record filter codec（帧或直通）；连接经共享 stream filter 的 control 写入与本地半关闭钩子 | 同上 |
+| gRPC（代理网络） | `src/transport/grpc/`：字段与路径编译、gun 消息 codec（stream filter）、HTTP/2 连接池（每条流一个 POST） | 同上 |
 
 裸 VLESS 指没有 VLESS encryption、没有 Vision flow 的基础协议，可使用已声明的 plain/TLS carrier。VLESS encryption 是协议自身的加密层，Vision 是 flow 行为，两者不能用普通 TLS 的实现代替；允许的组合分别声明和验证。Vision 所需的 raw 切换由中立 transport 的窄能力接口提供，禁止访问 TLS 后端私有结构。协议依据见 [Project X 的 encryption/flow 定义](https://xtls.github.io/config/outbounds/vless.html)。
 
 UoT/XUDP 的线格式 codec 与有界流式 datagram 生命周期放在共享层；adapter 负责选择封装、协议请求和承载。UoT 不能放入 AnyTLS 私有目录后供 Shadowsocks 反向引用。SS 的原生 UDP 与 UoT 共用 datagram 契约，但分别拥有对应封装、背压和错误路径；失败不静默切换方案。参考 [VLESS XUDP 配置](https://sing-box.sagernet.org/configuration/outbound/vless/)、[SS UoT 配置](https://sing-box.sagernet.org/configuration/outbound/shadowsocks/) 与 [UoT 线格式](https://sing-box.sagernet.org/configuration/shared/udp-over-tcp/)。
 
-共享 `http2` 模块（`src/transport/http2/`、`SOLARIS_ENABLE_HTTP2`）拥有私有 nghttp2 依赖。其 owner 内 client 接口在任意流载体上建立 prior-knowledge HTTP/2（包括明文 h2c），接受调用方头字段，管理请求体、响应头/响应体、双级流控、RST/GOAWAY 与关闭排空。TLS、ALPN 和代理语义均由调用方决定；Chrome 模板可独立选择。Naive 与 XHTTP 已接入（XHTTP 另用每连接头块上限与 PING 保活选项，均缺省关闭）；完整响应后的 `RST_STREAM(NO_ERROR)` 按 RFC 9113 §8.1 结束请求而非报错。DoH 目前仅共享依赖并保留自身 session 实现。关闭 HTTP/2 会裁掉依赖它的模块，无消费者时亦不构建、不链接 nghttp2。
+共享 `http2` 模块（`src/transport/http2/`、`SOLARIS_ENABLE_HTTP2`）拥有私有 nghttp2 依赖。其 owner 内 client 接口在任意流载体上建立 prior-knowledge HTTP/2（包括明文 h2c），接受调用方头字段，管理请求体、响应头/响应体、双级流控、RST/GOAWAY 与关闭排空。TLS、ALPN 和代理语义均由调用方决定；Chrome 模板可独立选择。Naive、XHTTP 与 gRPC 已接入（XHTTP 另用每连接头块上限与 PING 保活选项，gRPC 可开 PING 保活，均缺省关闭）；完整响应后的 `RST_STREAM(NO_ERROR)` 按 RFC 9113 §8.1 结束请求而非报错。DoH 目前仅共享依赖并保留自身 session 实现。关闭 HTTP/2 会裁掉依赖它的模块，无消费者时亦不构建、不链接 nghttp2。
 
 这些是目标边界；未实现组合不发布能力、不接受后忽略配置。实际支持项见 [兼容矩阵](COMPATIBILITY.md)，M1 的逐项验收见 [开发计划](DEVELOPMENT_PLAN.md)。
 
