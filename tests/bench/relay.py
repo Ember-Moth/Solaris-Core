@@ -27,8 +27,18 @@ from vless_peers import UUID
 from shadowsocks.peers import password
 
 # Xray-served VLESS over TLS: raw baseline, then each XHTTP uplink mode on HTTP/2.
-XRAY_CASES = {'vless-xray-tls': None, 'vless-xhttp-packet': 'packet-up', 'vless-xhttp-up': 'stream-up',
-              'vless-xhttp-one': 'stream-one'}
+# Xray network, its server settings and the Solaris node fields; None is raw TLS.
+XRAY_CASES = {
+    'vless-xray-tls': None,
+    'vless-xhttp-packet': ('xhttp', {'path': '/bench', 'mode': 'auto'}, 'xhttp-path=/bench, xhttp-mode=packet-up'),
+    'vless-xhttp-up': ('xhttp', {'path': '/bench', 'mode': 'auto'}, 'xhttp-path=/bench, xhttp-mode=stream-up'),
+    'vless-xhttp-one': ('xhttp', {'path': '/bench', 'mode': 'auto'}, 'xhttp-path=/bench, xhttp-mode=stream-one'),
+    'vless-ws': ('ws', {'path': '/bench'}, 'ws-path=/bench'),
+    'vless-httpupgrade': ('httpupgrade', {'path': '/bench'}, 'httpupgrade-path=/bench'),
+    'vless-grpc': ('grpc', {'serviceName': 'bench'}, 'grpc-service-name=bench'),
+}
+XRAY_SETTINGS = {'xhttp': 'xhttpSettings', 'ws': 'wsSettings', 'httpupgrade': 'httpupgradeSettings',
+                 'grpc': 'grpcSettings'}
 CASES = ('tcp', 'tcp-bulk', 'udp', 'ss', 'ss2022', 'vless-tls', 'vless-vision', *XRAY_CASES, 'tun-tcp', 'tun-udp',
          'dns')
 TLS_CASES = {'vless-tls', 'vless-vision', *XRAY_CASES}
@@ -301,13 +311,13 @@ def peers(args, root, stack, selected):
             reservation = reserved(stack)
             reservations.append(reservation)
             port = reservation.getsockname()[1]
-            mode = XRAY_CASES[case]
-            stream = {'network': 'xhttp' if mode else 'raw', 'security': 'tls',
+            spec = XRAY_CASES[case]
+            stream = {'network': spec[0] if spec else 'raw', 'security': 'tls',
                       'tlsSettings': {'certificates': [{'certificateFile': str(cert), 'keyFile': str(key)}]}}
             nodes[case] = f'vless, {LOCAL}, {port}, uuid={UUID}, tls=true, tls-server-name=localhost'
-            if mode:
-                stream['xhttpSettings'] = {'path': '/bench', 'mode': 'auto'}
-                nodes[case] += f', network=xhttp, xhttp-path=/bench, xhttp-mode={mode}'
+            if spec:
+                stream[XRAY_SETTINGS[spec[0]]] = spec[1]
+                nodes[case] += f', network={spec[0]}, {spec[2]}'
             inbounds.append({'listen': LOCAL, 'port': port, 'protocol': 'vless', 'streamSettings': stream,
                              'settings': {'clients': [{'id': UUID}], 'decryption': 'none'}})
         config = {'log': {'loglevel': 'warning'}, 'inbounds': inbounds,
