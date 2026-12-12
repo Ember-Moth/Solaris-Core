@@ -25,7 +25,7 @@ Solaris Conf v1 是当前字节/文件入口的原生格式。下面第 1–2 �
 | 段 | 内容 | 支持状态 |
 | --- | --- | --- |
 | `[General]` | 版本、初始模式、默认认证 profile | 必须出现 |
-| `[Proxy]` | 命名出站记录 | direct、reject、socks5、ss、vless、anytls、trojan、naive；受构建裁剪约束 |
+| `[Proxy]` | 命名出站记录 | direct、reject、socks5、ss、vless、anytls、trojan、naive；可用 `underlying-proxy` 组成代理链；受构建裁剪约束 |
 | `[Proxy Group]` | 命名策略组 | `select`、`url-test`、`fallback`、`load-balance`，支持无环嵌套及独立裁剪 |
 | `[Rule]` | 有序规则行 | 基础 matcher 与唯一且末尾的 FINAL |
 | `[Listener]` | 命名入站模块实例 | http、socks5、mixed、dns、tun、tproxy；受构建裁剪约束 |
@@ -64,6 +64,7 @@ HK = naive, hk.example.com, 443, username=user, password="pass", tls-server-name
 远程协议的前三个位置依次为协议、地址、端口；direct/reject 只有协议位置。地址是数值 IP 或域名，端口 1–65535。
 协议词之后、第一个 `参数=值` 之前不含引号外 `=` 的项是位置参数；协议是否接受地址与端口由该协议决定，多给或少给都在编译时报错。
 未知协议与本次构建裁掉的协议报同一条 ENOTSUP（unknown or disabled in this build）。其余均为不重复的 `参数=值`。公共参数 `udp-relay` 控制配置的实际 UDP 能力：direct/reject 缺省 true，其他协议缺省 false。
+远程协议还可用公共参数 `underlying-proxy` 经另一节点或组连接自己的服务器（代理链，见本节末）。
 远程协议可填 `network=tcp`，缺省或空字符串均使用 TCP；`network=xhttp`、`ws`、`httpupgrade`、`grpc` 由 VLESS、Trojan 接受（见下文 XHTTP 与 WS/HTTP Upgrade/gRPC），其他协议在该字段返回 ENOTSUP；未知或已裁剪的 carrier 返回不支持。direct/reject 只接受 udp-relay。
 内置 `DIRECT`、`REJECT` 以及自动生成的 `GLOBAL` 是保留名称，即使裁剪对应模块也不能重新定义；节点与组共用名称空间。
 关闭 `SOLARIS_ENABLE_DIRECT` 或 `SOLARIS_ENABLE_BLOCK` 只会移除对应的内置出站。未引用它的配置仍可编译、运行；
@@ -198,6 +199,40 @@ Edge = ss, proxy.example.com, 443, encrypt-method=2022-blake3-aes-128-gcm, passw
 实际拨号仍使用节点的地址与端口；宿主必须在 prepare 注入可校验伪装站点的 PEM 信任链。握手要求 TLS 1.3、证书链和名称匹配、ShadowTLS 鉴权；失败时不发送 SS 数据。
 插件承载 TCP 以及启用后的 UoT v2；原生 SS UDP 仍直接发往节点端口。UDP 还须显式启用 `udp-relay=true`。
 `SOLARIS_ENABLE_PLUGIN_SHADOW_TLS=OFF` 或关闭 TLS 会裁掉插件；此时 SS 节点的插件字段在编译时返回 ENOTSUP。
+
+**代理链（`underlying-proxy`）。** 远程协议节点用 `underlying-proxy=名称` 指定它的下层：该节点到自己服务器的连接经所指的节点或策略组建立，而不是直接拨号。名称沿用 Surge 的写法。
+
+```ini
+[Proxy]
+Relay = ss, relay.example.com, 8388, encrypt-method=aes-128-gcm, password="relay-password", udp-relay=true
+Exit = vless, exit.example.com, 443, uuid=00112233-4455-6677-8899-aabbccddeeff, tls=true, packet-encoding=xudp, udp-relay=true, underlying-proxy=Relay
+Far = trojan, far.example.com, 443, password="example-password", underlying-proxy=Exit
+Edge = trojan, edge.example.com, 443, password="example-password", underlying-proxy=Relays
+
+[Proxy Group]
+Relays = select, Relay, DIRECT
+```
+
+经 `Far` 的流量依次经过 Relay → Exit → Far → 目标；`Edge` 的下层由组 `Relays` 的当前选择决定。
+
+编译规则：
+
+- 只有带地址与端口的远程协议（socks5、ss、vless、trojan、anytls、naive）接受该字段；direct/reject 记录填写时报 EINVAL。值是节点或组名（1–127 字节，可前向引用）；空值或未知名称报 EINVAL，引用已裁剪的 DIRECT/REJECT 报 ENOTSUP。诊断路径为 `Proxy[序号].underlying-proxy`，行列号指向名称。
+- 直接指向 DIRECT、REJECT 或其他本地出站（direct 类型节点）没有意义，报 EINVAL。它们只能作为组成员出现：组选中 DIRECT 时节点自己拨号服务器（与不写该字段相同），选中 REJECT 时打开以 EACCESS 失败。
+- 节点经下层、组经成员组成一张引用图，编译时拒绝其中的任何环（EINVAL）：经节点回到自己、经组成员回到自己（GLOBAL 包含全部节点，因此不能作下层）都算。诊断指向环上第一个链式节点。
+- 一条链最多 8 个节点（7 个下层跳），按经组展开后的最长路径计算，超过报 EINVAL。
+- 每个链式节点按下层可能经过的每条路径各建一个出站实例：下层是组时每个叶节点一条，叶节点本身是链时继续展开。一份配置内链式实例合计不超过 1024，超过报 EOVERFLOW。
+- 下层的每个远程节点都必须能打开到本节点服务器的流，服务器是域名时还须支持域名目标。本节点 `udp-relay=true` 且使用原生 UDP（`ss` 未启用 UoT、`socks5`）时，下层的每个远程节点还必须 `udp-relay=true` 且能转发 UDP（服务器为域名时支持域名目的），否则报 EINVAL；DIRECT、REJECT 成员不受此限。VLESS XUDP、Trojan UDP 与 AnyTLS/SS/Naive 的 UoT 走流，只需要下层能承载流。
+
+运行行为：
+
+- 链式节点的服务器名不在本地解析：域名原样交给上一跳，由上一跳的代理服务器解析。本地只可能解析第一跳的服务器名，DNS 依赖环检查也按第一跳判断（见 1.7）。
+- 宿主 socket 策略（protect、接口绑定等）只作用于第一跳的物理 socket；之后各跳不创建物理 socket。
+- TCP：每跳把上一跳打开的流作为承载，在其上运行自己的 TLS/REALITY、代理网络或插件；任何一跳失败，打开以该跳的状态失败，已接纳的流按原有关闭规则排空。
+- 原生 UDP：SS 原生 UDP 的数据报，以及 SOCKS5 UDP ASSOCIATE 的控制连接和数据报，都经上一跳的 UDP 能力发出，服务器与中继地址为域名时同样不在本地解析。回包来源可能是上一跳解析后的地址：SS 由 AEAD 认证，SOCKS5 的中继地址为域名时接受任意来源。各层队列上限与 association 生命周期不变。
+- 下层是组时，选择在为流取得 plan 时以与路由相同的控制视图确定（load-balance 以本节点服务器作为散列目的），并在该流的生命期内固定；之后的切换只影响新流。每条路径是独立实例：复用连接的协议（AnyTLS、Naive、XHTTP、gRPC）各有自己的连接池，切换不会把新流放进旧路径的连接。
+- 健康检查与单次测速经过整条链。连接记录的 `hop_ids`/`hop_count` 列出该流实际经过的下层节点（第一跳在前，组已解析为叶节点），节点信息的 `underlying_id` 给出配置的下层（节点或组 ID）。
+- `SOLARIS_ENABLE_PROXY_CHAIN=OFF` 裁掉该模块：字段返回 ENOTSUP（unknown or disabled in this build），代码不链接。
 
 ### 1.5 Proxy Group 与 Rule
 
@@ -426,7 +461,7 @@ DOMAIN 只匹配该名称；DOMAIN-SUFFIX 匹配该名称及其按 label 对齐�
 策略只作用于客户端查询、路由目的和 Direct 目的三个角色，匹配名称是 Host 别名改写后真正发往上游的查询名；未命中时使用该角色的列表。
 代理服务器与 bootstrap 角色始终只使用各自的列表，不受策略影响。缓存按命中的策略与上游列表分别保存，不在不同列表间复用答案。
 
-**出口与依赖环。** 节点自身的服务器域名用代理服务器角色（`proxy-upstream`，缺省继承 upstream）解析。
+**出口与依赖环。** 节点自身的服务器域名用代理服务器角色（`proxy-upstream`，缺省继承 upstream）解析。链式节点（`underlying-proxy`）不解析自己的服务器名，判断时取其第一跳：只有第一跳（含经组可能选到的第一跳）的服务器地址是域名，经该节点的出口才依赖代理服务器角色。
 若某个上游的出口展开后包含以域名作为服务器地址的节点，它依赖代理服务器角色；编译时拒绝把这样的上游放进代理服务器或 bootstrap 角色的实际列表（含继承来的缺省列表），报 EINVAL 并指出上游位置。
 于是依赖关系只能由客户端/路由/Direct 角色单向指向代理服务器角色，后者只能使用 DIRECT 或数字服务器节点作为出口，不存在静态环。
 运行时再按查询角色检查：代理服务器与 bootstrap 角色的查询若在出口选到域名服务器节点（例如组切换后的成员），该上游以 EDEADLOCK 失败并转到下一个，不发起递归解析；
