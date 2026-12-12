@@ -12,7 +12,7 @@ enum { SOLARIS_HTTP2_HEADER_COUNT = 64, SOLARIS_HTTP2_HEADER_BLOCK = 4096,
 solaris_status_t solaris_http2_profile_preface(nghttp2_session *session, uint32_t profile);
 solaris_status_t solaris_http2_profile_headers(uint32_t profile, size_t block, const solaris_http2_request_t *request,
     nghttp2_nv fields[SOLARIS_HTTP2_HEADER_COUNT]);
-solaris_status_t solaris_http2_chrome_priority(solaris_budget_t *budget,
-    const uint8_t *wire, size_t size, uint32_t parent, solaris_buffer_t **out);
+/* The output must have room for size + 5 bytes. */
+solaris_status_t solaris_http2_chrome_priority(uint8_t *out, const uint8_t *wire, size_t size, uint32_t parent);
 
 #endif

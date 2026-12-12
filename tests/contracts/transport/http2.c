@@ -281,9 +281,290 @@ static int keepalive(solaris_address_t peer)
     solaris_test_event_destroy(&k.done);
     return 0;
 }
+/* Hold and reverse carrier completions so this checks the submission and
+ * completion boundaries, not how TCP happened to packetize the wire bytes. */
+#define BATCH_BODY 130000u
+
+typedef struct batch_test batch_test_t;
+typedef struct batch_request {
+    batch_test_t *test;
+    solaris_stream_t *stream;
+    size_t id, received;
+    int wrote, shutdown;
+} batch_request_t;
+typedef struct batch_wire_write {
+    solaris_slice_t slice;
+    solaris_io_done_fn done;
+    void *context;
+} batch_wire_write_t;
+struct batch_test {
+    solaris_executor_t *owner;
+    solaris_budget_t *budget;
+    solaris_test_event_t done;
+    solaris_http2_client_t *client;
+    solaris_stream_t wire;
+    solaris_stream_callbacks_t callbacks;
+    void *context;
+    solaris_deferred_t advance, open, close;
+    batch_request_t requests[3];
+    batch_wire_write_t writes[12];
+    uint8_t rejected[1024];
+    size_t rejected_length, count, pending, opened, completed, closed;
+    int phase, goaway, fail_wire, cancel;
+};
+static solaris_status_t batch_wire_write(void *context, const solaris_slice_t *slice, solaris_io_done_fn done, void *data)
+{
+    batch_test_t *t = context;
+    CHECK(t->pending < 4u && t->count < sizeof(t->writes) / sizeof(*t->writes));
+    CHECK(slice->offset == 0u && slice->length <= 65536u);
+    const uint8_t *bytes = solaris_buffer_data(slice->buffer);
+    if (t->count == 1u) {
+        if (t->phase == 0) {
+            CHECK(t->rejected_length == 0u && slice->length <= sizeof(t->rejected));
+            memcpy(t->rejected, bytes, slice->length); t->rejected_length = slice->length;
+            return SOLARIS_EAGAIN;
+        }
+        CHECK(slice->length == t->rejected_length && !memcmp(bytes, t->rejected, slice->length));
+    }
+    if (t->cancel && t->count == 5u) return SOLARIS_EAGAIN;
+    t->writes[t->count++] = (batch_wire_write_t){*slice, done, data};
+    ++t->pending; solaris_buffer_retain(slice->buffer);
+    if (!t->advance.queued) CHECK(solaris_executor_defer(t->owner, &t->advance) == SOLARIS_OK);
+    return SOLARIS_OK;
+}
+static void batch_complete(batch_test_t *t, size_t i, solaris_status_t status)
+{
+    batch_wire_write_t w = t->writes[i];
+    CHECK(w.done != NULL && t->pending != 0u);
+    t->writes[i].done = NULL; --t->pending;
+    w.done(w.context, status);
+    solaris_buffer_release(w.slice.buffer);
+}
+static void batch_feed(batch_test_t *t, const uint8_t *bytes, size_t length)
+{
+    solaris_buffer_t *buffer = NULL;
+    CHECK(solaris_buffer_copy(t->budget, bytes, length, &buffer) == SOLARIS_OK);
+    t->callbacks.on_data(t->context, &t->wire, buffer);
+    solaris_buffer_release(buffer);
+}
+static void batch_wire_opened(void *context)
+{
+    batch_test_t *t = context;
+    const uint8_t settings[] = {
+        0, 0, 6, NGHTTP2_SETTINGS, 0, 0, 0, 0, 0, 0, 4, 0, 4, 0, 0,
+        0, 0, 4, NGHTTP2_WINDOW_UPDATE, 0, 0, 0, 0, 0, 0, 4, 0, 0
+    };
+    t->callbacks.on_open(t->context, &t->wire, SOLARIS_OK);
+    batch_feed(t, settings, sizeof(settings));
+}
+static void batch_wire_closed(void *context)
+{
+    batch_test_t *t = context;
+    if (t->cancel)
+        for (size_t i = t->count; i != 0u; --i)
+            if (t->writes[i - 1u].done != NULL) batch_complete(t, i - 1u, SOLARIS_ECANCELLED);
+    CHECK(t->pending == 0u);
+    t->callbacks.on_close(t->context, &t->wire, SOLARIS_OK);
+}
+static solaris_status_t batch_wire_close(void *context)
+{
+    batch_test_t *t = context;
+    return solaris_executor_defer(t->owner, &t->close);
+}
+static const solaris_stream_ops_t batch_wire_ops = {.write = batch_wire_write, .close = batch_wire_close};
+static solaris_status_t batch_carrier(void *context, solaris_executor_t *owner, const solaris_dialer_options_t *options,
+    const solaris_address_t *peer, const solaris_stream_callbacks_t *cb, void *data, solaris_stream_t **out)
+{
+    (void)peer;
+    batch_test_t *t = context;
+    CHECK(options->pending_byte_limit == 256u * 1024u && options->pending_request_limit == 4u);
+    t->wire = (solaris_stream_t){&batch_wire_ops, t, owner}; t->callbacks = *cb; t->context = data;
+    CHECK(solaris_executor_defer(owner, &t->open) == SOLARIS_OK);
+    *out = &t->wire;
+    return SOLARIS_OK;
+}
+static void batch_shutdown(void *context, solaris_status_t status)
+{
+    batch_request_t *r = context;
+    CHECK(r->wrote && !r->shutdown && status == (r->test->fail_wire ? SOLARIS_EIO : SOLARIS_OK));
+    r->shutdown = 1;
+}
+static void batch_body_done(void *context, solaris_status_t status)
+{
+    batch_request_t *r = context;
+    CHECK(!r->wrote && r->test->completed++ == r->id);
+    r->wrote = 1;
+    if (r->test->cancel) CHECK(status == SOLARIS_ECANCELLED);
+    else if (r->id == 2u && r->test->fail_wire) CHECK(status == SOLARIS_EIO);
+    else {
+        CHECK(status == SOLARIS_OK);
+        CHECK(solaris_stream_shutdown_write(r->stream, batch_shutdown, r) == SOLARIS_OK);
+    }
+}
+static void batch_send(batch_request_t *r, size_t size)
+{
+    solaris_buffer_t *buffer = NULL;
+    CHECK(solaris_buffer_allocate(r->test->budget, size, &buffer) == SOLARIS_OK);
+    memset(solaris_buffer_mutable_data(buffer), (int)('a' + r->id), size);
+    CHECK(solaris_buffer_set_length(buffer, size) == SOLARIS_OK);
+    solaris_slice_t slice = {buffer, 0u, size};
+    CHECK(solaris_stream_write(r->stream, &slice, batch_body_done, r) == SOLARIS_OK);
+    solaris_buffer_release(buffer);
+}
+static void batch_send_small(batch_test_t *t)
+{
+    if (t->opened == 3u && t->phase >= 2)
+        for (size_t i = 0u; i < 2u; ++i) batch_send(&t->requests[i], 5u);
+}
+static void batch_opened(void *context, solaris_stream_t *stream, solaris_status_t status)
+{
+    batch_request_t *r = context;
+    CHECK(status == SOLARIS_OK && r->stream == stream);
+    ++r->test->opened; batch_send_small(r->test);
+}
+static void batch_closed(void *context, solaris_stream_t *stream, solaris_status_t status)
+{
+    batch_request_t *r = context;
+    CHECK(r->stream == stream && r->wrote && r->shutdown == (!r->test->cancel && !(r->test->fail_wire && r->id == 2u)));
+    CHECK(status == (r->test->cancel ? SOLARIS_ECANCELLED : r->test->fail_wire ? SOLARIS_EIO : SOLARIS_OK));
+    r->stream = NULL; ++r->test->closed;
+}
+static const solaris_stream_callbacks_t batch_callbacks = {batch_opened, ka_data, NULL, NULL, batch_closed};
+static void batch_goaway(void *context, int32_t last, uint32_t error)
+{
+    batch_test_t *t = context;
+    CHECK(!t->goaway && !t->closed && last == 5 && error == 0u); t->goaway = 1;
+    const solaris_http2_request_t request = {.headers = get, .header_count = sizeof(get) / sizeof(*get)};
+    solaris_stream_t *rejected = NULL;
+    CHECK(solaris_http2_request_open(t->client, NULL, &request, &batch_callbacks, NULL, &rejected) == SOLARIS_ECLOSED && !rejected);
+}
+static void batch_client_closed(void *context)
+{
+    batch_test_t *t = context;
+    CHECK(t->completed == 3u && t->closed == 3u && t->pending == 0u && t->goaway == (!t->fail_wire && !t->cancel));
+    solaris_test_event_signal(&t->done);
+}
+static void batch_data_frames(batch_test_t *t, size_t i, size_t frames)
+{
+    solaris_slice_t slice = t->writes[i].slice;
+    const uint8_t *p = solaris_buffer_data(slice.buffer);
+    while (slice.length != 0u) {
+        CHECK(frames-- != 0u && slice.length >= 9u && p[3] == NGHTTP2_DATA && p[4] == 0u);
+        size_t n = (size_t)p[0] << 16 | (size_t)p[1] << 8 | p[2];
+        CHECK(n != 0u && n <= slice.length - 9u && p[8] >= 1u && p[8] <= 5u && (p[8] & 1u));
+        batch_request_t *r = &t->requests[p[8] / 2u];
+        for (size_t b = 0u; b < n; ++b) CHECK(p[9u + b] == (uint8_t)('a' + r->id));
+        r->received += n;
+        p += 9u + n; slice.length -= 9u + n;
+    }
+    CHECK(frames == 0u);
+}
+static void batch_advance(void *context)
+{
+    batch_test_t *t = context;
+    switch (t->phase++) {
+    case 0: {
+        CHECK(t->count == 1u && t->rejected_length != 0u && t->writes[0].slice.length == 70u);
+        const uint8_t *preface = solaris_buffer_data(t->writes[0].slice.buffer);
+        CHECK(!memcmp(preface, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24u));
+        CHECK(preface[27] == NGHTTP2_SETTINGS && preface[60] == NGHTTP2_WINDOW_UPDATE);
+        t->callbacks.on_writable(t->context, &t->wire);
+        break;
+    }
+    case 1: {
+        CHECK(t->count == 2u && t->pending == 2u);
+        solaris_slice_t slice = t->writes[1].slice;
+        const uint8_t *p = solaris_buffer_data(slice.buffer);
+        CHECK(p[3] == NGHTTP2_SETTINGS && p[4] == NGHTTP2_FLAG_ACK);
+        p += 9u; slice.length -= 9u;
+        for (uint8_t id = 1u; id <= 5u; id += 2u) {
+            CHECK(slice.length >= 14u && p[3] == NGHTTP2_HEADERS && p[8] == id);
+            CHECK(p[4] == (NGHTTP2_FLAG_PRIORITY | NGHTTP2_FLAG_END_HEADERS));
+            CHECK(p[9] == 0x80u && p[10] == 0u && p[11] == 0u && p[12] == (id == 1u ? 0u : id - 2u) && p[13] == 146u);
+            size_t n = ((size_t)p[0] << 16 | (size_t)p[1] << 8 | p[2]) + 9u;
+            CHECK(n > 14u && n <= slice.length); p += n; slice.length -= n;
+        }
+        CHECK(slice.length == 0u);
+        batch_complete(t, 1u, SOLARIS_OK); batch_complete(t, 0u, SOLARIS_OK);
+        batch_send_small(t);
+        break;
+    }
+    case 2:
+        CHECK(t->count == 3u && t->pending == 1u && t->completed == 0u);
+        batch_data_frames(t, 2u, 2u);
+        CHECK(t->requests[0].received == 5u && t->requests[1].received == 5u);
+        batch_send(&t->requests[2], BATCH_BODY);
+        break;
+    case 3: {
+        if (t->cancel) {
+            CHECK(t->count == 5u && t->pending == 3u && t->completed == 0u);
+            solaris_http2_client_close(t->client, SOLARIS_ECANCELLED);
+            break;
+        }
+        CHECK(t->count == 6u && t->pending == 4u && t->completed == 0u);
+        batch_data_frames(t, 3u, 3u); batch_data_frames(t, 4u, 3u); batch_data_frames(t, 5u, 2u);
+        CHECK(t->requests[2].received == BATCH_BODY);
+        if (!t->fail_wire) {
+            const uint8_t reply[] = {
+                0, 0, 8, NGHTTP2_GOAWAY, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0,
+                0, 0, 1, NGHTTP2_HEADERS, 5, 0, 0, 0, 1, 0x88,
+                0, 0, 1, NGHTTP2_HEADERS, 5, 0, 0, 0, 3, 0x88,
+                0, 0, 1, NGHTTP2_HEADERS, 5, 0, 0, 0, 5, 0x88
+            };
+            batch_feed(t, reply, sizeof(reply));
+        }
+        batch_complete(t, 5u, t->fail_wire ? SOLARIS_EIO : SOLARIS_OK);
+        batch_complete(t, 4u, SOLARIS_OK); batch_complete(t, 3u, SOLARIS_OK);
+        CHECK(t->completed == 0u && t->closed == 0u);
+        batch_complete(t, 2u, SOLARIS_OK);
+        break;
+    }
+    default:
+        for (size_t i = 6u; i < t->count; ++i)
+            if (t->writes[i].done != NULL) batch_complete(t, i, SOLARIS_OK);
+        break;
+    }
+}
+static void batch_run(void *context, solaris_status_t status)
+{
+    batch_test_t *t = context;
+    CHECK(status == SOLARIS_OK);
+    solaris_http2_client_options_t options = {.carrier = {t, batch_carrier}, .profile = SOLARIS_HTTP2_CHROME_159,
+        .on_goaway = batch_goaway, .on_close = batch_client_closed, .context = t};
+    solaris_dialer_options_init(&options.dialer);
+    options.dialer.open_timeout_ms = 5000u; options.dialer.pending_byte_limit = BATCH_BODY;
+    CHECK(solaris_address_parse("127.0.0.1", 1u, &options.peer) == SOLARIS_OK);
+    CHECK(solaris_http2_client_open(t->owner, &options, &t->client) == SOLARIS_OK);
+    const solaris_http2_request_t request = {.headers = post, .header_count = sizeof(post) / sizeof(*post),
+        .flags = SOLARIS_HTTP2_REQUEST_BODY | SOLARIS_HTTP2_EARLY_OPEN};
+    for (size_t i = 0u; i < 3u; ++i) {
+        batch_request_t *r = &t->requests[i]; r->test = t; r->id = i;
+        CHECK(solaris_http2_request_open(t->client, NULL, &request, &batch_callbacks, r, &r->stream) == SOLARIS_OK);
+    }
+}
+static void batch_contract(int fail_wire, int cancel)
+{
+    batch_test_t t = {.fail_wire = fail_wire, .cancel = cancel};
+    t.advance = (solaris_deferred_t){.run = batch_advance, .context = &t};
+    t.open = (solaris_deferred_t){.run = batch_wire_opened, .context = &t};
+    t.close = (solaris_deferred_t){.run = batch_wire_closed, .context = &t};
+    CHECK(solaris_test_event_init(&t.done, 0u) == 0);
+    CHECK(solaris_budget_create(8u * 1024u * 1024u, NULL, &t.budget) == SOLARIS_OK);
+    const solaris_executor_options_t options = {.id = 1u, .queue_capacity = 32u, .resource_limit = 64u, .budget = t.budget};
+    CHECK(solaris_executor_create(&options, &t.owner) == SOLARIS_OK && solaris_executor_activate(t.owner, 1u) == SOLARIS_OK);
+    CHECK(solaris_executor_post(t.owner, batch_run, &t) == SOLARIS_OK);
+    solaris_test_event_wait(&t.done);
+    CHECK(solaris_executor_quiesce(t.owner) == SOLARIS_OK && solaris_executor_destroy(t.owner) == SOLARIS_OK);
+    CHECK(solaris_budget_used(t.budget) == 0u); solaris_budget_release(t.budget);
+    solaris_test_event_destroy(&t.done);
+}
 int main(int argc, char **argv)
 {
     CHECK(argc == 2 || argc == 3);
+    if (argc == 2 && !strcmp(argv[1], "batch")) {
+        batch_contract(0, 0); batch_contract(1, 0); batch_contract(0, 1);
+        return 0;
+    }
     unsigned long port = strtoul(argv[1], NULL, 10);
     CHECK(port > 0ul && port <= (unsigned long)UINT16_MAX);
     if (argc == 3 && !strcmp(argv[2], "keepalive")) {

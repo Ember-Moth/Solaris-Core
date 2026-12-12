@@ -79,7 +79,7 @@ static void padding(solaris_budget_t *budget)
     codec->destroy(state);
 }
 
-static void headers_and_preface(solaris_budget_t *budget)
+static void headers_and_preface(void)
 {
     uint8_t random[9] = {0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 31};
     solaris_crypto_source_t crypto = {random, random_bytes, NULL};
@@ -137,15 +137,16 @@ static void headers_and_preface(solaris_budget_t *budget)
     CHECK(nghttp2_submit_request2(client, NULL, fields_nv, headers.count, NULL, NULL) == 1);
     n = nghttp2_session_mem_send2(client, &wire);
     CHECK(n > 9);
-    solaris_buffer_t *priority = NULL;
-    CHECK(solaris_http2_chrome_priority(budget, wire, (size_t)n, 0u, &priority) == SOLARIS_OK);
-    const uint8_t *prioritized = solaris_buffer_data(priority);
+    uint8_t prioritized[16384u + 9u];
+    CHECK((size_t)n + 5u <= sizeof(prioritized));
+    CHECK(solaris_http2_chrome_priority(prioritized, wire, (size_t)n, 0u) == SOLARIS_OK);
     const uint8_t fields[] = {0x80, 0, 0, 0, 146};
-    CHECK(solaris_buffer_length(priority) == (size_t)n + 5u && prioritized[4] & NGHTTP2_FLAG_PRIORITY);
+    CHECK(((size_t)prioritized[0] << 16 | (size_t)prioritized[1] << 8 | prioritized[2]) == (size_t)n - 4u);
+    CHECK(prioritized[4] & NGHTTP2_FLAG_PRIORITY);
     CHECK(!memcmp(prioritized + 9u, fields, sizeof(fields)));
     nghttp2_hd_inflater *inflater = NULL;
     CHECK(nghttp2_hd_inflate_new(&inflater) == 0);
-    size_t length = solaris_buffer_length(priority) - 14u;
+    size_t length = (size_t)n - 9u;
     const uint8_t *data = prioritized + 14u;
     size_t index = 0u;
     for (;;) {
@@ -161,7 +162,7 @@ static void headers_and_preface(solaris_budget_t *budget)
     }
     CHECK(index == headers.count && length == 0u);
     nghttp2_hd_inflate_del(inflater);
-    solaris_buffer_release(priority); nghttp2_session_del(client);
+    nghttp2_session_del(client);
 }
 
 int main(void)
@@ -169,7 +170,7 @@ int main(void)
     solaris_budget_t *budget = NULL;
     CHECK(solaris_budget_create(4u * 1024u * 1024u, NULL, &budget) == SOLARIS_OK);
     padding(budget);
-    headers_and_preface(budget);
+    headers_and_preface();
     CHECK(solaris_budget_used(budget) == 0u);
     solaris_budget_release(budget);
     return 0;

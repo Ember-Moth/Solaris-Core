@@ -70,8 +70,7 @@ solaris_status_t solaris_http2_profile_headers(uint32_t profile, size_t block, c
     return SOLARIS_OK;
 }
 
-solaris_status_t solaris_http2_chrome_priority(solaris_budget_t *budget, const uint8_t *wire, size_t size,
-    uint32_t parent, solaris_buffer_t **out)
+solaris_status_t solaris_http2_chrome_priority(uint8_t *p, const uint8_t *wire, size_t size, uint32_t parent)
 {
     /* Pinned nghttp2 ignores pri_spec. Add legacy priority ahead of HPACK
      * bytes in the bounded HEADERS frame without altering its stream state. */
@@ -80,9 +79,6 @@ solaris_status_t solaris_http2_chrome_priority(solaris_budget_t *budget, const u
         (wire[4] & NGHTTP2_FLAG_END_HEADERS) == 0u ||
         ((size_t)wire[0] << 16 | (size_t)wire[1] << 8 | wire[2]) != size - 9u)
         return SOLARIS_EIO;
-    solaris_status_t rc = solaris_buffer_allocate(budget, size + 5u, out);
-    if (rc != SOLARIS_OK) return rc;
-    uint8_t *p = solaris_buffer_mutable_data(*out);
     memcpy(p, wire, 9u);
     size_t length = size - 4u;
     p[0] = (uint8_t)(length >> 16); p[1] = (uint8_t)(length >> 8); p[2] = (uint8_t)length;
@@ -93,6 +89,5 @@ solaris_status_t solaris_http2_chrome_priority(solaris_budget_t *budget, const u
      * priorities and Chromium-specific scheduling are not simulated. */
     p[13] = 146u;
     memcpy(p + 14u, wire + 9u, size - 9u);
-    (void)solaris_buffer_set_length(*out, size + 5u);
     return SOLARIS_OK;
 }

@@ -3,6 +3,8 @@ add_executable(solaris_http2_tests tests/contracts/transport/http2.c)
 solaris_configure_target(solaris_http2_tests)
 target_include_directories(solaris_http2_tests PRIVATE src tests "${PROJECT_BINARY_DIR}/generated")
 target_link_libraries(solaris_http2_tests PRIVATE solaris_test_core)
+add_test(NAME http2_client_batch_contract COMMAND solaris_http2_tests batch)
+set_tests_properties(http2_client_batch_contract PROPERTIES TIMEOUT 15 LABELS "http2;transport")
 add_test(NAME http2_client_h2c_contract COMMAND "${Python3_EXECUTABLE}"
     "${PROJECT_SOURCE_DIR}/tests/support/transport/http2.py" "$<TARGET_FILE:solaris_http2_tests>")
 set_tests_properties(http2_client_h2c_contract PROPERTIES TIMEOUT 30 LABELS "http2;transport")

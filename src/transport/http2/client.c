@@ -5,6 +5,9 @@
 
 #define H2_CODEC_LIMIT (2u * 1024u * 1024u)
 #define H2_RX_BLOCK 16384u
+#define H2_WIRE_FRAME (16384u + 9u)
+#define H2_WIRE_BATCH (64u * 1024u)
+#define H2_WIRE_REQUESTS 4u
 
 typedef struct h2_stream h2_stream_t;
 typedef struct h2_input {
@@ -17,7 +20,15 @@ typedef struct h2_write {
     size_t offset;
     solaris_io_done_fn done;
     void *context;
+    int encoded;
 } h2_write_t;
+typedef struct h2_batch {
+    solaris_http2_client_t *session;
+    solaris_buffer_t *buffer;
+    h2_stream_t *head, *tail;
+    solaris_status_t status;
+    int done;
+} h2_batch_t;
 struct solaris_http2_client {
     solaris_scope_t scope, *parent;
     solaris_http2_client_options_t options;
@@ -27,15 +38,16 @@ struct solaris_http2_client {
     solaris_stream_t *wire;
     nghttp2_session *h2;
     h2_stream_t *streams, *completion;
-    solaris_buffer_t *output;
-    size_t codec_bytes, active;
+    /* Accepted batches in wire order, followed by at most one staged batch. */
+    h2_batch_t batches[H2_WIRE_REQUESTS];
+    size_t wire_head, wire_count, codec_bytes, active;
     solaris_status_t status;
     int32_t last_stream_id;
     uint32_t goaway_error;
-    int accepted, connected, closing, writing, draining, report_goaway, ping;
+    int accepted, connected, closing, write_error, draining, report_goaway, ping;
 };
 struct h2_stream {
-    h2_stream_t *next;
+    h2_stream_t *next, *completion_next;
     solaris_http2_client_t *session;
     solaris_scope_t scope, *parent;
     solaris_deadline_t *deadline;
@@ -264,7 +276,7 @@ static nghttp2_ssize provide_data(nghttp2_session *h2, int32_t id, uint8_t *data
     solaris_http2_client_t *s = context;
     h2_stream_t *c = find_stream(s, id);
     if (c == NULL || c->closing) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
-    if (c->write.done == NULL) { c->deferred = 1; return NGHTTP2_ERR_DEFERRED; }
+    if (c->write.done == NULL || c->write.encoded) { c->deferred = 1; return NGHTTP2_ERR_DEFERRED; }
     size_t n = c->write.slice.length - c->write.offset;
     if (s->options.profile == SOLARIS_HTTP2_CHROME_159 && n > SOLARIS_HTTP2_CHROME_DATA) n = SOLARIS_HTTP2_CHROME_DATA;
     if (n > capacity) n = capacity;
@@ -273,6 +285,7 @@ static nghttp2_ssize provide_data(nghttp2_session *h2, int32_t id, uint8_t *data
     if (c->write.offset == c->write.slice.length) {
         if (c->write.slice.buffer == NULL) *flags |= NGHTTP2_DATA_FLAG_EOF;
         assert(s->completion == NULL);
+        c->write.encoded = 1;
         solaris_scope_retain(&c->scope); s->completion = c;
     }
     return (nghttp2_ssize)n;
@@ -314,7 +327,7 @@ static solaris_status_t codec_init(solaris_http2_client_t *s)
         if ((size_t)n > sizeof(preface) - used) return SOLARIS_EIO;
         memcpy(preface + used, wire, (size_t)n); used += (size_t)n;
     }
-    return solaris_buffer_copy(solaris_executor_budget(s->scope.owner), preface, used, &s->output);
+    return solaris_buffer_copy(solaris_executor_budget(s->scope.owner), preface, used, &s->batches[0].buffer);
 }
 
 static void settle_write(h2_stream_t *c, solaris_status_t status)
@@ -332,36 +345,44 @@ static void settle_write(h2_stream_t *c, solaris_status_t status)
         c->writable = 0; c->callbacks.on_writable(c->context, &c->stream);
     }
 }
-static void settle_output(solaris_http2_client_t *s, solaris_status_t status)
+static h2_batch_t *next_batch(solaris_http2_client_t *s)
+{ return &s->batches[(s->wire_head + s->wire_count) % H2_WIRE_REQUESTS]; }
+
+static void settle_batch(h2_stream_t *c)
 {
-    h2_stream_t *c = s->completion;
-    s->completion = NULL;
-    if (c == NULL) return;
-    if (!c->closing && c->write.done != NULL) settle_write(c, status);
-    solaris_scope_release(&c->scope);
+    while (c != NULL) {
+        h2_stream_t *next = c->completion_next;
+        c->completion_next = NULL;
+        if (!c->closing && c->write.done != NULL) settle_write(c, SOLARIS_OK);
+        solaris_scope_release(&c->scope);
+        c = next;
+    }
 }
 static void written(void *context, solaris_status_t status)
 {
-    solaris_http2_client_t *s = context;
-    s->writing = 0;
-    if (status != SOLARIS_OK) fail(s, status);
-    settle_output(s, status);
+    h2_batch_t *batch = context;
+    solaris_http2_client_t *s = batch->session;
+    batch->status = status; batch->done = 1;
+    if (status != SOLARIS_OK) s->write_error = 1;
+    /* A carrier need not call done in wire order. Keep the successful prefix
+     * and don't announce a later batch until all earlier batches resolve. */
+    while (s->wire_count != 0u && s->batches[s->wire_head].done) {
+        batch = &s->batches[s->wire_head];
+        h2_stream_t *head = batch->head;
+        solaris_status_t result = batch->status;
+        *batch = (h2_batch_t){0};
+        s->wire_head = (s->wire_head + 1u) % H2_WIRE_REQUESTS;
+        --s->wire_count;
+        if (result != SOLARIS_OK) fail(s, result);
+        settle_batch(head);
+    }
     if (!s->closing) schedule(s);
     solaris_scope_release(&s->scope);
 }
-static solaris_status_t next_output(solaris_http2_client_t *s)
+static solaris_status_t append_frame(solaris_http2_client_t *s, uint8_t *out, const uint8_t *data, size_t *size)
 {
-    const uint8_t *data = NULL;
-    nghttp2_ssize size = nghttp2_session_mem_send2(s->h2, &data);
-    if (size < 0) return h2_error((int)size);
-    if (size == 0) {
-        if (s->completion != NULL || (!s->draining && !nghttp2_session_want_read(s->h2) && !nghttp2_session_want_write(s->h2)))
-            return SOLARIS_EIO;
-        return SOLARIS_OK;
-    }
-    solaris_budget_t *budget = solaris_executor_budget(s->scope.owner);
-    if ((size_t)size >= 9u && data[3] == NGHTTP2_HEADERS &&
-        ((size_t)data[0] << 16 | (size_t)data[1] << 8 | data[2]) == (size_t)size - 9u) {
+    if (*size >= 9u && data[3] == NGHTTP2_HEADERS &&
+        ((size_t)data[0] << 16 | (size_t)data[1] << 8 | data[2]) == *size - 9u) {
         int32_t id = (int32_t)((uint32_t)(data[5] & 0x7fu) << 24 | (uint32_t)data[6] << 16 | (uint32_t)data[7] << 8 | data[8]);
         h2_stream_t *c = find_stream(s, id);
         if (c == NULL || c->closing || c->headers_sent) return SOLARIS_EIO;
@@ -370,25 +391,70 @@ static solaris_status_t next_output(solaris_http2_client_t *s)
             int32_t parent = 0;
             for (h2_stream_t *other = s->streams; other != NULL; other = other->next)
                 if (other->headers_sent && !other->h2_closed && !other->closing && other->id < id && other->id > parent) parent = other->id;
-            return solaris_http2_chrome_priority(budget, data, (size_t)size, (uint32_t)parent, &s->output);
+            solaris_status_t rc = solaris_http2_chrome_priority(out, data, *size, (uint32_t)parent);
+            *size += 5u;
+            return rc;
         }
     }
-    return solaris_buffer_copy(budget, data, (size_t)size, &s->output);
+    memcpy(out, data, *size);
+    return SOLARIS_OK;
+}
+static solaris_status_t stage_batch(solaris_http2_client_t *s, h2_batch_t *batch, int *exhausted)
+{
+    size_t used = 0u;
+    uint8_t *out = NULL;
+    /* Pinned nghttp2 emits at most 16 KiB of DATA per call; HEADERS (with
+     * priority) also fits. Leave room for one whole frame before advancing
+     * nghttp2, whose returned bytes must be copied before the next call. */
+    while (H2_WIRE_BATCH - used >= H2_WIRE_FRAME) {
+        const uint8_t *data = NULL;
+        nghttp2_ssize n = nghttp2_session_mem_send2(s->h2, &data);
+        if (n < 0) return h2_error((int)n);
+        if (n == 0) {
+            if (s->completion != NULL || (used == 0u && s->wire_count == 0u && !s->draining &&
+                !nghttp2_session_want_read(s->h2) && !nghttp2_session_want_write(s->h2))) return SOLARIS_EIO;
+            *exhausted = 1;
+            break;
+        }
+        if ((size_t)n > H2_WIRE_FRAME) return SOLARIS_EIO;
+        if (out == NULL) {
+            solaris_status_t rc = solaris_buffer_allocate(solaris_executor_budget(s->scope.owner), H2_WIRE_BATCH, &batch->buffer);
+            if (rc != SOLARIS_OK) return rc;
+            out = solaris_buffer_mutable_data(batch->buffer);
+        }
+        size_t size = (size_t)n;
+        solaris_status_t rc = append_frame(s, out + used, data, &size);
+        if (rc != SOLARIS_OK) return rc;
+        used += size;
+        if (s->completion != NULL) {
+            if (batch->tail != NULL) batch->tail->completion_next = s->completion; else batch->head = s->completion;
+            batch->tail = s->completion; s->completion = NULL;
+        }
+    }
+    if (batch->buffer != NULL) {
+        (void)solaris_buffer_set_length(batch->buffer, used);
+        solaris_buffer_publish(batch->buffer);
+    }
+    return SOLARIS_OK;
 }
 static void flush(solaris_http2_client_t *s)
 {
-    if (s->closing || !s->connected || s->writing) return;
-    solaris_status_t rc = s->output == NULL ? next_output(s) : SOLARIS_OK;
-    if (rc == SOLARIS_OK && s->output != NULL) {
-        solaris_slice_t slice = {s->output, 0u, solaris_buffer_length(s->output)};
-        rc = solaris_stream_write(s->wire, &slice, written, s);
-        if (rc == SOLARIS_EAGAIN) return;
+    while (!s->closing && s->connected && !s->write_error && s->wire_count < H2_WIRE_REQUESTS) {
+        h2_batch_t *batch = next_batch(s);
+        int exhausted = 0;
+        solaris_status_t rc = batch->buffer == NULL ? stage_batch(s, batch, &exhausted) : SOLARIS_OK;
+        if (rc == SOLARIS_OK && batch->buffer == NULL) return;
         if (rc == SOLARIS_OK) {
-            s->writing = 1; solaris_scope_retain(&s->scope);
-            solaris_buffer_release(s->output); s->output = NULL;
+            solaris_slice_t slice = {batch->buffer, 0u, solaris_buffer_length(batch->buffer)};
+            rc = solaris_stream_write(s->wire, &slice, written, batch);
+            if (rc == SOLARIS_EAGAIN) return; /* Retry the same bytes and completions. */
         }
+        if (rc != SOLARIS_OK) { fail(s, rc); return; }
+        batch->session = s;
+        ++s->wire_count; solaris_scope_retain(&s->scope);
+        solaris_buffer_release(batch->buffer); batch->buffer = NULL;
+        if (exhausted) return;
     }
-    if (rc != SOLARIS_OK) fail(s, rc);
 }
 static void consume_input(h2_stream_t *c, int deliver)
 {
@@ -638,14 +704,18 @@ static void cancelled(void *context)
     if (s->keepalive != NULL) solaris_deadline_cancel(s->keepalive);
     if (s->wire != NULL) (void)solaris_stream_close(s->wire);
     for (h2_stream_t *c = s->streams; c != NULL; c = c->next) child_close(c, status);
-    solaris_buffer_release(s->output); s->output = NULL;
-    if (!s->writing) settle_output(s, status);
+    if (s->wire_count < H2_WIRE_REQUESTS) {
+        h2_batch_t *batch = next_batch(s);
+        solaris_buffer_release(batch->buffer); batch->buffer = NULL;
+        settle_batch(batch->head); batch->head = batch->tail = NULL;
+    }
+    if (s->completion != NULL) { solaris_scope_release(&s->completion->scope); s->completion = NULL; }
     if (s->accepted && s->options.on_closing != NULL) s->options.on_closing(s->options.context, s->status);
 }
 static void destroyed(void *context)
 {
     solaris_http2_client_t *s = context;
-    assert(s->streams == NULL && s->wire == NULL && s->completion == NULL && s->active == 0u);
+    assert(s->streams == NULL && s->wire == NULL && s->completion == NULL && s->active == 0u && s->wire_count == 0u);
     nghttp2_session_del(s->h2);
     if (s->accepted && s->options.on_close != NULL) s->options.on_close(s->options.context);
     if (s->parent != NULL) solaris_scope_release(s->parent);
@@ -679,7 +749,7 @@ solaris_status_t solaris_http2_client_open(solaris_executor_t *owner, const sola
     if (rc != SOLARIS_OK) { fail(s, rc); return rc; }
     solaris_dialer_options_t dialer = options->dialer;
     dialer.parent_scope = &s->scope; dialer.read_chunk_size = H2_RX_BLOCK;
-    dialer.pending_byte_limit = 32768u; dialer.pending_request_limit = 1u;
+    dialer.pending_byte_limit = H2_WIRE_REQUESTS * H2_WIRE_BATCH; dialer.pending_request_limit = H2_WIRE_REQUESTS;
     rc = solaris_carrier_open(&options->carrier, owner, &dialer, &options->peer, &wire_callbacks, s, &s->wire);
     if (rc != SOLARIS_OK) { fail(s, rc); return rc; }
     solaris_scope_retain(&s->scope);

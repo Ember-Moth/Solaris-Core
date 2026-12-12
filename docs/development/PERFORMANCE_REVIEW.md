@@ -293,7 +293,35 @@ macOS arm64，RelWithDebInfo `aa9e2bb`，1 worker，每格 5 次，64 KiB 往返
 
 - stream-up / stream-one 的吞吐为对照的 69–90%（1–8 流）与 66–70%（64 流），每 MiB 宿主 CPU 多 35–84%；p50 不高于对照的 1.1 倍，引擎峰值与 RSS 持平。
 - packet-up 每轮约 31.5 ms：缺省 `scMinPostsIntervalMs=30`（与 Xray 一致）使每次往返都等到下一次 POST 的间隔，吞吐约为流数 × 64 KiB / 30 ms，不是丢包或排队。单向大块上传的上限约为每流 1,000,000 B / 30 ms，本工具未测。
-- 额外 CPU 未采样分摊。HTTP/2 client 当前每次复制一段 nghttp2 输出、同时只有一笔写在途，尚未做第 5 节的同轮提交。
+- 该基线未采样分摊额外 CPU。当时 HTTP/2 client 每次只复制一段 nghttp2 输出、同时只有一笔写在途，尚未做第 5 节的同轮提交。
+
+#### 共享 HTTP/2 client 同轮提交 A/B
+
+Naive 和 XHTTP 共用的 client 将当前可发的完整帧直接复制到同一 buffer，再提交 carrier；不加定时器，也不等流量凑批。单批上限 64 KiB（给下一完整帧留空间，容纳 3 个满 DATA 帧或更多小帧），4 个槽位合计至多 256 KiB，包括 `EAGAIN` 时保留的待提交批次。这与 TLS 的 8 × 32 KiB wire 预算同量级，且允许首批未完成时继续提交。每个 Chrome HEADERS 都直接在批次内按原规则写优先级字段；preface 独立成批、先提交。请求体在最后一个 DATA 所属批次完成后按提交顺序回调；已收到完整响应的 `RST_STREAM(NO_ERROR)` 仍走原有提前结束路径。
+
+A=`59cd2fc`，B=本改动。macOS arm64（Apple M5）和同机 Linux arm64 Lima VM（6 vCPU），RelWithDebInfo，Xray 固定为 26.10.31。各格 1 worker、1/8/64 流、5 对 AB/BA；每次测量持宿主 `/tmp/solaris-bench.lock`。用本节上方命令，把 `$H` 换成 A 的宿主程序，加 `--compare-host "$H_B"`；macOS 再加 `--counts` 单独跑一轮，只取分配计数。以下用每对 B/A 相对变化的中位数（%），CPU 和分配按单向应用 MiB 归一；Linux 未测分配。
+
+| 负载 / 流数 | Linux 吞吐 | Linux CPU | macOS 吞吐 | macOS CPU | macOS 分配 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| raw TLS / 1 | −8.2 | +3.4 | +6.6 | −0.7 | −0.1 |
+| raw TLS / 8 | +6.0 | −8.1 | +5.8 | −2.0 | 0.0 |
+| raw TLS / 64 | +1.0 | −1.5 | +0.4 | −0.9 | 0.0 |
+| stream-up / 1 | −2.5 | +2.0 | +0.3 | +0.6 | 0.0 |
+| stream-up / 8 | +18.8 | −14.1 | +11.0 | −7.7 | −4.0 |
+| stream-up / 64 | +10.7 | −11.2 | −12.5 | −5.0 | −14.5 |
+| stream-one / 1 | +13.5 | −14.0 | −2.5 | +3.1 | −0.5 |
+| stream-one / 8 | +1.7 | −2.6 | +15.7 | −9.5 | −3.0 |
+| stream-one / 64 | +28.1 | −23.3 | −5.2 | −5.9 | −16.1 |
+| packet-up / 1 | −0.5 | −6.3 | +0.0 | +6.6 | −1.0 |
+| packet-up / 8 | −0.7 | −15.1 | −0.1 | +7.5 | −14.5 |
+| packet-up / 64 | −1.5 | −22.8 | −0.8 | −19.8 | −18.3 |
+
+- 收益集中在并发：stream-up / stream-one 的 8/64 流 CPU 在两平台均下降，64 流的 macOS 分配减少 14.5% / 16.1%。packet-up 吞吐仍由 POST 间隔限制。raw TLS 不走 HTTP/2；保留对照的波动（例如 Linux 单流吞吐 −8.2%，各对 −20.6% 至 +12.5%），不把它算作 HTTP/2 的变化。
+- 独立 `--scale 8` 的 5 对复测不替换原表。macOS stream-up / stream-one 的 64 流吞吐由原表的 −12.5% / −5.2% 变为 +9.1% / +24.5%，CPU 为 −10.1% / −9.8%，未复现高并发吞吐下降。macOS stream-one 单流长轮吞吐 −17.6%（五对 −27.1% 至 −6.2%），但同口径纯 A/A 为 −16.6%（−28.4% 至 +6.3%），未辨识出超出对照噪声的退化。单流 CPU 收益不稳定：macOS stream-up / stream-one 长轮 −3.2% / +1.5%，Linux −1.5% / +3.6%。
+- 上限探测采用同样的配对口径（`--scale 4`、5 对，以四槽 64 KiB 为对照）。缩为两槽时，macOS 64 流两种 stream 模式吞吐 +5.9% / +9.5%，但 Linux 8 流 stream-one 吞吐 −9.3%、CPU +10.0%；macOS 保持四槽、批次缩为两帧（32 KiB + 18 B）时，64 流 stream-up 吞吐 −10.7%。保留四槽 64 KiB，未根据单一平台、单一格的增益收紧上限。另试轮尾 flush（macOS，`--scale 2`），stream-one 单流 CPU +9.4%，不采用额外调度。
+
+macOS Debug 158/158、ASan 相关协议 42/42。`xhttp_wire_contract` 复测有过对端 POST 读完时刻的间隔断言波动，单测重跑通过；基线复测也出现过对端 POST 读完顺序反转。Linux Debug 155 通过、TProxy 特权合约跳过；仅 `proxy_inbound_contract`（curl 不信任自签名证书）和 `socks5_interop_contract`（无 IPv6 `localhost`）为已知环境失败。
+
 ## TUN 真实链路测量
 
 **状态：真实 TUN 基线 160/160、独立原型 A/B + 采样/丢包 602/602 次成功；合并实现的真实 TUN A/B 201/201 次成功，全部验收门槛通过（见本节末尾）。** Linux aarch64 Lima VM（6 vCPU，Ubuntu、7.3.0-9、GCC 15.3），RelWithDebInfo，veth MTU 固定 1500。VM/宿主同时有其它构建和基准，范围反映共享环境波动。上面的 SDK 合成 peer 数字不是本节基线。
