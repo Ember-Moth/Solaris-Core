@@ -105,7 +105,7 @@ static void configurations(environment_t *env)
     solaris_test_view_text(&view, "username", "solaris"); solaris_test_view_text(&view, "password", "password");
     solaris_module_config_t *config; solaris_error_t error;
     CHECK(solaris_registry_compile(registry, "socks5", &view.view, NULL, &config, NULL) == SOLARIS_OK);
-    CHECK(solaris_module_config_requirements(config) == 0u); solaris_module_config_release(config);
+    CHECK(solaris_module_config_requirements(config) == SOLARIS_MODULE_REQUIRES_DATAGRAM); solaris_module_config_release(config);
     view.view.value.map.count = 3u; CHECK(solaris_registry_compile(registry, "socks5", &view.view, NULL, &config, &error) == SOLARIS_EINVAL && config == NULL);
     CHECK(strstr(error.message, "password at 1:1") != NULL);
     view.view.value.map.count = 2u; CHECK(solaris_registry_compile(registry, "socks5", &view.view, NULL, &config, NULL) == SOLARIS_OK); solaris_module_config_release(config);

@@ -1,4 +1,5 @@
 #include "runtime/config/manager_internal.h"
+#include "contracts/config/chain.h"
 #include "contracts/dns/module.h"
 #include <string.h>
 
@@ -127,6 +128,31 @@ uint64_t solaris_config_resolve_target(solaris_config_owner_t *owner, const sola
     }
     return 0;
 }
+typedef struct hop_resolution {
+    solaris_config_owner_t *owner;
+    const solaris_control_view_t *control;
+} hop_resolution_t;
+static uint64_t resolve_hop(void *context, uint64_t target, const solaris_flow_metadata_t *flow)
+{
+    hop_resolution_t *resolution = context;
+    return solaris_config_resolve_target(resolution->owner, resolution->control, target, flow);
+}
+solaris_status_t solaris_config_owner_acquire(solaris_config_owner_t *owner, const solaris_control_view_t *control,
+                                              uint64_t target, const solaris_flow_metadata_t *flow,
+                                              solaris_dial_plan_t *plan, uint32_t *capabilities, uint64_t *leaf)
+{
+    target = solaris_config_resolve_target(owner, control, target, flow);
+    if (leaf)
+        *leaf = target;
+    if (!target) {
+        memset(plan, 0, sizeof(*plan));
+        *capabilities = 0;
+        return SOLARIS_EINVAL;
+    }
+    hop_resolution_t resolution = {owner, control};
+    solaris_chain_resolver_t resolver = {resolve_hop, &resolution, flow ? &flow->source : NULL};
+    return solaris_config_worker_acquire(owner->worker, target, control->revision, &resolver, plan, capabilities);
+}
 solaris_status_t solaris_config_admission_acquire_plan(solaris_config_admission_t *admission, solaris_executor_t *owner,
                                                        uint64_t target, const solaris_flow_metadata_t *flow,
                                                        solaris_dial_plan_t *plan,
@@ -144,10 +170,8 @@ solaris_status_t solaris_config_admission_acquire_plan(solaris_config_admission_
     uint32_t index = solaris_executor_id(owner);
     if (index >= bundle->owner_count || bundle->owners[index].owner != owner || !bundle->owners[index].worker)
         return SOLARIS_ECLOSED;
-    solaris_config_owner_t *worker = &bundle->owners[index];
-    target = solaris_config_resolve_target(worker, admission->control, target, flow);
-    return target ? solaris_config_worker_acquire(worker->worker, target, admission->control->revision, plan, capabilities)
-                  : SOLARIS_EINVAL;
+    return solaris_config_owner_acquire(&bundle->owners[index], admission->control, target, flow, plan, capabilities,
+                                        NULL);
 }
 static solaris_status_t acquire_plan(void *context, solaris_executor_t *owner, uint64_t target,
                                      const solaris_flow_metadata_t *flow, solaris_dial_plan_t *plan,

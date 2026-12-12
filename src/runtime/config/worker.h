@@ -26,12 +26,16 @@ typedef struct solaris_config_worker_options {
 solaris_status_t solaris_config_worker_create(const solaris_config_worker_options_t *options,
                                               solaris_config_worker_t **out, solaris_error_t *error);
 /* Owner-only leaf acquisition. Group/mode resolution belongs to the caller's
- * immutable control view. Output owns a module lease AND the coordinator's
- * bundle lease, released in that order. UDP-disabled wrappers reject actual
- * datagram opens as well as removing the datagram capability bits. */
+ * immutable control view, and so does the selection of a chained node's
+ * underlying groups (resolver; NULL resolves node hops only). Output owns a
+ * module lease AND the coordinator's bundle lease, released in that order.
+ * UDP-disabled wrappers reject actual datagram opens as well as removing the
+ * datagram capability bits. */
+struct solaris_chain_resolver;
 solaris_status_t solaris_config_worker_acquire(solaris_config_worker_t *worker, uint64_t node_id,
-                                               uint64_t selection_revision, solaris_dial_plan_t *out,
-                                               uint32_t *capabilities);
+                                               uint64_t selection_revision,
+                                               const struct solaris_chain_resolver *resolver,
+                                               solaris_dial_plan_t *out, uint32_t *capabilities);
 /* Owner-only asynchronous drain. For normal reload the coordinator calls this
  * only after all generation use leases are gone; engine stop may force it.
  * The pointer expires when on_close returns. */

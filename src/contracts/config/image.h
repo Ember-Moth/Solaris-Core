@@ -22,6 +22,12 @@ typedef struct solaris_config_node {
      * takes an address positional; NULL for local modules. Owned by the image
      * and used only by protocol-neutral checks such as DNS dependency cycles. */
     const char *server;
+    /* The node or group this node dials its server through (proxy_chain
+     * module, `underlying-proxy`); zero dials physically. */
+    uint64_t underlying_id;
+    /* Dialing this node needs a proxy-server name lookup: its own server name
+     * when it dials physically, otherwise that of its underlying hops. */
+    int server_lookup;
     uint32_t line, column;
 } solaris_config_node_t;
 typedef struct solaris_config_group {
@@ -52,6 +58,9 @@ const size_t *solaris_config_group_order(const solaris_config_t *config); /* Chi
 const solaris_route_table_t *solaris_config_route_table(const solaris_config_t *config);
 const solaris_config_listener_t *solaris_config_listeners(const solaris_config_t *config, size_t *count);
 uint64_t solaris_config_direct_target(const solaris_config_t *config);
+/* Outbound instance layout of a configuration with chained nodes; NULL when
+ * no node names an underlying proxy (one instance per node). */
+const struct solaris_config_chain *solaris_config_chain(const solaris_config_t *config);
 uint64_t solaris_config_global_target(const solaris_config_t *config);
 const char *solaris_config_base_directory(const solaris_config_t *config);
 const char *solaris_config_source_name(const solaris_config_t *config);

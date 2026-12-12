@@ -42,6 +42,8 @@ static void connection(const solaris_connection_record_t *source,
   COPY(inbound_id);
   COPY(rule_index);
   COPY(node_id);
+  COPY(hop_count);
+  memcpy(out->hop_ids, source->hop_ids, sizeof(out->hop_ids));
   COPY(worker_id);
   COPY(kind);
   COPY(purpose);

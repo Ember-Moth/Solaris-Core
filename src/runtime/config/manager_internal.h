@@ -243,6 +243,12 @@ solaris_status_t solaris_config_control_replace(solaris_config_bundle_t *bundle,
 /* Admission capture and routing (route.c) */
 uint64_t solaris_config_resolve_target(solaris_config_owner_t *owner, const solaris_control_view_t *control,
                                        uint64_t target, const solaris_flow_metadata_t *flow);
+/* Owner-only: resolves target (node or group) with control, then acquires the
+ * leaf's plan, choosing a chained leaf's underlying hops with the same view.
+ * leaf, when given, receives the resolved node id (zero on failure). */
+solaris_status_t solaris_config_owner_acquire(solaris_config_owner_t *owner, const solaris_control_view_t *control,
+                                              uint64_t target, const solaris_flow_metadata_t *flow,
+                                              solaris_dial_plan_t *plan, uint32_t *capabilities, uint64_t *leaf);
 void solaris_config_admission_retain_hook(void *context);
 void solaris_config_admission_release_hook(void *context);
 solaris_status_t solaris_config_capture_current(solaris_config_manager_t *manager, uint64_t expected,

@@ -211,6 +211,15 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         target_link_libraries(solaris_config_modules_tests PRIVATE solaris_test_core)
         add_test(NAME config_modules_contract COMMAND solaris_config_modules_tests)
         set_tests_properties(config_modules_contract PROPERTIES TIMEOUT 30)
+        if(UNIX AND "proxy_chain" IN_LIST solaris_enabled_modules AND SOLARIS_ENABLE_SOCKS5 AND
+           "group_select" IN_LIST solaris_enabled_modules)
+            add_executable(solaris_chain_runtime_tests tests/contracts/runtime/chain.c)
+            solaris_configure_target(solaris_chain_runtime_tests)
+            target_include_directories(solaris_chain_runtime_tests PRIVATE src tests "${PROJECT_BINARY_DIR}/generated")
+            target_link_libraries(solaris_chain_runtime_tests PRIVATE solaris_test_core)
+            add_test(NAME chain_runtime_contract COMMAND solaris_chain_runtime_tests)
+            set_tests_properties(chain_runtime_contract PROPERTIES TIMEOUT 30 LABELS "M6-02")
+        endif()
     endif()
     set(m3_cases stream_bridge socket_preparation socket_policy_io tcp_batch tcp_close_cause)
     if("dns_service" IN_LIST solaris_enabled_modules)
@@ -388,6 +397,13 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
                 "${PROJECT_SOURCE_DIR}/tests/support/config/valid.conf")
             set_tests_properties(config_compile_contract PROPERTIES TIMEOUT 30)
         endif()
+        # Built with and without proxy_chain: the pruned build checks the refusal.
+        add_executable(solaris_config_chain_tests tests/contracts/config/chain.c)
+        solaris_configure_target(solaris_config_chain_tests)
+        target_include_directories(solaris_config_chain_tests PRIVATE src tests "${PROJECT_BINARY_DIR}/generated")
+        target_link_libraries(solaris_config_chain_tests PRIVATE solaris_test_core)
+        add_test(NAME config_chain_contract COMMAND solaris_config_chain_tests)
+        set_tests_properties(config_chain_contract PROPERTIES TIMEOUT 30 LABELS "M6-02")
         if("rule_domain" IN_LIST solaris_enabled_modules AND "rule_cidr" IN_LIST solaris_enabled_modules AND
            "rule_port" IN_LIST solaris_enabled_modules AND "rule_network" IN_LIST solaris_enabled_modules)
             add_executable(solaris_config_dump_tests tests/contracts/config/dump.c)
@@ -1320,6 +1336,24 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
             --peer "${solaris_peer}" --version "${solaris_peer_version}" --control "${solaris_vless_control}"
             --encryption-control "${solaris_encryption_control}")
         set_tests_properties(runtime_advanced_contract PROPERTIES TIMEOUT 300)
+    endif()
+    # Proxy chains end to end: pinned sing-box hops and exits, a pinned Xray
+    # VLESS exit, and the SDK driver with a counting host socket policy.
+    if("proxy_chain" IN_LIST solaris_enabled_modules AND TARGET solaris_runtime_proxy_tests AND
+       DEFINED solaris_xray_peer AND DEFINED solaris_peer AND "proxy_inbound" IN_LIST solaris_enabled_modules AND
+       SOLARIS_ENABLE_SOCKS5 AND "shadowsocks" IN_LIST solaris_enabled_modules AND
+       "trojan" IN_LIST solaris_enabled_modules AND "vless" IN_LIST solaris_enabled_modules AND
+       "anytls" IN_LIST solaris_enabled_modules AND
+       "group_select" IN_LIST solaris_enabled_modules AND "group_url_test" IN_LIST solaris_enabled_modules AND
+       "probe" IN_LIST solaris_enabled_modules)
+        add_executable(solaris_runtime_chain_tests tests/sdk/runtime_chain.c)
+        solaris_configure_target(solaris_runtime_chain_tests)
+        target_link_libraries(solaris_runtime_chain_tests PRIVATE Solaris::core)
+        add_test(NAME runtime_chain_contract COMMAND "${Python3_EXECUTABLE}"
+            "${PROJECT_SOURCE_DIR}/tests/support/config/runtime_chain.py" --client "$<TARGET_FILE:solaris_runtime_chain_tests>"
+            --peer "${solaris_peer}" --peer-version "${solaris_peer_version}"
+            --xray "${solaris_xray_peer}" --xray-version "${solaris_xray_version}")
+        set_tests_properties(runtime_chain_contract PROPERTIES TIMEOUT 300 LABELS "interop;M6-02")
     endif()
     if("tls" IN_LIST solaris_enabled_modules AND "http_probe" IN_LIST solaris_enabled_modules AND
        solaris_outbound_count GREATER 0)

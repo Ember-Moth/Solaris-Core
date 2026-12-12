@@ -609,6 +609,9 @@ solaris_status_t solaris_tracker_attach_plan(solaris_tracked_flow_t *flow, solar
     flow->source = *source;
     uv_mutex_lock(&flow->mutex);
     flow->info.node_id = source->node_id;
+    flow->info.hop_count = source->hop_count <= SOLARIS_CONNECTION_HOP_LIMIT ? source->hop_count : 0u;
+    if (flow->info.hop_count)
+        memcpy(flow->info.hop_ids, source->hop_ids, flow->info.hop_count * sizeof(*flow->info.hop_ids));
     flow->info.selection_revision = source->selection_revision;
     flow->info.config_revision = route->metadata.config_revision;
     flow->info.inbound_id = route->metadata.inbound_id;
@@ -629,6 +632,8 @@ solaris_status_t solaris_tracker_attach_plan(solaris_tracked_flow_t *flow, solar
                                  .release = release_plan,
                                  .node_id = source->node_id,
                                  .selection_revision = source->selection_revision,
+                                 .hop_ids = flow->source.hop_ids,
+                                 .hop_count = flow->source.hop_count,
                                  .flags = source->flags | SOLARIS_PLAN_OBSERVED};
     memset(source, 0, sizeof(*source));
     return SOLARIS_OK;

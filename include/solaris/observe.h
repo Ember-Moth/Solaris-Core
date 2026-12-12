@@ -25,6 +25,8 @@ enum {
     SOLARIS_CONNECTION_CLOSING = 2,
     SOLARIS_CONNECTION_CLOSED = 3
 };
+/* Most underlying hops a chained node can dial through (8 nodes in all). */
+enum { SOLARIS_CONNECTION_HOP_LIMIT = 7 };
 enum {
     SOLARIS_DOMAIN_NONE = 0,
     SOLARIS_DOMAIN_EXPLICIT = 1,
@@ -46,6 +48,11 @@ typedef struct solaris_connection_info {
     uint64_t inbound_id;
     uint64_t rule_index;
     uint64_t node_id;
+    /* Proxy chain of node_id when it names an underlying proxy: the node of
+     * each hop as selected for this flow, first dialed (the only physical
+     * socket) first; groups are already resolved. Zero hops: not chained. */
+    uint64_t hop_ids[SOLARIS_CONNECTION_HOP_LIMIT];
+    uint32_t hop_count;
     uint32_t worker_id;
     uint32_t kind;
     uint32_t purpose;

@@ -118,6 +118,8 @@ typedef struct solaris_config_node_info {
      * solaris_build_get_module with SOLARIS_MODULE_OUTBOUND. */
     char type[32];
     uint32_t udp_enabled;
+    /* The node or group named by `underlying-proxy`; zero: dials physically. */
+    uint64_t underlying_id;
 } solaris_config_node_info_t;
 
 /* A compiled or prepared listener is INACTIVE. An active one is ACTIVE until

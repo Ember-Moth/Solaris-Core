@@ -39,6 +39,7 @@ struct solaris_config {
     solaris_route_table_t *route_table;
     solaris_config_listener_t *listeners;
     solaris_config_dns_t *dns;
+    struct solaris_config_chain *chain; /* image arena; NULL without chained nodes */
     uint64_t direct_target, global_target;
     const char *base_directory, *source_name;
 };
@@ -54,6 +55,7 @@ typedef struct cfg_context {
     solaris_registry_t *registry;
     solaris_config_t *image;
     solaris_diagnostics_t *diagnostics;
+    void *chain; /* proxy_chain module scratch (AST arena) */
     solaris_status_t status;
     uint32_t nodes, entries;
     unsigned errors;
@@ -82,6 +84,15 @@ typedef struct solaris_dns_config_module {
     void (*release)(solaris_config_dns_t *dns);
 } solaris_dns_config_module_t;
 extern const solaris_dns_config_module_t *const solaris_dns_config_module;
+/* Proxy chaining (proxy_chain module; NULL when pruned). reference runs from
+ * node compile for a [Proxy] record that compiled and names an underlying
+ * proxy (value) at record index `record`; compile runs once after groups and
+ * before rules and DNS, resolving, validating and laying out every chain. */
+typedef struct solaris_chain_config {
+    void (*reference)(cfg_context_t *c, size_t node, size_t record, cfg_node_t *value, cfg_node_t *port);
+    void (*compile)(cfg_context_t *c);
+} solaris_chain_config_t;
+extern const solaris_chain_config_t *const solaris_chain_config;
 uint64_t cfg_target(cfg_context_t *c, const char *name);
 /* Only for unresolved references; non-built-in names return NULL. */
 const char *cfg_trimmed_outbound(const char *name);

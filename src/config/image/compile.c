@@ -271,9 +271,27 @@ static void node_compile(cfg_context_t *c, cfg_node_t *map, size_t index) {
         }
     }
     int udp = bool_field(c, map, "udp-relay", path, module->udp_default);
-    const char *const common[] = {"name", "type", "udp-relay", "network"};
+    /* underlying-proxy belongs to the core (proxy_chain module), not the
+     * protocol: it never reaches the module view. */
+    cfg_node_t *underlying = get(map, "underlying-proxy");
+    if (underlying) {
+        char full[256];
+        path_field(full, path, "underlying-proxy");
+        if (!solaris_chain_config)
+            cfg_fail(c, underlying, full, SOLARIS_ENOTSUP, "unknown or disabled in this build");
+        else if (!module->address)
+            cfg_fail(c, underlying, full, SOLARIS_EINVAL, "local outbounds have no server to reach through a proxy");
+        else if (underlying->kind != CFG_SCALAR || !underlying->length || underlying->length > 127)
+            cfg_fail(c, underlying, full, SOLARIS_EINVAL, "expected a node or group name");
+    }
+    const char *const common[] = {"name", "type", "udp-relay", "underlying-proxy", "network"};
+    const char *const *consumed_names = common;
+    if (!underlying) {
+        static const char *const plain[] = {"name", "type", "udp-relay", "network"};
+        consumed_names = plain;
+    }
     solaris_config_view_t view;
-    if (!module_view(c, map, path, common, consumed, &view))
+    if (!module_view(c, map, path, consumed_names, consumed + (underlying != NULL), &view))
         return;
     /* The node is registered even when invalid, so references to it do not
      * cascade into further diagnostics; such an image is never published. */
@@ -286,24 +304,25 @@ static void node_compile(cfg_context_t *c, cfg_node_t *map, size_t index) {
         node->server = cfg_string(&c->image->arena, server->scalar, server->length);
         if (!node->server)
             cfg_fail(c, server, path, SOLARIS_ENOMEM, "configuration memory budget exhausted");
+        solaris_address_t address;
+        node->server_lookup = node->server && (solaris_address_parse(node->server, 1, &address) != SOLARIS_OK ||
+                                               address.family == SOLARIS_ADDRESS_DOMAIN);
+        if (node->server && underlying)
+            solaris_chain_config->reference(c, c->image->snapshot.node_count - 1, index, underlying, port);
     }
 }
 /* A leaf with a named server resolves it through the PROXY_SERVER role;
- * numeric servers and local nodes need no lookup. */
+ * numeric servers and local nodes need no lookup. A chained node never
+ * resolves its own server: its first hop's needs apply (server_lookup). */
 int solaris_config_dns_egress_lookup(const solaris_config_t *image, uint64_t id) {
     if (!image || !id)
         return 0;
     for (size_t i = 0; i < image->snapshot.group_count; ++i)
         if (image->groups[i].id == id)
             return image->groups[i].server_lookup;
-    for (size_t i = 0; i < image->snapshot.node_count; ++i) {
-        const solaris_config_node_t *node = &image->nodes[i];
-        if (node->id != id || !node->server)
-            continue;
-        solaris_address_t address;
-        return solaris_address_parse(node->server, 1, &address) != SOLARIS_OK ||
-               address.family == SOLARIS_ADDRESS_DOMAIN;
-    }
+    for (size_t i = 0; i < image->snapshot.node_count; ++i)
+        if (image->nodes[i].id == id)
+            return image->nodes[i].server_lookup;
     return 0;
 }
 /* Explicit DFS frames keep compile stack use independent of DAG depth. */
@@ -756,6 +775,8 @@ void cfg_image_compile(cfg_context_t *c, cfg_node_t *root) {
         }
     }
     groups_compile(c, get(root, "Proxy Group"), get(general, "mode"));
+    if (solaris_chain_config && !c->errors)
+        solaris_chain_config->compile(c);
     rules_compile(c, get(root, "Rule"), general);
     if (solaris_dns_config_module)
         solaris_dns_config_module->compile(c, root);
@@ -776,6 +797,8 @@ void cfg_image_compile(cfg_context_t *c, cfg_node_t *root) {
         fingerprint *= UINT64_C(1099511628211);
         fingerprint ^= identity(c->image->nodes[i].type);
         fingerprint ^= c->image->nodes[i].udp_enabled;
+        fingerprint *= UINT64_C(1099511628211);
+        fingerprint ^= c->image->nodes[i].underlying_id;
     }
     for (size_t i = 0; i < c->image->snapshot.group_count; ++i) {
         fingerprint ^= c->image->groups[i].id;

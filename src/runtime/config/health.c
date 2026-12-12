@@ -53,6 +53,7 @@ struct health_job {
     solaris_http_probe_t *probe; /* worker 0 only */
     solaris_deferred_t cancel;
     solaris_control_completion_t ack;
+    solaris_control_view_t *control; /* selects a chained node's hops */
     uint64_t deadline, selection_revision, latency;
     solaris_status_t status;
 };
@@ -436,6 +437,7 @@ static uint64_t plus_ms(uint64_t now, uint64_t ms)
 static void release_job(health_job_t *job)
 {
     if (atomic_fetch_sub_explicit(&job->references, 1, memory_order_acq_rel) == 1) {
+        solaris_control_view_release(job->control);
         solaris_config_bundle_release(job->bundle);
         solaris_memory_free(job);
     }
@@ -521,7 +523,7 @@ static void start_job(void *context, solaris_status_t status)
     solaris_dial_plan_t plan = {0};
     uint32_t caps = 0;
     if (status == SOLARIS_OK)
-        status = solaris_config_worker_acquire(worker->worker, job->check->node, job->selection_revision, &plan, &caps);
+        status = solaris_config_owner_acquire(worker, job->control, job->check->node, NULL, &plan, &caps, NULL);
     if (status == SOLARIS_OK) {
         solaris_http_probe_options_t options = {.url = job->check->url, .timeout_ms = job->check->timeout_ms,
                                                 .deadline_ns = job->deadline, .config_revision = bundle->revision,
@@ -567,6 +569,8 @@ static void dispatch(solaris_config_bundle_t *bundle, health_check_t *check, uin
         job->bundle = bundle;
         job->check = check;
         job->selection_revision = bundle->control->revision;
+        job->control = bundle->control;
+        solaris_control_view_retain(job->control);
         job->deadline = plus_ms(now, check->timeout_ms);
         job->ack = (solaris_control_completion_t){.run = consume, .context = job};
         job->cancel = (solaris_deferred_t){.run = cancel_owner, .context = job};

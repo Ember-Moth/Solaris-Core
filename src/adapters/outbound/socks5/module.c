@@ -13,6 +13,7 @@ typedef struct socks5_outbound {
     solaris_address_t server;
     solaris_dialer_options_t dialer;
     solaris_stream_factory_t carrier;
+    solaris_datagram_factory_t datagram;
     solaris_socks5_credentials_t credentials;
     int retired;
 } socks5_outbound_t;
@@ -29,7 +30,7 @@ static solaris_status_t open_datagram(void *state, uint32_t family,
 {
     socks5_outbound_t *node = state; if (node->retired) return SOLARIS_ECLOSED;
     if (family != SOLARIS_ADDRESS_IPV4 && family != SOLARIS_ADDRESS_IPV6 && family != SOLARIS_ADDRESS_DOMAIN) return SOLARIS_EINVAL;
-    return solaris_socks5_udp_open(node->outbound.owner, &node->carrier, &node->dialer, &node->server,
+    return solaris_socks5_udp_open(node->outbound.owner, &node->carrier, &node->datagram, &node->dialer, &node->server,
         &node->credentials, callbacks, context, out);
 }
 static void retire(void *state) { ((socks5_outbound_t *)state)->retired = 1; }
@@ -62,6 +63,7 @@ static solaris_status_t compile(const solaris_config_view_t *view, const solaris
             "username and password must both be provided"));
     return rc;
 }
+static uint32_t requirements(const void *config) { (void)config; return SOLARIS_MODULE_REQUIRES_DATAGRAM; }
 static void free_config(void *state)
 { if (state != NULL) { solaris_socks5_clear(state, sizeof(socks5_config_t)); solaris_memory_free(state); } }
 static solaris_status_t create(const void *compiled, const solaris_module_services_t *services,
@@ -73,10 +75,12 @@ static solaris_status_t create(const void *compiled, const solaris_module_servic
     solaris_status_t rc = solaris_dialer_options_normalize(&services->dialer, &node->dialer); if (rc != SOLARIS_OK) return rc;
     node->dialer.lookup_view.role = SOLARIS_DNS_PROXY_SERVER;
     node->server = config->server; node->credentials = config->credentials; node->carrier = services->carrier;
+    node->datagram = services->datagram;
     node->outbound = (solaris_outbound_t){&operations, node, services->owner}; *out = &node->outbound; return SOLARIS_OK;
 }
 static void destroy(void *state) { solaris_socks5_clear(state, sizeof(socks5_outbound_t)); solaris_memory_free(state); }
 const solaris_outbound_module_t solaris_socks5_module = {
     .name = "socks5", .address = 1, .udp_default = 0, .capabilities = SOCKS5_CAPABILITIES,
-    .compile = compile, .free_config = free_config, .create = create, .retire = retire, .destroy = destroy
+    .compile = compile, .requirements = requirements, .free_config = free_config, .create = create,
+    .retire = retire, .destroy = destroy
 };

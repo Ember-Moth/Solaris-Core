@@ -117,7 +117,7 @@ static void basics(void) {
           solaris_route_table_rule_target(table, 0) == groups[0].id &&
           solaris_route_table_rule_target(table, 1) == solaris_config_direct_target(c));
     CHECK(solaris_config_global_target(c) == groups[1].id);
-    CHECK(!strcmp(user_node(c)->type, "socks5") && !user_node(c)->requirements);
+    CHECK(!strcmp(user_node(c)->type, "socks5") && user_node(c)->requirements == SOLARIS_MODULE_REQUIRES_DATAGRAM);
     solaris_config_retain(c);
     solaris_config_release(c);
     solaris_config_release(c);
@@ -223,7 +223,7 @@ static void protocols(void) {
     expect_node_error("p = reject, udp-relay=false, mode=SECRET", "mode", "Proxy[0].unknown-field", SOLARIS_ENOTSUP);
     /* socks5: bounded pair, endpoint, and no host dialer policy in node fields. */
     c = valid(DIRECT "[Proxy]\np=socks5,x,1080,username=null,password=08\n");
-    CHECK(!user_node(c)->requirements);
+    CHECK(user_node(c)->requirements == SOLARIS_MODULE_REQUIRES_DATAGRAM); /* native UDP, never host input */
     solaris_config_release(c);
     expect_node_error("p = socks5, x, 1, username=SECRET-CREDENTIAL", NULL, "Proxy[0].password", SOLARIS_EINVAL);
     expect_node_error("p = socks5, x, 1, password=SECRET-CREDENTIAL", NULL, "Proxy[0].username", SOLARIS_EINVAL);

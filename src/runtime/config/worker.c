@@ -1,13 +1,20 @@
 #include "runtime/config/worker.h"
 #include "api/common/error.h"
+#include "contracts/config/chain.h"
 #include <assert.h>
 #include <string.h>
 
+/* One outbound instance: one per node, or with proxy chains one per path a
+ * chained node's underlying hops can take (contracts/config/chain.h). */
 typedef struct config_node_slot {
     struct solaris_config_worker *worker;
     solaris_module_instance_t *instance;
+    /* The instance this one dials through, leased until this one closes so
+     * the hop outlives it; its guarded outbound refuses after retirement. */
+    solaris_module_instance_t *hop;
     solaris_outbound_t guarded;
     const solaris_config_node_t *node;
+    const solaris_config_chain_slot_t *chain; /* NULL without chained nodes */
     int retired;
 } config_node_slot_t;
 struct solaris_config_worker {
@@ -69,6 +76,12 @@ static void module_closed(void *context)
 {
     config_node_slot_t *slot = context;
     slot->instance = NULL;
+    if (slot->hop) {
+        solaris_status_t rc = solaris_module_release(slot->hop);
+        assert(rc == SOLARIS_OK);
+        (void)rc;
+        slot->hop = NULL;
+    }
     /* The registry releases our parent scope after the module's destructor,
      * not here, so worker completion cannot race a trailing destructor. */
 }
@@ -110,10 +123,14 @@ solaris_status_t solaris_config_worker_create(const solaris_config_worker_option
             return solaris_error_set(error, SOLARIS_ECLOSED, 0, "worker parent scope is closing");
     }
     size_t count = solaris_config_module_set_count(options->set), image_count;
-    const solaris_config_node_t *nodes =
-        solaris_config_nodes(solaris_config_module_set_image(options->set), &image_count);
-    if (count != image_count || (count && !nodes) ||
-        count > (SIZE_MAX - sizeof(solaris_config_worker_t)) / sizeof(config_node_slot_t))
+    const solaris_config_t *image = solaris_config_module_set_image(options->set);
+    const solaris_config_node_t *nodes = solaris_config_nodes(image, &image_count);
+    const solaris_config_chain_t *chain = solaris_config_chain(image);
+    if (count != image_count || (count && !nodes) || (chain && !solaris_chain_runtime))
+        return solaris_error_set(error, SOLARIS_EINVAL, 0, "invalid configuration worker nodes");
+    if (chain)
+        count = chain->slot_count;
+    if (count > (SIZE_MAX - sizeof(solaris_config_worker_t)) / sizeof(config_node_slot_t))
         return solaris_error_set(error, SOLARIS_EINVAL, 0, "invalid configuration worker nodes");
     solaris_config_worker_t *worker = solaris_memory_allocate(solaris_executor_budget(options->owner),
                                                               sizeof(*worker) + count * sizeof(*worker->nodes));
@@ -136,13 +153,30 @@ solaris_status_t solaris_config_worker_create(const solaris_config_worker_option
     services.trust = solaris_config_module_set_trust(options->set);
     for (size_t i = 0; i < count; ++i) {
         config_node_slot_t *slot = &worker->nodes[i];
+        size_t node = chain ? chain->slots[i].node : i;
         slot->worker = worker;
-        slot->node = &nodes[i];
+        slot->node = &nodes[node];
+        slot->chain = chain ? &chain->slots[i] : NULL;
         slot->guarded = (solaris_outbound_t){&guarded_operations, slot, options->owner};
         worker->count++;
-        rc = solaris_module_create(solaris_config_module_set_at(options->set, i), &services, module_closed, slot,
+        solaris_module_services_t local = services;
+        /* A hop's slot precedes its users. A local hop (DIRECT) leaves the
+         * physical carrier in place. */
+        if (slot->chain && slot->chain->via != SIZE_MAX && !slot->chain->physical) {
+            config_node_slot_t *via = &worker->nodes[slot->chain->via];
+            solaris_chain_runtime->bind(&via->guarded, &local);
+            rc = solaris_module_retain(via->instance);
+            if (rc != SOLARIS_OK) {
+                (void)solaris_error_set(error, rc, 0, NULL);
+                solaris_scope_cancel(&worker->scope);
+                return rc;
+            }
+            slot->hop = via->instance;
+        }
+        rc = solaris_module_create(solaris_config_module_set_at(options->set, node), &local, module_closed, slot,
                                    &slot->instance, error);
         if (rc != SOLARIS_OK) {
+            module_closed(slot);
             solaris_scope_cancel(&worker->scope);
             return rc;
         }
@@ -162,8 +196,8 @@ static void plan_released(void *context)
     solaris_memory_free(lease);
 }
 solaris_status_t solaris_config_worker_acquire(solaris_config_worker_t *worker, uint64_t id,
-                                               uint64_t selection_revision, solaris_dial_plan_t *out,
-                                               uint32_t *capabilities)
+                                               uint64_t selection_revision, const solaris_chain_resolver_t *resolver,
+                                               solaris_dial_plan_t *out, uint32_t *capabilities)
 {
     if (out)
         memset(out, 0, sizeof(*out));
@@ -176,11 +210,22 @@ solaris_status_t solaris_config_worker_acquire(solaris_config_worker_t *worker, 
     if (worker->scope.cancelled || !solaris_executor_accepting(worker->scope.owner))
         return SOLARIS_ECLOSED;
     config_node_slot_t *slot = NULL;
-    for (size_t i = 0; i < worker->count; ++i)
-        if (worker->nodes[i].node->id == id) {
-            slot = &worker->nodes[i];
-            break;
-        }
+    const solaris_config_t *image = solaris_config_module_set_image(worker->options.set);
+    if (solaris_config_chain(image)) {
+        size_t count;
+        const solaris_config_node_t *nodes = solaris_config_nodes(image, &count);
+        for (size_t i = 0; i < count; ++i)
+            if (nodes[i].id == id) {
+                size_t index = solaris_chain_runtime->select(image, i, resolver);
+                slot = index < worker->count ? &worker->nodes[index] : NULL;
+                break;
+            }
+    } else
+        for (size_t i = 0; i < worker->count; ++i)
+            if (worker->nodes[i].node->id == id) {
+                slot = &worker->nodes[i];
+                break;
+            }
     if (!slot)
         return SOLARIS_EINVAL;
     if (!slot->instance || slot->retired)
@@ -204,6 +249,10 @@ solaris_status_t solaris_config_worker_acquire(solaris_config_worker_t *worker, 
         return SOLARIS_ECLOSED;
     }
     *out = lease->underlying;
+    if (slot->chain && slot->chain->hop_count) {
+        out->hop_ids = slot->chain->hop_ids;
+        out->hop_count = slot->chain->hop_count;
+    }
     out->outbound = &slot->guarded;
     out->context = lease;
     out->release = plan_released;

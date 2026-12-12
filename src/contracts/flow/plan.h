@@ -12,6 +12,10 @@ typedef struct solaris_dial_plan {
     void *context;
     void (*release)(void *context);
     uint64_t node_id, selection_revision;
+    /* Proxy chain of node_id (underlying hops, first dialed first), borrowed
+     * for the lease's lifetime; zero hops when the node is not chained. */
+    const uint64_t *hop_ids;
+    uint32_t hop_count;
     uint32_t flags;
 } solaris_dial_plan_t;
 solaris_status_t solaris_dial_plan_release(solaris_dial_plan_t *plan);

@@ -10,6 +10,8 @@ typedef struct solaris_tracker solaris_tracker_t;
 typedef struct solaris_observed_plan solaris_tracked_flow_t;
 typedef struct solaris_connection_record {
     uint64_t id, node_id, selection_revision, generation, config_revision, inbound_id, rule_index;
+    uint64_t hop_ids[SOLARIS_CONNECTION_HOP_LIMIT];
+    uint32_t hop_count;
     uint32_t worker_id, kind, purpose, state, domain_source;
     solaris_address_t source, original_target, target, sniffed_target, dial_target, last_destination, last_peer;
     uint64_t created_ns, opened_ns, closed_ns;
