@@ -18,6 +18,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("client")
     args = parser.parse_args()
+    wrapped_size = 49157
     with tempfile.TemporaryDirectory(prefix="solaris-tls-raw-") as directory:
         root = Path(directory)
         key, cert, config = root / "key.pem", root / "cert.pem", root / "cert.cnf"
@@ -65,12 +66,12 @@ def main():
                                 except ssl.SSLWantReadError:
                                     flush(); record()
                             wrapped = bytearray()
-                            while len(wrapped) < 32:
+                            while len(wrapped) < wrapped_size:
                                 try:
-                                    wrapped.extend(secured.read(32 - len(wrapped)))
+                                    wrapped.extend(secured.read(wrapped_size - len(wrapped)))
                                 except ssl.SSLWantReadError:
                                     flush(); record()
-                            if wrapped != pattern(32):
+                            if wrapped != pattern(wrapped_size):
                                 raise AssertionError("wrapped upload changed")
                             # One authenticated TLS record leaves 1000 bytes in
                             # SSL_pending after the client's seven-byte read.
@@ -82,7 +83,7 @@ def main():
                                     conn.sendall(reply[i:i + 13])
                             else:
                                 conn.sendall(reply)
-                            if exact(65541) != pattern(65541, 32):
+                            if exact(65541) != pattern(65541, wrapped_size):
                                 raise AssertionError("raw upload was wrapped, reordered or corrupted")
                             if pending or conn.recv(1):
                                 raise AssertionError("outer close_notify or extra bytes after raw half-close")

@@ -8,8 +8,16 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
 enum { NORMAL, ACK_EARLY, PAUSED, DELAY, FINAL_DELAY, CANCEL_DELAY, STOP_DELAY,
     CANCEL_WRITE, STOP_WRITE, TIMEOUT, LATE_ACK, PARTIAL_EOF, BAD_ACK, REJECT,
-    RAW_OWN, RAW_CARRIER, RAW_CANCEL, RAW_STOP, RAW_UNSUPPORTED, ALLOCATE };
+    RAW_OWN, RAW_CARRIER, RAW_CANCEL, RAW_STOP, RAW_UNSUPPORTED, BURST_OK, BURST_ERROR, BURST_CANCEL, ALLOCATE };
 typedef struct environment environment_t;
+typedef struct burst_write {
+    environment_t *env;
+    solaris_slice_t slice;
+    solaris_io_done_fn done;
+    void *context;
+    unsigned int id;
+} burst_write_t;
+static int burst_mode(int mode) { return mode >= BURST_OK && mode <= BURST_CANCEL; }
 typedef struct mock_stream {
     environment_t *env;
     solaris_stream_t stream;
@@ -33,7 +41,11 @@ struct environment {
     solaris_stream_t *channel;
     solaris_runtime_services_t services;
     solaris_test_event_t started, pending, cancelled, complete;
-    solaris_deferred_t late, resume;
+    solaris_deferred_t late, resume, burst_step, burst_shutdown;
+    burst_write_t burst[3];
+    solaris_io_done_fn shutdown_done;
+    void *shutdown_context;
+    unsigned int burst_accepted, encoded, writable, shutdowns;
     solaris_scope_t parent, *rejected_scope;
     mock_stream_t mock;
     atomic_uint closed;
@@ -76,7 +88,10 @@ static solaris_status_t encode(void *state, const solaris_slice_t *plain, solari
 {
     codec_state_t *codec = state;
     solaris_status_t rc = solaris_buffer_copy(codec->budget, solaris_buffer_data(plain->buffer) + plain->offset, plain->length, out);
-    if (rc == SOLARIS_OK && carrier_raw_mode(codec->env->mode)) codec->requests |= SOLARIS_STREAM_RAW_WRITE;
+    if (rc == SOLARIS_OK) {
+        codec->env->encoded++;
+        if (carrier_raw_mode(codec->env->mode)) codec->requests |= SOLARIS_STREAM_RAW_WRITE;
+    }
     return rc;
 }
 static solaris_status_t decode(void *state, const uint8_t *wire, size_t size, size_t *used, solaris_buffer_t **out)
@@ -128,6 +143,7 @@ static void mock_opened(void *context)
 static void mock_closed(void *context)
 {
     mock_stream_t *mock = context; CHECK(!mock->busy && !mock->raw_busy && mock->saw_open);
+    for (unsigned int i = 0u; i < mock->env->burst_accepted; ++i) CHECK(mock->env->burst[i].slice.buffer == NULL);
     mock->callbacks.on_close(mock->context, &mock->stream, SOLARIS_ECANCELLED);
 }
 static void mock_readable(void *context)
@@ -156,10 +172,56 @@ static void mock_written(void *context)
 }
 static void mock_writable(void *context)
 { mock_stream_t *mock = context; if (!mock->closing) mock->callbacks.on_writable(mock->context, &mock->stream); }
+static void finish_burst_write(environment_t *env, unsigned int i, solaris_status_t status)
+{
+    burst_write_t *write = &env->burst[i]; const solaris_buffer_t *buffer = write->slice.buffer;
+    CHECK(buffer != NULL); write->slice.buffer = NULL;
+    write->done(write->context, status); solaris_buffer_release(buffer);
+}
+static void finish_burst(void *context)
+{
+    environment_t *env = context;
+    CHECK(env->burst_accepted == 3u && env->completions == 1u && env->encoded == 3u);
+    if (env->mode == BURST_OK) {
+        finish_burst_write(env, 2u, SOLARIS_OK);
+        CHECK(env->completions == 1u && env->shutdowns == 0u);
+        finish_burst_write(env, 1u, SOLARIS_OK);
+    } else {
+        finish_burst_write(env, 1u, SOLARIS_EACCESS);
+        CHECK(env->mock.closing);
+        finish_burst_write(env, 2u, SOLARIS_ECANCELLED);
+    }
+}
+static void start_burst(void *context)
+{
+    environment_t *env = context;
+    CHECK(env->burst_accepted == 2u && env->completions == 0u);
+    solaris_io_snapshot_t stats;
+    CHECK(solaris_stream_get_snapshot(env->channel, &stats) == SOLARIS_OK &&
+        stats.pending_requests == 3u && stats.pending_bytes == 12u && stats.bytes_written == 0u);
+    finish_burst_write(env, 0u, SOLARIS_OK);
+    CHECK(env->completions == 1u);
+    if (env->mode == BURST_CANCEL) {
+        CHECK(env->mock.closing);
+        finish_burst_write(env, 1u, SOLARIS_ECANCELLED);
+    } else {
+        env->mock.callbacks.on_writable(env->mock.context, &env->mock.stream);
+        queue(env, &env->burst_step, finish_burst, env);
+    }
+}
 static solaris_status_t mock_write(void *state, const solaris_slice_t *slice, solaris_io_done_fn done, void *context)
 {
     mock_stream_t *mock = state; environment_t *env = mock->env;
     if (mock->closing) return SOLARIS_ECLOSED;
+    if (burst_mode(env->mode) && mock->writes == 2u) {
+        unsigned int i = env->burst_accepted;
+        CHECK(i < 3u);
+        if (i == 2u && env->completions == 0u) return SOLARIS_EAGAIN;
+        CHECK(slice->length == 4u && solaris_buffer_data(slice->buffer)[slice->offset] == (uint8_t)('0' + i));
+        burst_write_t *write = &env->burst[i]; write->slice = *slice; write->done = done; write->context = context;
+        solaris_buffer_retain(slice->buffer); env->burst_accepted++;
+        return SOLARIS_OK;
+    }
     if (!mock->pressured) { mock->pressured = 1; queue(env, &mock->writable, mock_writable, mock); return SOLARIS_EAGAIN; }
     CHECK(!mock->busy); mock->busy = 1; mock->slice = *slice; solaris_buffer_retain(slice->buffer); mock->done = done; mock->user = context;
     const char *expected = mock->writes == 0u ? "hello" : mock->writes == 1u && env->mode != FINAL_DELAY ? "padding" : "data";
@@ -168,8 +230,18 @@ static solaris_status_t mock_write(void *state, const solaris_slice_t *slice, so
     else if (env->mode != ACK_EARLY || mock->writes != 1u) queue(env, &mock->written, mock_written, mock);
     return SOLARIS_OK;
 }
+static void complete_shutdown(void *context)
+{
+    environment_t *env = context; env->shutdown_done(env->shutdown_context, SOLARIS_OK);
+}
 static solaris_status_t mock_shutdown(void *state, solaris_io_done_fn done, void *context)
-{ (void)state; (void)done; (void)context; return SOLARIS_ENOTSUP; }
+{
+    environment_t *env = ((mock_stream_t *)state)->env;
+    CHECK(env->mode == BURST_OK && env->completions == 3u && ++env->shutdowns == 1u);
+    env->shutdown_done = done; env->shutdown_context = context;
+    queue(env, &env->burst_shutdown, complete_shutdown, env);
+    return SOLARIS_OK;
+}
 static solaris_status_t mock_read(void *state, int enabled)
 {
     mock_stream_t *mock = state; environment_t *env = mock->env; mock->reading = enabled;
@@ -239,7 +311,7 @@ static solaris_status_t mock_open(void *context, solaris_executor_t *owner, cons
     queue(env, &mock->opened, mock_opened, mock); return SOLARIS_OK;
 }
 static void maybe_finish(environment_t *env)
-{ if (env->data == 1u && env->completions == (env->mode == RAW_OWN ? 2u : 1u)) CHECK(solaris_stream_close(env->channel) == SOLARIS_OK); }
+{ if (!burst_mode(env->mode) && env->data == 1u && env->completions == (env->mode == RAW_OWN ? 2u : 1u)) CHECK(solaris_stream_close(env->channel) == SOLARIS_OK); }
 static void sent(void *context, solaris_status_t status)
 {
     environment_t *env = context;
@@ -255,11 +327,51 @@ static void barrier_done(void *context, solaris_status_t status)
 }
 static void resume(void *context)
 { environment_t *env = context; CHECK(env->data == 0u); CHECK(solaris_stream_set_reading(env->channel, 1) == SOLARIS_OK); }
+static void burst_shutdown_done(void *context, solaris_status_t status)
+{
+    environment_t *env = context; CHECK(status == SOLARIS_OK && env->completions == 3u);
+    solaris_io_snapshot_t stats;
+    CHECK(solaris_stream_get_snapshot(env->channel, &stats) == SOLARIS_OK && stats.write_shutdown);
+    CHECK(solaris_stream_close(env->channel) == SOLARIS_OK);
+}
+static void burst_sent(void *context, solaris_status_t status)
+{
+    burst_write_t *write = context; environment_t *env = write->env;
+    CHECK(write->id == env->completions++);
+    solaris_status_t expected = SOLARIS_OK;
+    if (write->id != 0u && env->mode != BURST_OK)
+        expected = env->mode == BURST_ERROR ? SOLARIS_EACCESS : SOLARIS_ECANCELLED;
+    CHECK(status == expected);
+    if (write->id == 0u && env->mode == BURST_CANCEL) CHECK(solaris_stream_close(env->channel) == SOLARIS_OK);
+}
+static void writable(void *context, solaris_stream_t *channel)
+{
+    environment_t *env = context;
+    if (!burst_mode(env->mode)) return;
+    CHECK(env->mode != BURST_CANCEL && ++env->writable == 1u && env->completions == 1u);
+    solaris_io_snapshot_t stats;
+    CHECK(solaris_stream_get_snapshot(channel, &stats) == SOLARIS_OK &&
+        stats.pending_bytes == 8u && stats.pending_requests == 2u && stats.bytes_written == 4u);
+    if (env->mode == BURST_OK) CHECK(solaris_stream_shutdown_write(channel, burst_shutdown_done, env) == SOLARIS_OK);
+}
 static void opened(void *context, solaris_stream_t *channel, solaris_status_t status)
 {
     environment_t *env = context; CHECK(channel == env->channel && ++env->opens == 1u); env->open_status = status;
     if (status != SOLARIS_OK) return;
     env->successes++; CHECK(env->mock.writes >= (env->mode == FINAL_DELAY ? 1u : 2u));
+    if (burst_mode(env->mode)) {
+        solaris_buffer_t *buffer;
+        CHECK(solaris_buffer_copy(env->budget, "000011112222", 12u, &buffer) == SOLARIS_OK);
+        solaris_slice_t slice = {buffer, 0u, 4u};
+        for (unsigned int i = 0u; i < 3u; ++i) {
+            env->burst[i].env = env; env->burst[i].id = i; slice.offset = 4u * i;
+            CHECK(solaris_stream_write(channel, &slice, burst_sent, &env->burst[i]) == SOLARIS_OK); env->writes++;
+        }
+        CHECK(solaris_stream_write(channel, &slice, burst_sent, &env->burst[2]) == SOLARIS_EAGAIN);
+        solaris_buffer_release(buffer);
+        queue(env, &env->burst_step, start_burst, env);
+        return;
+    }
     if (env->mode == PAUSED) queue(env, &env->resume, resume, env);
     solaris_buffer_t *buffer; CHECK(solaris_buffer_copy(env->budget, "data", 4u, &buffer) == SOLARIS_OK);
     solaris_slice_t slice = {buffer, 0u, 4u};
@@ -283,15 +395,22 @@ static void data(void *context, solaris_stream_t *channel, const solaris_buffer_
 static void closed(void *context, solaris_stream_t *channel, solaris_status_t status)
 {
     environment_t *env = context; CHECK(channel == env->channel && atomic_fetch_add(&env->closed, 1u) == 0u);
+    if (burst_mode(env->mode)) {
+        solaris_io_snapshot_t stats;
+        CHECK(solaris_stream_get_snapshot(channel, &stats) == SOLARIS_OK &&
+            stats.pending_requests == 0u && stats.pending_bytes == 0u &&
+            stats.bytes_written == (env->mode == BURST_OK ? 12u : 4u));
+    }
     env->close_status = status; solaris_test_event_signal(&env->complete);
 }
-static const solaris_stream_callbacks_t callbacks = {opened, data, NULL, NULL, closed};
+static const solaris_stream_callbacks_t callbacks = {opened, data, NULL, writable, closed};
 static void start(void *context, solaris_status_t status)
 {
     environment_t *env = context; CHECK(status == SOLARIS_OK);
     solaris_stream_factory_t factory = {.context = env, .open = mock_open};
     solaris_dialer_options_t options = {.pending_byte_limit = 4u, .pending_request_limit = 1u, .open_timeout_ms = 10u};
     if (env->mode == RAW_OWN) { options.pending_byte_limit = 8u; options.pending_request_limit = 2u; }
+    if (burst_mode(env->mode)) { options.pending_byte_limit = 12u; options.pending_request_limit = 3u; }
     if (env->mode == REJECT) {
         CHECK(solaris_scope_init(&env->parent, env->owner, NULL, parent_done, env) == SOLARIS_OK);
         options.parent_scope = &env->parent;
@@ -353,7 +472,11 @@ static void run(int mode, int failure)
     CHECK(solaris_executor_quiesce(env.owner) == SOLARIS_OK && solaris_executor_destroy(env.owner) == SOLARIS_OK);
     if (env.submit_status == SOLARIS_OK) {
         CHECK(env.opens == 1u && atomic_load(&env.closed) == 1u && env.completions == env.writes);
-        if (mode == NORMAL || mode == ACK_EARLY || mode == PAUSED || mode == DELAY || mode == FINAL_DELAY || mode == RAW_OWN || mode == RAW_CARRIER)
+        if (burst_mode(mode)) {
+            CHECK(env.successes == 1u && env.completions == 3u);
+            CHECK(env.writable == (mode == BURST_CANCEL ? 0u : 1u) && env.shutdowns == (mode == BURST_OK ? 1u : 0u));
+            CHECK(env.close_status == (mode == BURST_ERROR ? SOLARIS_EACCESS : SOLARIS_OK));
+        } else if (mode == NORMAL || mode == ACK_EARLY || mode == PAUSED || mode == DELAY || mode == FINAL_DELAY || mode == RAW_OWN || mode == RAW_CARRIER)
             CHECK(env.successes == 1u && env.data == 1u && env.close_status == SOLARIS_OK);
         else if (mode == RAW_CANCEL || mode == RAW_STOP)
             CHECK(env.successes == 1u && env.close_status == (mode == RAW_STOP ? SOLARIS_ECANCELLED : SOLARIS_OK));
@@ -378,5 +501,5 @@ int main(void)
 {
     for (int mode = NORMAL; mode < ALLOCATE; ++mode) run(mode, 0);
     for (int allocation = 1; allocation <= 6; ++allocation) run(ALLOCATE, allocation);
-    puts("Stream filter: authenticated open, delayed preface, read pause, EOF, deadline and cancellation barriers passed"); return 0;
+    puts("Stream filter: open, preface, read, EOF, deadline, write burst and cancellation contracts passed"); return 0;
 }

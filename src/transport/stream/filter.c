@@ -4,18 +4,24 @@
 
 #define FILTER_READ_BYTES 16384u
 #define FILTER_STEPS 32u
+#define FILTER_WIRE_BYTES (256u * 1024u)
 enum { FILTER_WRITE, FILTER_SHUTDOWN, FILTER_RAW };
+enum { FILTER_WAITING, FILTER_INFLIGHT, FILTER_COMPLETE };
 
+typedef struct stream_filter stream_filter_t;
 typedef struct filter_request {
     struct filter_request *next;
     solaris_slice_t plain;
     solaris_buffer_t *encoded;
     solaris_io_done_fn done;
     void *context;
-    int kind;
+    stream_filter_t *filter;
+    size_t wire_bytes;
+    solaris_status_t status;
+    int kind, state, switch_carrier;
 } filter_request_t;
 
-typedef struct stream_filter {
+struct stream_filter {
     solaris_stream_t stream, *carrier;
     solaris_scope_t scope, *parent_scope;
     solaris_deferred_t pump;
@@ -27,14 +33,15 @@ typedef struct stream_filter {
     const solaris_stream_codec_ops_t *codec;
     uint8_t *receive;
     size_t begin, end;
-    filter_request_t *head, *tail;
+    filter_request_t *head, *tail, *submit;
+    size_t wire_bytes;
     solaris_buffer_t *preface;
     solaris_io_snapshot_t stats;
     solaris_status_t close_status;
-    int accepted, connected, opened, preface_done, preface_terminal, reading, writing, shutting;
+    int accepted, connected, opened, preface_done, preface_terminal, preface_writing, reading, shutting;
     int close_requested, writable_requested, shutdown_requested, carrier_eof, carrier_gone;
-    int raw_requested, carrier_switching;
-} stream_filter_t;
+    int raw_requested, carrier_switching, write_error;
+};
 
 static void schedule(stream_filter_t *filter);
 static void close_status(stream_filter_t *filter, solaris_status_t status);
@@ -42,6 +49,7 @@ static void close_status(stream_filter_t *filter, solaris_status_t status);
 static void finish_request(stream_filter_t *filter, solaris_status_t status)
 {
     filter_request_t *request = filter->head;
+    if (filter->submit == request) filter->submit = request->next;
     filter->head = request->next;
     if (filter->head == NULL) filter->tail = NULL;
     if (request->kind == FILTER_WRITE) {
@@ -190,22 +198,45 @@ static void carrier_raw_written(void *context, solaris_status_t status)
     }
     solaris_scope_release(&filter->scope);
 }
-static void wire_written(void *context, solaris_status_t status)
+static void preface_written(void *context, solaris_status_t status)
 {
-    stream_filter_t *filter = context; filter->writing = 0;
+    stream_filter_t *filter = context; filter->preface_writing = 0;
     if (!filter->scope.cancelled) {
         if (status != SOLARIS_OK) close_status(filter, status);
         else {
-            if (!filter->preface_done) {
-                solaris_buffer_release(filter->preface); filter->preface = NULL;
-            } else if ((carrier_requests(filter) & SOLARIS_STREAM_RAW_WRITE) != 0u) {
-                solaris_status_t rc = solaris_stream_write_raw(filter->carrier, carrier_raw_written, filter);
-                if (rc == SOLARIS_OK) { filter->carrier_switching = 1; solaris_scope_retain(&filter->scope); }
-                else close_status(filter, rc);
-            } else finish_request(filter, SOLARIS_OK);
+            solaris_buffer_release(filter->preface); filter->preface = NULL;
             schedule(filter);
         }
     }
+    solaris_scope_release(&filter->scope);
+}
+
+/* Preserve the successful prefix even if a later carrier write fails, or a
+ * carrier reports results out of order. A codec switch is part of its write. */
+static void finish_writes(stream_filter_t *filter)
+{
+    while (!filter->scope.cancelled && !filter->carrier_switching &&
+           filter->head != NULL && filter->head->state == FILTER_COMPLETE) {
+        filter_request_t *request = filter->head;
+        if (request->status != SOLARIS_OK) { close_status(filter, request->status); break; }
+        if (request->switch_carrier) {
+            solaris_status_t rc = solaris_stream_write_raw(filter->carrier, carrier_raw_written, filter);
+            if (rc == SOLARIS_OK) { filter->carrier_switching = 1; solaris_scope_retain(&filter->scope); }
+            else close_status(filter, rc);
+            break;
+        }
+        finish_request(filter, SOLARIS_OK);
+    }
+}
+static void wire_written(void *context, solaris_status_t status)
+{
+    filter_request_t *request = context;
+    stream_filter_t *filter = request->filter;
+    filter->wire_bytes -= request->wire_bytes;
+    request->state = FILTER_COMPLETE; request->status = status;
+    if (status != SOLARIS_OK) filter->write_error = 1;
+    finish_writes(filter);
+    schedule(filter);
     solaris_scope_release(&filter->scope);
 }
 static void wire_shutdown(void *context, solaris_status_t status)
@@ -217,12 +248,61 @@ static void wire_shutdown(void *context, solaris_status_t status)
     }
     solaris_scope_release(&filter->scope);
 }
-static void write_buffer(stream_filter_t *filter, solaris_buffer_t *buffer)
+static void write_preface(stream_filter_t *filter)
 {
-    solaris_slice_t slice = {buffer, 0u, solaris_buffer_length(buffer)};
-    solaris_status_t status = solaris_stream_write(filter->carrier, &slice, wire_written, filter);
-    if (status == SOLARIS_OK) { filter->writing = 1; solaris_scope_retain(&filter->scope); }
+    solaris_slice_t slice = {filter->preface, 0u, solaris_buffer_length(filter->preface)};
+    solaris_status_t status = solaris_stream_write(filter->carrier, &slice, preface_written, filter);
+    if (status == SOLARIS_OK) { filter->preface_writing = 1; solaris_scope_retain(&filter->scope); }
     else if (status != SOLARIS_EAGAIN) close_status(filter, status);
+}
+
+static void submit_writes(stream_filter_t *filter)
+{
+    unsigned int steps = 0u;
+    while (!filter->scope.cancelled && !filter->shutting && !filter->carrier_switching &&
+           !filter->write_error && filter->submit != NULL && steps++ < FILTER_STEPS) {
+        filter_request_t *request = filter->submit;
+        if (request->kind != FILTER_WRITE) {
+            if (request != filter->head) break;
+            if (request->kind == FILTER_RAW) {
+                solaris_status_t rc = filter->codec->raw->write(filter->codec_state);
+                if (rc != SOLARIS_OK) close_status(filter, rc);
+                else { filter->stats.raw_write = 1u; finish_request(filter, SOLARIS_OK); }
+            } else {
+                solaris_status_t rc = solaris_stream_shutdown_write(filter->carrier, wire_shutdown, filter);
+                if (rc == SOLARIS_OK) { filter->shutting = 1; solaris_scope_retain(&filter->scope); }
+                else close_status(filter, rc);
+            }
+            continue;
+        }
+        /* Only the transition frame may be encoded before a codec's carrier
+         * barrier. Once submitted, leave the cursor there until it completes. */
+        if (request->state != FILTER_WAITING || filter->wire_bytes >= FILTER_WIRE_BYTES) break;
+        solaris_status_t rc = SOLARIS_OK;
+        if (request->encoded == NULL) rc = filter->codec->encode(filter->codec_state, &request->plain, &request->encoded);
+        if (rc == SOLARIS_OK && request->encoded != NULL) {
+            size_t length = solaris_buffer_length(request->encoded);
+            if (filter->wire_bytes != 0u && length > FILTER_WIRE_BYTES - filter->wire_bytes) break;
+            solaris_slice_t slice = {request->encoded, 0u, length};
+            rc = solaris_stream_write(filter->carrier, &slice, wire_written, request);
+            if (rc == SOLARIS_EAGAIN) break;
+            if (rc == SOLARIS_OK) {
+                request->switch_carrier = (carrier_requests(filter) & SOLARIS_STREAM_RAW_WRITE) != 0u;
+                request->state = FILTER_INFLIGHT; request->wire_bytes = length;
+                filter->wire_bytes += length;
+                solaris_buffer_release(request->encoded); request->encoded = NULL;
+                solaris_scope_retain(&filter->scope);
+                if (request->switch_carrier) break;
+            }
+        }
+        filter->submit = request->next;
+        if (request->state != FILTER_INFLIGHT) {
+            request->state = FILTER_COMPLETE; request->status = rc;
+            if (rc != SOLARIS_OK) filter->write_error = 1;
+            finish_writes(filter);
+        }
+    }
+    if (steps > FILTER_STEPS && !filter->scope.cancelled) schedule(filter);
 }
 static void pump(void *context)
 {
@@ -230,31 +310,14 @@ static void pump(void *context)
     if (!filter->scope.cancelled && !filter->opened &&
         solaris_executor_now_ns(filter->scope.owner) >= filter->open_deadline_ns)
         close_status(filter, SOLARIS_ETIMEDOUT);
-    if (!filter->scope.cancelled && filter->connected && filter->carrier != NULL && !filter->writing && !filter->carrier_switching) {
-        if (!filter->preface_done && filter->preface_delay == NULL) {
+    if (!filter->scope.cancelled && filter->connected && filter->carrier != NULL) {
+        if (!filter->preface_done && !filter->preface_writing && filter->preface_delay == NULL) {
             if (filter->preface == NULL) advance_preface(filter);
             if (filter->preface != NULL && filter->preface_delay == NULL && !filter->scope.cancelled)
-                write_buffer(filter, filter->preface);
+                write_preface(filter);
         }
         maybe_open(filter);
-        if (filter->opened && !filter->scope.cancelled && filter->head != NULL && !filter->shutting) {
-            filter_request_t *request = filter->head;
-            if (request->kind == FILTER_RAW) {
-                solaris_status_t rc = filter->codec->raw->write(filter->codec_state);
-                if (rc != SOLARIS_OK) close_status(filter, rc);
-                else { filter->stats.raw_write = 1u; finish_request(filter, SOLARIS_OK); schedule(filter); }
-            } else if (request->kind == FILTER_SHUTDOWN) {
-                solaris_status_t rc = solaris_stream_shutdown_write(filter->carrier, wire_shutdown, filter);
-                if (rc == SOLARIS_OK) { filter->shutting = 1; solaris_scope_retain(&filter->scope); }
-                else close_status(filter, rc);
-            } else {
-                solaris_status_t rc = SOLARIS_OK;
-                if (request->encoded == NULL) rc = filter->codec->encode(filter->codec_state, &request->plain, &request->encoded);
-                if (rc != SOLARIS_OK) close_status(filter, rc);
-                else if (request->encoded != NULL) write_buffer(filter, request->encoded);
-                else { finish_request(filter, SOLARIS_OK); schedule(filter); }
-            }
-        }
+        if (filter->opened) submit_writes(filter);
     }
     int needs_input = filter->begin == filter->end;
     unsigned int steps = 0u;
@@ -312,7 +375,7 @@ static void pump(void *context)
     if (filter->scope.cancelled) {
         solaris_status_t status = filter->close_status == SOLARIS_OK ? SOLARIS_ECANCELLED : filter->close_status;
         if (!filter->opened) { filter->opened = 1; filter->callbacks.on_open(filter->context, &filter->stream, status); }
-        while (filter->head != NULL) finish_request(filter, status);
+        while (filter->head != NULL && filter->head->state != FILTER_INFLIGHT) finish_request(filter, status);
     } else {
         if (filter->begin == filter->end) filter->begin = filter->end = 0u;
         if (filter->carrier != NULL && !filter->carrier_eof) {
@@ -351,7 +414,8 @@ static solaris_status_t enqueue(stream_filter_t *filter, const solaris_slice_t *
     }
     filter_request_t *request = solaris_memory_allocate(solaris_executor_budget(filter->scope.owner), sizeof(*request));
     if (request == NULL) return SOLARIS_ENOMEM;
-    memset(request, 0, sizeof(*request)); request->done = done; request->context = context; request->kind = kind;
+    memset(request, 0, sizeof(*request)); request->done = done; request->context = context;
+    request->kind = kind; request->filter = filter;
     if (slice != NULL) {
         request->plain = *slice; solaris_buffer_retain(slice->buffer);
         filter->stats.pending_requests++; filter->stats.pending_bytes += slice->length;
@@ -359,6 +423,7 @@ static solaris_status_t enqueue(stream_filter_t *filter, const solaris_slice_t *
     else filter->raw_requested = 1;
     if (filter->tail != NULL) filter->tail->next = request;
     else filter->head = request;
+    if (filter->submit == NULL) filter->submit = request;
     filter->tail = request; schedule(filter); return SOLARIS_OK;
 }
 static solaris_status_t write_stream(void *state, const solaris_slice_t *slice, solaris_io_done_fn done, void *context)
@@ -449,13 +514,13 @@ solaris_status_t solaris_filter_open(solaris_executor_t *owner,
     if (rc != SOLARIS_OK) { solaris_scope_release(&filter->scope); close_status(filter, rc); return rc; }
     solaris_dialer_options_t wire_options = filter->options;
     wire_options.parent_scope = &filter->scope;
-    /* Record framing may expand data. Encoders remain budgeted; one encoded
-     * write is in flight, and the underlying queue is independently bounded. */
+    /* Record framing may expand data. Both the encoded bytes in flight and
+     * the underlying carrier queue are bounded independently of plaintext. */
     if (wire_options.pending_byte_limit > (UINT32_MAX - 65536u) / 2u) {
         close_status(filter, SOLARIS_EINVAL); return SOLARIS_EINVAL;
     }
     wire_options.pending_byte_limit = wire_options.pending_byte_limit * 2u + 65536u;
-    wire_options.pending_request_limit = 1u; wire_options.read_chunk_size = FILTER_READ_BYTES;
+    wire_options.read_chunk_size = FILTER_READ_BYTES;
     rc = solaris_carrier_open(carrier, owner, &wire_options, peer, &carrier_callbacks, filter, &filter->carrier);
     if (rc != SOLARIS_OK) { close_status(filter, rc); return rc; }
     solaris_scope_retain(&filter->scope);

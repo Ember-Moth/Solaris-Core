@@ -6,7 +6,7 @@
 #include <string.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
-enum { WRAPPED = 32, UPLOAD = 65541, REMAINING = 1000, DOWNLOAD = 20003, PREFIX = 7 };
+enum { WRAPPED_FIRST = 32768, WRAPPED = 49157, UPLOAD = 65541, REMAINING = 1000, DOWNLOAD = 20003, PREFIX = 7 };
 typedef struct fixture {
     solaris_executor_t *owner;
     solaris_tls_context_t *trust;
@@ -19,34 +19,28 @@ typedef struct fixture {
     int cancel;
 } fixture_t;
 static uint8_t pattern(size_t i) { return (uint8_t)(i * 43u + 69u); }
-static void maybe_finish(fixture_t *f)
-{
-    if (!f->cancel && f->received == PREFIX + REMAINING + DOWNLOAD && f->uploaded && !f->shutdown)
-        CHECK(solaris_stream_shutdown_write(f->stream, NULL, NULL) == SOLARIS_EINVAL);
-}
 static void shutdown_done(void *context, solaris_status_t status)
-{ fixture_t *f = context; CHECK(status == SOLARIS_OK && ++f->shutdown == 1u); }
-static void finish_if_ready(fixture_t *f)
-{
-    maybe_finish(f);
-    if (!f->cancel && f->received == PREFIX + REMAINING + DOWNLOAD && f->uploaded && !f->shutdown)
-        CHECK(solaris_stream_shutdown_write(f->stream, shutdown_done, f) == SOLARIS_OK);
-}
-static void wrapped(void *context, solaris_status_t status)
+{ fixture_t *f = context; CHECK(status == SOLARIS_OK && ++f->shutdown == 1u && f->uploaded == 1u); }
+static void wrapped_first(void *context, solaris_status_t status)
 {
     fixture_t *f = context; CHECK(status == (f->cancel ? SOLARIS_ECANCELLED : SOLARIS_OK));
     CHECK(++f->wrapped == 1u && f->barrier == 0u);
 }
+static void wrapped_last(void *context, solaris_status_t status)
+{
+    fixture_t *f = context; CHECK(status == (f->cancel ? SOLARIS_ECANCELLED : SOLARIS_OK));
+    CHECK(++f->wrapped == 2u && f->barrier == 0u);
+}
 static void switched(void *context, solaris_status_t status)
 {
     fixture_t *f = context; CHECK(status == (f->cancel ? SOLARIS_ECANCELLED : SOLARIS_OK));
-    CHECK(f->wrapped == 1u && ++f->barrier == 1u && f->uploaded == 0u);
+    CHECK(f->wrapped == 2u && ++f->barrier == 1u && f->uploaded == 0u);
     if (!f->cancel) { solaris_io_snapshot_t stats; CHECK(solaris_stream_get_snapshot(f->stream, &stats) == SOLARIS_OK && stats.raw_write); }
 }
 static void uploaded(void *context, solaris_status_t status)
 {
     fixture_t *f = context; CHECK(status == (f->cancel ? SOLARIS_ECANCELLED : SOLARIS_OK));
-    CHECK(f->barrier == 1u && ++f->uploaded == 1u); finish_if_ready(f);
+    CHECK(f->barrier == 1u && ++f->uploaded == 1u);
 }
 static void opened(void *context, solaris_stream_t *stream, solaris_status_t status)
 {
@@ -55,14 +49,17 @@ static void opened(void *context, solaris_stream_t *stream, solaris_status_t sta
     solaris_buffer_t *buffer; CHECK(solaris_buffer_allocate(solaris_executor_budget(f->owner), WRAPPED + UPLOAD, &buffer) == SOLARIS_OK);
     for (size_t i = 0u; i < WRAPPED + UPLOAD; ++i) solaris_buffer_mutable_data(buffer)[i] = pattern(i);
     CHECK(solaris_buffer_set_length(buffer, WRAPPED + UPLOAD) == SOLARIS_OK);
-    solaris_slice_t first = {buffer, 0u, WRAPPED}, second = {buffer, WRAPPED, UPLOAD};
-    CHECK(solaris_stream_write(stream, &first, wrapped, f) == SOLARIS_OK);
+    solaris_slice_t first = {buffer, 0u, WRAPPED_FIRST}, last = {buffer, WRAPPED_FIRST, WRAPPED - WRAPPED_FIRST};
+    solaris_slice_t raw = {buffer, WRAPPED, UPLOAD};
+    CHECK(solaris_stream_write(stream, &first, wrapped_first, f) == SOLARIS_OK);
+    CHECK(solaris_stream_write(stream, &last, wrapped_last, f) == SOLARIS_OK);
     CHECK(solaris_stream_write_raw(stream, switched, f) == SOLARIS_OK);
     CHECK(solaris_stream_write_raw(stream, switched, f) == SOLARIS_EBUSY);
-    CHECK(solaris_stream_write(stream, &second, uploaded, f) == SOLARIS_OK);
-    CHECK(solaris_stream_write(stream, &second, uploaded, f) == SOLARIS_EAGAIN);
+    CHECK(solaris_stream_write(stream, &raw, uploaded, f) == SOLARIS_OK);
+    CHECK(solaris_stream_write(stream, &raw, uploaded, f) == SOLARIS_EAGAIN);
     solaris_buffer_release(buffer);
     if (f->cancel) CHECK(solaris_stream_close(stream) == SOLARIS_OK);
+    else CHECK(solaris_stream_shutdown_write(stream, shutdown_done, f) == SOLARIS_OK);
 }
 static void resumed(void *context, solaris_status_t status)
 { fixture_t *f = context; f->resume = NULL; CHECK(status == SOLARIS_OK && f->received == PREFIX); CHECK(solaris_stream_set_reading(f->stream, 1) == SOLARIS_OK); }
@@ -84,14 +81,14 @@ static void data(void *context, solaris_stream_t *stream, const solaris_buffer_t
             CHECK(bytes[i] == expected);
         }
     }
-    f->received += count; finish_if_ready(f);
+    f->received += count;
 }
 static void stream_eof(void *context, solaris_stream_t *stream)
 { fixture_t *f = context; CHECK(stream == f->stream && ++f->eof == 1u && f->received == PREFIX + REMAINING + DOWNLOAD); }
 static void closed(void *context, solaris_stream_t *stream, solaris_status_t status)
 {
     fixture_t *f = context; CHECK(stream == f->stream && status == SOLARIS_OK && ++f->closed == 1u);
-    CHECK(f->wrapped == 1u && f->barrier == 1u && f->uploaded == 1u && f->resume == NULL);
+    CHECK(f->wrapped == 2u && f->barrier == 1u && f->uploaded == 1u && f->resume == NULL);
     solaris_io_snapshot_t stats; CHECK(solaris_stream_get_snapshot(stream, &stats) == SOLARIS_OK);
     CHECK(stats.pending_bytes == 0u && stats.pending_requests == 0u);
     if (!f->cancel) CHECK(stats.raw_read && stats.raw_write && stats.read_eof && stats.write_shutdown &&
@@ -103,7 +100,7 @@ static const solaris_stream_callbacks_t callbacks = {opened, data, stream_eof, N
 static void start(void *context, solaris_status_t status)
 {
     fixture_t *f = context; CHECK(status == SOLARIS_OK);
-    solaris_dialer_options_t options = {.pending_byte_limit = WRAPPED + UPLOAD, .pending_request_limit = 2u,
+    solaris_dialer_options_t options = {.pending_byte_limit = WRAPPED + UPLOAD, .pending_request_limit = 3u,
         .read_chunk_size = PREFIX, .open_timeout_ms = 2000u};
     CHECK(solaris_tls_open(f->owner, f->trust, "localhost", SOLARIS_TLS_1_2, NULL, &options, &f->peer, &callbacks, f, &f->stream) == SOLARIS_OK);
 }

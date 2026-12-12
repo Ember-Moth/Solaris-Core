@@ -33,10 +33,22 @@ static void written(void *context, solaris_status_t status)
     tls_case_t *test = context;
     CHECK(status == (test->mode == TLS_WRITE_CANCEL ? SOLARIS_ECANCELLED :
         test->mode == TLS_CARRIER_CAUSE ? SOLARIS_ENOMEM : SOLARIS_OK));
+    if (test->mode == TLS_ECHO) {
+        /* The next plaintext request already has ciphertext in the carrier
+         * when the first request completes. */
+        solaris_io_snapshot_t wire;
+        CHECK(solaris_stream_get_snapshot(test->inner, &wire) == SOLARIS_OK && wire.pending_requests != 0u);
+    }
+    test->writes++;
+}
+static void last_written(void *context, solaris_status_t status)
+{
+    tls_case_t *test = context;
+    CHECK(test->mode == TLS_ECHO && test->writes == 1u && status == SOLARIS_OK);
     test->writes++;
 }
 static void shutdown_done(void *context, solaris_status_t status)
-{ CHECK(status == SOLARIS_OK); ((tls_case_t *)context)->shutdowns++; }
+{ tls_case_t *test = context; CHECK(status == SOLARIS_OK && test->writes == 2u); test->shutdowns++; }
 static void resume(void *context, solaris_status_t status)
 {
     tls_case_t *test = context; test->resume = NULL;
@@ -66,8 +78,13 @@ static void opened(void *context, solaris_stream_t *stream, solaris_status_t sta
     unsigned char *bytes = solaris_buffer_mutable_data(buffer);
     for (size_t i = 0u; i < PAYLOAD_BYTES; ++i) bytes[i] = content(i);
     CHECK(solaris_buffer_set_length(buffer, PAYLOAD_BYTES) == SOLARIS_OK);
-    solaris_slice_t slice = {buffer, 0u, PAYLOAD_BYTES};
+    size_t first = test->mode == TLS_ECHO ? 32768u : PAYLOAD_BYTES;
+    solaris_slice_t slice = {buffer, 0u, first};
     CHECK(solaris_stream_write(stream, &slice, written, test) == SOLARIS_OK);
+    if (test->mode == TLS_ECHO) {
+        solaris_slice_t last = {buffer, first, PAYLOAD_BYTES - first};
+        CHECK(solaris_stream_write(stream, &last, last_written, test) == SOLARIS_OK);
+    }
     CHECK(solaris_stream_write(stream, &slice, written, test) == SOLARIS_EAGAIN);
     solaris_buffer_release(buffer);
     if (test->mode == TLS_WRITE_CANCEL) { CHECK(solaris_stream_close(stream) == SOLARIS_OK); return; }
@@ -82,13 +99,19 @@ static void data(void *context, solaris_stream_t *stream, const solaris_buffer_t
     CHECK(test->received + length <= PAYLOAD_BYTES);
     for (size_t i = 0u; i < length; ++i) CHECK(solaris_buffer_data(buffer)[i] == content(test->received + i));
     test->received += length;
-    if (test->received == PAYLOAD_BYTES)
-        CHECK(solaris_stream_shutdown_write(stream, shutdown_done, test) == SOLARIS_OK);
 }
 static void stream_eof(void *context, solaris_stream_t *stream)
 { tls_case_t *test = context; CHECK(stream == test->stream); test->eof++; }
 static void writable(void *context, solaris_stream_t *stream)
-{ tls_case_t *test = context; CHECK(stream == test->stream); test->writable++; }
+{
+    tls_case_t *test = context; CHECK(stream == test->stream); test->writable++;
+    if (test->mode == TLS_ECHO) {
+        solaris_io_snapshot_t stats;
+        CHECK(solaris_stream_get_snapshot(stream, &stats) == SOLARIS_OK && test->writes == 1u &&
+            stats.pending_requests == 1u && stats.pending_bytes == PAYLOAD_BYTES - 32768u);
+        CHECK(solaris_stream_shutdown_write(stream, shutdown_done, test) == SOLARIS_OK);
+    }
+}
 static void closed(void *context, solaris_stream_t *stream, solaris_status_t status)
 {
     tls_case_t *test = context;
@@ -186,16 +209,17 @@ static void start(void *context, solaris_status_t status)
     solaris_dialer_options_t options;
     solaris_dialer_options_init(&options);
     options.pending_byte_limit = PAYLOAD_BYTES;
-    options.pending_request_limit = 1u;
+    options.pending_request_limit = test->mode == TLS_ECHO ? 2u : 1u;
     options.read_chunk_size = 733u;
     options.open_timeout_ms = test->mode == TLS_STALL ? 30u : 2000u;
     options.prepare_socket = policy; options.policy_context = test;
     solaris_stream_factory_t factory = {.open = test->mode == TLS_STOP ? stop_factory :
-        test->mode == TLS_CARRIER_CAUSE ? cause_factory : reject, .context = test};
+        test->mode == TLS_CARRIER_CAUSE || test->mode == TLS_ECHO ? cause_factory : reject, .context = test};
     solaris_status_t rc = solaris_tls_open(test->owner, test->trust,
         test->mode == TLS_WRONG_NAME ? "wrong.example" : "localhost",
         SOLARIS_TLS_1_2,
-        test->mode == TLS_REJECT_CARRIER || test->mode == TLS_STOP || test->mode == TLS_CARRIER_CAUSE ? &factory : NULL,
+        test->mode == TLS_REJECT_CARRIER || test->mode == TLS_STOP || test->mode == TLS_CARRIER_CAUSE ||
+            test->mode == TLS_ECHO ? &factory : NULL,
         &options, &test->peer,
         &callbacks, test, &test->stream);
     if (test->mode == TLS_REJECT_CARRIER) { CHECK(rc == SOLARIS_EACCESS && test->stream == NULL); }
@@ -239,7 +263,7 @@ static void run_case(solaris_budget_t *budget, solaris_tls_context_t *trust, int
         if (mode == TLS_CARRIER_CAUSE)
             CHECK(test.open_status == SOLARIS_OK && test.writes == 1u && test.close_status == SOLARIS_ENOMEM);
         if (mode == TLS_ECHO) CHECK(test.open_status == SOLARIS_OK && test.close_status == SOLARIS_OK &&
-            test.writes == 1u && test.shutdowns == 1u && test.eof == 1u && test.writable == 1u);
+            test.writes == 2u && test.shutdowns == 1u && test.eof == 1u && test.writable == 1u);
     }
     solaris_test_event_destroy(&test.done); solaris_test_event_destroy(&test.ready);
     solaris_test_event_destroy(&test.stop_pending); solaris_test_event_destroy(&test.stop_resume);

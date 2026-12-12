@@ -17,6 +17,8 @@
 
 #define TLS_RECORD_BYTES 16384u
 #define TLS_BIO_BYTES 32768u
+/* At most 256 KiB accepted by the carrier, plus one staged BIO output. */
+#define TLS_WIRE_REQUESTS 8u
 #define TLS_CERT_BYTES (256u * 1024u)
 #define TLS_PUMP_STEPS 32u
 enum { TLS_WRITE, TLS_SHUTDOWN, TLS_RAW };
@@ -177,6 +179,9 @@ typedef struct tls_write {
     size_t offset;
     solaris_io_done_fn callback;
     void *context;
+    struct tls_stream *tls;
+    unsigned int wire_writes;
+    solaris_status_t status;
     int kind;
 } tls_write_t;
 
@@ -205,18 +210,20 @@ typedef struct tls_stream {
     solaris_stream_callbacks_t callbacks;
     void *context;
     solaris_io_snapshot_t stats;
-    tls_write_t *head, *tail;
+    tls_write_t *head, *tail, *submit;
+    unsigned int wire_writes;
     const solaris_buffer_t *input;
     size_t input_offset;
     uint8_t record_header[5];
     size_t record_header_size, record_remaining;
     solaris_buffer_t *output;
+    tls_write_t *output_request;
     solaris_buffer_t *alpn_offer;
     uint8_t selected_alpn[SOLARIS_TLS_MAX_ALPN_PROTOCOL];
     size_t selected_alpn_length;
     solaris_status_t close_status;
     int accepted, connected, opened, handshake_done, reading;
-    int close_requested, writable_requested, wire_writing, wire_shutting;
+    int close_requested, writable_requested, write_error, wire_shutting;
     int shutdown_requested, notify_sent, wire_eof, wire_gone, bio_eof;
     int record_complete, want_input, raw_requested;
     int require_alpn;
@@ -228,6 +235,7 @@ static void fail(tls_stream_t *tls, solaris_status_t status);
 static void finish_request(tls_stream_t *tls, solaris_status_t status)
 {
     tls_write_t *request = tls->head;
+    if (tls->submit == request) tls->submit = request->next;
     tls->head = request->next;
     if (tls->head == NULL) tls->tail = NULL;
     if (request->kind == TLS_WRITE) {
@@ -404,8 +412,7 @@ static const solaris_stream_callbacks_t wire_callbacks = {
 static void wire_written(void *context, solaris_status_t status)
 {
     tls_stream_t *tls = context;
-    tls->wire_writing = 0;
-    solaris_buffer_release(tls->output); tls->output = NULL;
+    tls->wire_writes--;
     if (!tls->scope.cancelled) {
         if (status != SOLARIS_OK) fail(tls, status);
         else schedule(tls);
@@ -413,6 +420,50 @@ static void wire_written(void *context, solaris_status_t status)
     solaris_scope_release(&tls->scope);
 }
 
+/* Write completions belong to the producing plaintext request, not to a
+ * whole burst. Keep the successful prefix even if a later piece fails. */
+static void finish_writes(tls_stream_t *tls)
+{
+    while (!tls->scope.cancelled && tls->head != NULL && tls->head->kind == TLS_WRITE) {
+        tls_write_t *request = tls->head;
+        if (request->status != SOLARIS_OK) { fail(tls, request->status); break; }
+        if (request == tls->submit || request->wire_writes != 0u) break;
+        finish_request(tls, SOLARIS_OK);
+    }
+}
+static void write_failed(tls_stream_t *tls, tls_write_t *request, solaris_status_t status)
+{
+    if (request->status == SOLARIS_OK) request->status = status;
+    tls->write_error = 1;
+    finish_writes(tls);
+}
+static void data_written(void *context, solaris_status_t status)
+{
+    tls_write_t *request = context;
+    tls_stream_t *tls = request->tls;
+    tls->wire_writes--; request->wire_writes--;
+    if (status == SOLARIS_OK) finish_writes(tls);
+    else if (!tls->scope.cancelled) write_failed(tls, request, status);
+    schedule(tls);
+    solaris_scope_release(&tls->scope);
+}
+static int submit_wire(tls_stream_t *tls, const solaris_slice_t *slice, tls_write_t *request)
+{
+    if (tls->wire_writes >= TLS_WIRE_REQUESTS) return 0;
+    solaris_status_t rc = solaris_stream_write(tls->wire, slice,
+        request != NULL ? data_written : wire_written, request != NULL ? (void *)request : tls);
+    if (rc == SOLARIS_OK) {
+        tls->wire_writes++;
+        if (request != NULL) request->wire_writes++;
+        solaris_scope_retain(&tls->scope);
+        return 1;
+    }
+    if (rc != SOLARIS_EAGAIN && rc != SOLARIS_ECLOSED) {
+        if (request != NULL) write_failed(tls, request, rc);
+        else fail(tls, rc);
+    }
+    return 0;
+}
 static void wire_shutdown(void *context, solaris_status_t status)
 {
     tls_stream_t *tls = context;
@@ -426,29 +477,42 @@ static void wire_shutdown(void *context, solaris_status_t status)
     solaris_scope_release(&tls->scope);
 }
 
-/* Returns true only when every encrypted byte has reached a write completion. */
+/* The paired BIO bounds each output buffer. Drain it in one copy, including
+ * the record overhead; the output slot preserves bytes across EAGAIN. */
+static int stage_output(tls_stream_t *tls, tls_write_t *request)
+{
+    size_t count = BIO_pending(tls->bio);
+    if (count == 0u) return 1;
+    /* An outer TLS control record must never cross the raw write barrier. */
+    if (tls->stats.raw_write) { fail(tls, SOLARIS_EIO); return 0; }
+    assert(tls->output == NULL && count <= TLS_BIO_BYTES);
+    solaris_status_t rc = solaris_buffer_allocate(solaris_executor_budget(tls->scope.owner), count, &tls->output);
+    if (rc == SOLARIS_OK) {
+        int got = BIO_read(tls->bio, solaris_buffer_mutable_data(tls->output), (int)count);
+        if (got == (int)count) {
+            (void)solaris_buffer_set_length(tls->output, count); solaris_buffer_publish(tls->output);
+            tls->output_request = request;
+            return 1;
+        }
+        rc = SOLARIS_EIO;
+    }
+    if (request != NULL) write_failed(tls, request, rc);
+    else fail(tls, rc);
+    return 0;
+}
+
+/* True when all BIO output has been admitted, not necessarily completed. */
 static int flush_wire(tls_stream_t *tls)
 {
-    if (tls->wire_writing) return 0;
-    if (tls->output == NULL) {
-        size_t count = BIO_pending(tls->bio);
-        if (count == 0u) return 1;
-        /* After a write transition an outer TLS control record cannot be
-         * injected into the raw stream. Fail instead of corrupting it. */
-        if (tls->stats.raw_write) { fail(tls, SOLARIS_EIO); return 0; }
-        if (count > TLS_RECORD_BYTES) count = TLS_RECORD_BYTES;
-        solaris_status_t rc = solaris_buffer_allocate(solaris_executor_budget(tls->scope.owner), count, &tls->output);
-        if (rc != SOLARIS_OK) { fail(tls, rc); return 0; }
-        int got = BIO_read(tls->bio, solaris_buffer_mutable_data(tls->output), (int)count);
-        if (got <= 0) { fail(tls, SOLARIS_EIO); return 0; }
-        (void)solaris_buffer_set_length(tls->output, (size_t)got);
-        solaris_buffer_publish(tls->output);
+    while (!tls->scope.cancelled && !tls->write_error) {
+        if (tls->output == NULL && !stage_output(tls, NULL)) break;
+        if (tls->output == NULL) return 1;
+        solaris_slice_t slice = {tls->output, 0u, solaris_buffer_length(tls->output)};
+        tls_write_t *request = tls->output_request;
+        if (!submit_wire(tls, &slice, request)) break;
+        solaris_buffer_release(tls->output); tls->output = NULL; tls->output_request = NULL;
+        if (request != NULL && request->offset == request->slice.length) tls->submit = request->next;
     }
-    solaris_slice_t slice = {tls->output, 0u, solaris_buffer_length(tls->output)};
-    solaris_status_t rc = solaris_stream_write(tls->wire, &slice, wire_written, tls);
-    if (rc == SOLARIS_OK) {
-        tls->wire_writing = 1; solaris_scope_retain(&tls->scope);
-    } else if (rc != SOLARIS_EAGAIN) wire_failed(tls, rc);
     return 0;
 }
 
@@ -492,7 +556,7 @@ static int feed_wire(tls_stream_t *tls)
 
 /* SSL_get_error must immediately follow its SSL operation, before callbacks
  * or BIO work can alter the thread's error queue. */
-static int ssl_result(tls_stream_t *tls, int result)
+static int ssl_result(tls_stream_t *tls, int result, tls_write_t *request)
 {
     int error = SSL_get_error(tls->ssl, result);
     if (error == SSL_ERROR_WANT_READ) {
@@ -508,7 +572,9 @@ static int ssl_result(tls_stream_t *tls, int result)
         return 0;
     }
     tls->stats.last_system_error = (int32_t)ERR_peek_error();
-    fail(tls, SSL_get_verify_result(tls->ssl) == X509_V_OK ? SOLARIS_EIO : SOLARIS_EACCESS);
+    solaris_status_t status = SSL_get_verify_result(tls->ssl) == X509_V_OK ? SOLARIS_EIO : SOLARIS_EACCESS;
+    if (request != NULL) write_failed(tls, request, status);
+    else fail(tls, status);
     ERR_clear_error();
     return 0;
 }
@@ -580,12 +646,13 @@ static void pump(void *context)
                 tls->handshake_done = 1;
                 if (!tls->handshake_only.ready) opened(tls);
                 progress = 1;
-            } else progress |= ssl_result(tls, rc);
+            } else progress |= ssl_result(tls, rc, NULL);
         }
         if (tls->scope.cancelled) break;
-        int flushed = flush_wire(tls);
+        int admitted = flush_wire(tls);
         if (tls->scope.cancelled) break;
-        if (tls->handshake_done && !tls->opened && flushed) {
+        int drained = admitted && tls->wire_writes == 0u;
+        if (tls->handshake_done && !tls->opened && drained) {
             if (!tls->record_complete || tls->input || BIO_pending(SSL_get_rbio(tls->ssl)) || SSL_pending(tls->ssl)) {
                 fail(tls, SOLARIS_EIO); break;
             }
@@ -595,8 +662,9 @@ static void pump(void *context)
             tls->stats.raw_read = 1u; tls->stats.raw_write = 1u;
             opened(tls); progress = 1;
         }
-        if (tls->opened && tls->head != NULL && flushed && !tls->wire_shutting && !tls->scope.cancelled) {
-            tls_write_t *request = tls->head;
+        if (tls->opened && tls->submit != NULL && admitted && !tls->wire_shutting && !tls->scope.cancelled &&
+            (tls->submit->kind == TLS_WRITE || (drained && tls->submit == tls->head))) {
+            tls_write_t *request = tls->submit;
             if (request->kind == TLS_RAW) {
                 tls->stats.raw_write = 1u; finish_request(tls, SOLARIS_OK); progress = 1;
             } else if (request->kind == TLS_SHUTDOWN) {
@@ -604,27 +672,31 @@ static void pump(void *context)
                     ERR_clear_error();
                     int rc = SSL_shutdown(tls->ssl);
                     if (rc >= 0) { tls->notify_sent = 1; progress = 1; }
-                    else progress |= ssl_result(tls, rc);
+                    else progress |= ssl_result(tls, rc, NULL);
                 } else {
                     solaris_status_t rc = solaris_stream_shutdown_write(tls->wire, wire_shutdown, tls);
                     if (rc == SOLARIS_OK) { tls->wire_shutting = 1; solaris_scope_retain(&tls->scope); }
                     else wire_failed(tls, rc);
                 }
             } else if (request->offset == request->slice.length) {
-                finish_request(tls, SOLARIS_OK); progress = 1;
-            } else {
+                tls->submit = request->next; finish_writes(tls); progress = 1;
+            } else if (tls->wire_writes < TLS_WIRE_REQUESTS) {
                 size_t amount = request->slice.length - request->offset;
-                if (amount > TLS_RECORD_BYTES) amount = TLS_RECORD_BYTES;
-                const uint8_t *input = solaris_buffer_data(request->slice.buffer) + request->slice.offset + request->offset;
                 if (tls->stats.raw_write) {
-                    solaris_status_t rc = solaris_buffer_copy(solaris_executor_budget(tls->scope.owner), input, amount, &tls->output);
-                    if (rc != SOLARIS_OK) fail(tls, rc);
-                    else { request->offset += amount; progress = 1; }
+                    if (amount > TLS_BIO_BYTES) amount = TLS_BIO_BYTES;
+                    solaris_slice_t slice = {request->slice.buffer, request->slice.offset + request->offset, amount};
+                    if (submit_wire(tls, &slice, request)) {
+                        request->offset += amount; progress = 1;
+                        if (request->offset == request->slice.length) tls->submit = request->next;
+                    }
                 } else {
+                    if (amount > TLS_RECORD_BYTES) amount = TLS_RECORD_BYTES;
+                    const uint8_t *input = solaris_buffer_data(request->slice.buffer) + request->slice.offset + request->offset;
                     ERR_clear_error();
                     int rc = SSL_write(tls->ssl, input, (int)amount);
                     if (rc > 0) { request->offset += (size_t)rc; progress = 1; }
-                    else progress |= ssl_result(tls, rc);
+                    else progress |= ssl_result(tls, rc, request);
+                    if (!tls->scope.cancelled && !tls->write_error && stage_output(tls, request)) (void)flush_wire(tls);
                 }
             }
         }
@@ -642,7 +714,7 @@ static void pump(void *context)
                 (void)solaris_buffer_set_length(buffer, (size_t)count); solaris_buffer_publish(buffer);
                 tls->stats.bytes_read += (uint64_t)count;
                 tls->callbacks.on_data(tls->context, &tls->stream, buffer); progress = 1;
-            } else progress |= ssl_result(tls, count);
+            } else progress |= ssl_result(tls, count, NULL);
             solaris_buffer_release(buffer);
             }
         }
@@ -653,7 +725,8 @@ static void pump(void *context)
     if (tls->scope.cancelled) {
         solaris_status_t status = tls->close_status == SOLARIS_OK ? SOLARIS_ECANCELLED : tls->close_status;
         if (!tls->opened) { tls->opened = 1; tls->callbacks.on_open(tls->context, &tls->stream, status); }
-        while (tls->head != NULL) finish_request(tls, status);
+        tls->output_request = NULL;
+        while (tls->head != NULL && tls->head->wire_writes == 0u) finish_request(tls, status);
     } else {
         if (tls->wire != NULL && !tls->wire_eof) {
             int want = tls->input == NULL && (!tls->handshake_done || (tls->opened && tls->reading && !tls->stats.read_eof));
@@ -691,7 +764,7 @@ static solaris_status_t enqueue(tls_stream_t *tls, const solaris_slice_t *slice,
     tls_write_t *request = solaris_memory_allocate(solaris_executor_budget(tls->scope.owner), sizeof(*request));
     if (request == NULL) return SOLARIS_ENOMEM;
     memset(request, 0, sizeof(*request));
-    request->callback = done; request->context = context; request->kind = kind;
+    request->callback = done; request->context = context; request->kind = kind; request->tls = tls;
     if (slice != NULL) {
         request->slice = *slice; solaris_buffer_retain(slice->buffer);
         tls->stats.pending_requests++; tls->stats.pending_bytes += slice->length;
@@ -699,6 +772,7 @@ static solaris_status_t enqueue(tls_stream_t *tls, const solaris_slice_t *slice,
     else tls->raw_requested = 1;
     if (tls->tail != NULL) tls->tail->next = request;
     else tls->head = request;
+    if (tls->submit == NULL) tls->submit = request;
     tls->tail = request;
     schedule(tls);
     return SOLARIS_OK;
@@ -853,15 +927,16 @@ solaris_status_t solaris_tls_open_ex(solaris_executor_t *owner,
     solaris_scope_retain(&tls->scope);
     rc = solaris_deadline_start(owner, delay, deadline, tls, &tls->deadline);
     if (rc != SOLARIS_OK) { solaris_scope_release(&tls->scope); fail(tls, rc); return rc; }
-    /* Encrypted records must fit even if a caller selects tiny plaintext
-     * limits. There is only one in-flight wire write, bounded to one record. */
+    /* BIO output and its bounded window must fit even if a caller selects
+     * tiny plaintext limits. */
     solaris_dialer_options_t wire_options = tls->options;
     wire_options.parent_scope = &tls->scope;
     now = solaris_executor_now_ns(owner);
     if (now >= tls->open_deadline_ns) { fail(tls, SOLARIS_ETIMEDOUT); return SOLARIS_ETIMEDOUT; }
     wire_options.open_timeout_ms = (tls->open_deadline_ns - now - 1) / UINT64_C(1000000) + 1;
-    if (wire_options.pending_byte_limit < TLS_RECORD_BYTES) wire_options.pending_byte_limit = TLS_RECORD_BYTES;
-    wire_options.pending_request_limit = 1u;
+    if (wire_options.pending_byte_limit < TLS_WIRE_REQUESTS * TLS_BIO_BYTES)
+        wire_options.pending_byte_limit = TLS_WIRE_REQUESTS * TLS_BIO_BYTES;
+    wire_options.pending_request_limit = TLS_WIRE_REQUESTS;
     wire_options.read_chunk_size = TLS_RECORD_BYTES;
     rc = solaris_carrier_open(carrier, owner, &wire_options, peer, &wire_callbacks, tls, &tls->wire);
     if (rc != SOLARIS_OK) { fail(tls, rc); return rc; }
