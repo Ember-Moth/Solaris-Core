@@ -278,7 +278,9 @@ int main(void)
              global = group(old, "GLOBAL").id, top = group(old, "Top").id;
     CHECK(initial.config_revision == revision && group(old, "Choice").selection_reason == SOLARIS_SELECTION_CONFIG);
     CHECK(set_mode(&f, revision, SOLARIS_MODE_RULE, SOLARIS_OK) == initial.selection_revision);
-    CHECK(select_node(&f, revision, global, direct, SOLARIS_OK) == initial.selection_revision);
+    /* GLOBAL starts on its first member, the first configured group. */
+    CHECK(group(old, "GLOBAL").selected_id == top);
+    CHECK(select_node(&f, revision, global, top, SOLARIS_OK) == initial.selection_revision);
     queued_cancel(&f, revision, initial.selection_revision);
     solaris_config_admission_t *old_view;
     CHECK(solaris_config_admission_acquire(f.engine, revision, &old_view) == SOLARIS_OK);

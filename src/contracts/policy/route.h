@@ -81,6 +81,11 @@ typedef struct solaris_route_options {
      * NULL is valid and means zero rules (DIRECT fallback in rule mode). */
     const solaris_route_table_t *table;
     uint64_t direct_target, global_target, timeout_ms;
+    /* Global mode only: loopback, private (RFC 1918, CGNAT, IPv6 ULA),
+     * link-local, multicast and broadcast addresses and the names localhost
+     * and *.local go to direct_target instead of global_target. A Fake-IP
+     * destination is judged by its restored name, never by its address. */
+    int global_bypass;
     void *context;
     /* Context pins immutable config AND control views for the full job. These
      * optional functions must be provided as a pair, and run on owner. */

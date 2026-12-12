@@ -41,6 +41,7 @@ struct solaris_config {
     solaris_config_dns_t *dns;
     struct solaris_config_chain *chain; /* image arena; NULL without chained nodes */
     uint64_t direct_target, global_target;
+    int global_bypass;
     const char *base_directory, *source_name;
 };
 struct solaris_diagnostics {
@@ -58,6 +59,7 @@ typedef struct cfg_context {
     void *chain; /* proxy_chain module scratch (AST arena) */
     solaris_status_t status;
     uint32_t nodes, entries;
+    size_t builtin_nodes; /* DIRECT/REJECT lead image->nodes. */
     unsigned errors;
 } cfg_context_t;
 void *cfg_alloc(cfg_arena_t *arena, size_t size);

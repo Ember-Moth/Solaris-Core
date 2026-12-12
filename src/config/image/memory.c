@@ -186,6 +186,10 @@ uint64_t solaris_config_global_target(const solaris_config_t *c)
 {
     return c ? c->global_target : 0;
 }
+int solaris_config_global_bypass(const solaris_config_t *c)
+{
+    return c ? c->global_bypass : 0;
+}
 const char *solaris_config_base_directory(const solaris_config_t *c)
 {
     return c ? c->base_directory : NULL;

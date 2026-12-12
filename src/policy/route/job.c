@@ -195,6 +195,32 @@ static solaris_status_t acquire(solaris_route_job_t *job, uint64_t target, uint6
         job->result.dial_target = job->result.metadata.resolved;
     settle(job, SOLARIS_OK); return SOLARIS_OK;
 }
+/* Global mode bypass: the destination actually dialled decides. A sniffed
+ * name that only routes keeps its numeric endpoint; a restored Fake-IP
+ * destination is its name by now, so the synthetic address never counts. */
+static int private_address(const solaris_address_t *address)
+{
+    const uint8_t *ip = address->ip;
+    if (address->family == SOLARIS_ADDRESS_IPV4)
+        return ip[0] == 127 || ip[0] == 10 || (ip[0] == 172 && (ip[1] & 0xf0) == 16) ||
+               (ip[0] == 192 && ip[1] == 168) || (ip[0] == 169 && ip[1] == 254) ||
+               (ip[0] == 100 && (ip[1] & 0xc0) == 64) || (ip[0] & 0xf0) == 224 ||
+               (ip[0] == 255 && ip[1] == 255 && ip[2] == 255 && ip[3] == 255);
+    static const uint8_t loopback[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    return !memcmp(ip, loopback, sizeof(loopback)) || (ip[0] & 0xfe) == 0xfc || ip[0] == 0xff ||
+           (ip[0] == 0xfe && (ip[1] & 0xc0) == 0x80);
+}
+static int local_destination(const solaris_route_job_t *job)
+{
+    const solaris_address_t *target = route_only_domain(job) ? &job->result.metadata.original_destination :
+        &job->result.metadata.destination;
+    if (numeric(target)) {
+        solaris_address_t address = unmap(target);
+        return private_address(&address);
+    }
+    size_t length = strlen(job->domain);
+    return !strcmp(job->domain, "localhost") || (length > 6 && !strcmp(job->domain + length - 6, ".local"));
+}
 /* Generic multi-dimension evaluation: domain table -> pruned residuals ->
  * source trie -> destination trie (when numeric/resolved); returns 1 when
  * lazy DNS must run before deciding. No per-kind branches. */
@@ -261,8 +287,10 @@ static void run(void *context)
         job->attempted = 0;
     }
     if (job->options.mode != SOLARIS_MODE_RULE) {
-        solaris_status_t rc = acquire(job, job->options.mode == SOLARIS_MODE_DIRECT ? job->options.direct_target : job->options.global_target,
-            UINT64_MAX, NULL);
+        uint64_t target = job->options.mode == SOLARIS_MODE_DIRECT ? job->options.direct_target : job->options.global_target;
+        if (job->options.mode == SOLARIS_MODE_GLOBAL && job->options.global_bypass && job->options.direct_target &&
+            local_destination(job)) target = job->options.direct_target;
+        solaris_status_t rc = acquire(job, target, UINT64_MAX, NULL);
         if (rc != SOLARIS_OK && !job->settled) settle(job, rc);
         goto done;
     }

@@ -226,6 +226,7 @@ stop 清空 active、关闭全部业务资源并使未提交候选失效；重�
 执行时配置已变化则返回 EAGAIN；错误的组/成员或模式返回 EINVAL。只有 MANUAL 组允许手动切换，其他组通过完成回调返回 ENOTSUP。
 成功结果提供 config/selection revision；模式或选择没有变化时保持 selection revision。手动选择不被健康探测覆盖。
 模式/选择变化不推进 config revision，因此不会使只因控制变更而准备的候选失效。没有 GLOBAL 的裁剪构建不能切到 global。
+GLOBAL 的成员依次为全部组、全部节点、DIRECT 与 REJECT，初始选择第一个成员；global 模式按配置的 `global-bypass-private`（缺省开启）让私有与特殊目的地直接走 DIRECT，Fake-IP 地址按恢复后的域名判断（见配置规范 1.3、1.5）。
 无 Rule 的 direct/global 配置不能切到 rule；提交候选时如需要保留的当前模式为 rule，候选也必须有显式 FINAL，否则返回 EINVAL 并保留旧配置。
 
 TCP 在接纳时固定控制视图，包含仍在协议握手或 DNS 阶段的连接；UDP 在首条有效包登记 association 时固定。

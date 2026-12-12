@@ -44,11 +44,22 @@ TUN 接入由 `[Listener]` 的 `tun` 类型声明，独立 `[TUN]` 段不被接�
 | `config-version` | 必填，精确值 `1` | 其他值拒绝 |
 | `mode` | `rule`（缺省）、`global`、`direct` | 空值拒绝 |
 | `authentication` | 支持认证的入站模块缺省使用的 `[Authentication]` profile；缺省或 `""` 无认证 | 不接受不存在的 profile |
+| `global-bypass-private` | `true`（缺省）或 `false`：global 模式下私有与特殊目的地是否直接走 DIRECT（见下） | 只接受 true/false |
 
 所有监听只在 `[Listener]` 中声明。要禁用某个监听，应移除该条目。
 
 rule 模式要求 `[Rule]`；direct/global 可以不带规则。没有规则的配置不能通过控制 API 切到 rule。
 reload 保留当前模式：若提交时仍为 rule 而候选没有规则，提交失败并保留旧配置；不隐式重置模式或补入 Direct。
+
+global 模式不看规则，流量交给 `GLOBAL` 的当前选择（成员见 1.5）。`global-bypass-private=true` 时，以下目的地先改走 DIRECT：
+
+- IPv4：回环 127.0.0.0/8，RFC 1918 的 10.0.0.0/8、172.16.0.0/12、192.168.0.0/16，链路本地 169.254.0.0/16，CGNAT 100.64.0.0/10，组播 224.0.0.0/4，受限广播 255.255.255.255；
+- IPv6：回环 ::1，链路本地 fe80::/10，ULA fc00::/7，组播 ff00::/8；IPv4 映射地址按其中的 IPv4 地址判断；
+- 名称：`localhost` 与 `*.local`（按规则相同的大小写与尾点规范化）。
+
+判断对象是实际拨号的目的。Fake-IP 地址先恢复为域名，再按域名判断；合成地址本身从不按地址绕过，即使地址池位于私有网段，没有映射的合成地址照常失败关闭。
+只用于选路的嗅探名称不改变拨号目的，仍按原数值地址判断；覆盖目的的嗅探按名称判断。UDP association 与规则一样按首个目的决定。
+裁掉 DIRECT 的构建无处可绕，全部交给 GLOBAL。该字段只影响 global 模式，经控制 API 切到 global 时同样按当前配置生效。
 
 ### 1.4 Proxy
 
@@ -219,7 +230,7 @@ Relays = select, Relay, DIRECT
 
 - 只有带地址与端口的远程协议（socks5、ss、vless、trojan、anytls、naive）接受该字段；direct/reject 记录填写时报 EINVAL。值是节点或组名（1–127 字节，可前向引用）；空值或未知名称报 EINVAL，引用已裁剪的 DIRECT/REJECT 报 ENOTSUP。诊断路径为 `Proxy[序号].underlying-proxy`，行列号指向名称。
 - 直接指向 DIRECT、REJECT 或其他本地出站（direct 类型节点）没有意义，报 EINVAL。它们只能作为组成员出现：组选中 DIRECT 时节点自己拨号服务器（与不写该字段相同），选中 REJECT 时打开以 EACCESS 失败。
-- 节点经下层、组经成员组成一张引用图，编译时拒绝其中的任何环（EINVAL）：经节点回到自己、经组成员回到自己（GLOBAL 包含全部节点，因此不能作下层）都算。诊断指向环上第一个链式节点。
+- 节点经下层、组经成员组成一张引用图，编译时拒绝其中的任何环（EINVAL）：经节点回到自己、经组成员回到自己（GLOBAL 包含全部组与节点，因此不能作下层）都算。诊断指向环上第一个链式节点。
 - 一条链最多 8 个节点（7 个下层跳），按经组展开后的最长路径计算，超过报 EINVAL。
 - 每个链式节点按下层可能经过的每条路径各建一个出站实例：下层是组时每个叶节点一条，叶节点本身是链时继续展开。一份配置内链式实例合计不超过 1024，超过报 EOVERFLOW。
 - 下层的每个远程节点都必须能打开到本节点服务器的流，服务器是域名时还须支持域名目标。本节点 `udp-relay=true` 且使用原生 UDP（`ss` 未启用 UoT、`socks5`）时，下层的每个远程节点还必须 `udp-relay=true` 且能转发 UDP（服务器为域名时支持域名目的），否则报 EINVAL；DIRECT、REJECT 成员不受此限。VLESS XUDP、Trojan UDP 与 AnyTLS/SS/Naive 的 UoT 走流，只需要下层能承载流。
@@ -251,7 +262,9 @@ FINAL,REJECT
 ```
 
 组记录为 `名称 = 类型, 成员[, 成员...][, 参数=值...]`。至少一个成员，可引用节点或其他组（包括前向引用），拒绝无效引用、重复成员及直接/间接循环。
-内置 `GLOBAL` 是包含全部可用节点的手动组，初始选择第一个节点（启用 DIRECT 时为 DIRECT）。
+内置 `GLOBAL` 是手动组，成员依次为：全部 `[Proxy Group]` 组（配置顺序）、全部 `[Proxy]` 节点（配置顺序）、DIRECT 与 REJECT（已裁剪的不出现）。
+它初始选择第一个成员，即第一个配置的组；没有组时为第一个节点，都没有时为 DIRECT。reload 时宿主的手动选择只要仍是成员就保留。
+GLOBAL 包含所有组，因此任何组都不能把它列为成员（EINVAL）。
 关闭 `SOLARIS_ENABLE_GROUP_SELECT` 或没有可用节点时不生成 GLOBAL，`global` 模式不可用。
 类型和字段由组模块编译；未知与裁掉的类型返回 ENOTSUP。
 
