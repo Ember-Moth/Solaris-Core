@@ -46,11 +46,12 @@ cmake --build host-build
 
 ## ABI 约定
 
-正式发布前公开 ABI 不承诺兼容；以下规则适用于全部 11 个公开头文件。
+正式发布前公开 ABI 不承诺兼容；以下规则适用于全部 12 个公开头文件。
 
 - **命名。** `*_info_t` 是调用方持有、不含指针的普通结构体，由 `get_info` 等函数拷贝输出；`*_snapshot_t` 是 owned、不可变、带 retain/release 的句柄，通过 `get_info`（连接快照为 `count`）与按下标的 `get_<元素>(snapshot, index, &out)` 读取，越界返回 EINVAL，可在 engine 销毁后读取。配置 image、prepared 候选、诊断和 Fake-IP 检查点是按用途命名的 owned 对象。
 - **异步操作。** prepare、commit、apply、set_mode、select、check_now、probe、关闭连接与 Fake-IP 导出都遵循同一形式：接纳时写入非零 operation ID；拒绝时写零，不持有任何输入，也没有回调或事件。每个操作恰好完成一次，可用 `solaris_engine_cancel` 请求取消。
 - **回调形状。** typed callback 统一为 `(context, status, result, error)`，一律可省略（NULL）。它在控制 owner 上先于通用 OPERATION 事件执行。成功时 `result` 非 NULL、`error` 为 NULL；失败时 `error` 借用到回调返回，`result` 为 NULL，除非该操作说明了部分结果（probe 报告已观察到的节点/时延，关闭连接报告已请求关闭的数量）。省略回调时，owned 结果（prepared 候选、检查点）由 core 释放。
+- **ABI 版本。** `SOLARIS_ABI_VERSION`（`<solaris/version.h>`）与 `solaris_abi_version()` 是精确匹配的守卫：公开结构体、枚举、常量、回调或函数签名的任何变化都必须递增它。`abi_version_contract` 对去掉注释与空白的公开头文件计算指纹，与 `modules/builtin.json` 记录的版本和指纹比对，不递增就失败。它不是兼容范围，也没有结构体大小或版本字段。
 - **状态与文本。** `solaris_status_string`、`solaris_log_level_string`、`solaris_log_event_string` 返回进程级静态英文文本，未知码返回固定字符串；记录本身只含代码，宿主自行本地化。
 
 ## 已实现入口
@@ -68,6 +69,8 @@ cmake --build host-build
 | `solaris_status_string` | 返回静态状态说明 |
 | `solaris_version_string` | 返回产品版本字符串 |
 | `solaris_build_module_count/get_module` | 列出本构建包含的内容，见下文“构建内容” |
+| `solaris_abi_version` | 返回库的 ABI 版本，宿主与编译时的 `SOLARIS_ABI_VERSION` 比较 |
+| `solaris_get_api` | 版本相同时返回包含全部公开函数的只读函数表，否则 NULL，见下文“运行时加载” |
 
 公开 SDK 通过离线 Solaris Conf 编译、prepare、commit 激活 HTTP/SOCKS5/mixed 代理；下文说明资源和事务边界。
 模式与节点选择、连接查询与关闭、流量、单次测速及日志通过下述公开接口访问。
@@ -289,6 +292,26 @@ stop/destroy 等待已接纳的 probe 完成取消和回调。
 | `SOLARIS_MODULE_PLUGIN` | 流插件，如 `shadow-tls` |
 
 名称来自构建时生成的静态注册表，与配置编译器使用的是同一份；宿主可据此隐藏不可用的协议，或在配置因模块未编入而返回 ENOTSUP 前给出提示。
+
+## 运行时加载（dlopen）
+
+宿主可以不链接 SDK，而在运行时加载下载的新版内核。`<solaris/api.h>` 的 `solaris_api_t` 是全部公开函数的函数表，成员名为导出名去掉 `solaris_` 前缀、签名相同；它由 `modules/builtin.json` 的导出清单生成，除 `solaris_get_api` 外每个导出都在表中且仅此而已，`dlopen_sdk_contract` 用 dlopen/dlsym 逐项核对。
+
+```c
+void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+solaris_get_api_fn get_api = NULL;
+void *symbol = library ? dlsym(library, "solaris_get_api") : NULL;
+memcpy(&get_api, &symbol, sizeof(get_api));
+const solaris_api_t *api = get_api ? get_api(SOLARIS_ABI_VERSION) : NULL;
+if (!api) { /* 不使用这个库，继续使用当前内核 */ }
+```
+
+- **先检查 ABI 版本。** 只需解析 `solaris_get_api` 一个符号，并传入宿主编译时的 `SOLARIS_ABI_VERSION`；返回 NULL 表示版本不同，宿主不得使用该库。`solaris_abi_version()` 仅用于诊断。没有兼容范围：任何不同都拒绝。
+- **只在服务重新启动时换版本。** 在下一次 VPN 服务启动时加载新库，不在运行中的进程里替换，一个进程只使用一个版本；不要 dlclose：库内线程、回调入口和静态状态在卸载后失效。
+- **用新内核重新编译配置。** 配置 image、prepared 候选与各类快照属于加载它们的库，不能交给另一个版本；换版本后用新内核重新编译 `.conf` 再 apply。
+- **Fake-IP 状态经检查点跨版本。** 旧内核 stop 后用 `solaris_engine_export_fakeip_checkpoint` 导出并持久化，新内核首次 prepare 时导入；检查点格式不被新版本接受时导入失败，宿主按没有 clean 检查点处理，不能因此声明 fresh。
+- **来源与回滚由宿主负责。** 签名校验、下载完整性、失败回滚与防降级都在宿主侧完成，内核不验证自身来源。
+- **分发限制。** iOS（App Store）与 Google Play 分发的应用不允许下载并执行新的可执行代码；这些平台只能随应用更新内核。
 
 ## Worker 与预算
 

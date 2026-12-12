@@ -10,5 +10,6 @@
 #include <solaris/log.h>
 #include <solaris/error.h>
 #include <solaris/version.h>
+#include <solaris/api.h>
 
 #endif

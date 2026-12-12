@@ -1374,7 +1374,20 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
             --library "$<TARGET_FILE:solaris_core>"
             --expected "${PROJECT_BINARY_DIR}/generated/exports.txt"
             --nm "${CMAKE_NM}" --linker "${CMAKE_LINKER}")
+        if(UNIX)
+            # A run-time loading host: headers only, no link against the SDK.
+            add_executable(solaris_dlopen_sdk_tests tests/sdk/dlopen.c)
+            solaris_configure_target(solaris_dlopen_sdk_tests)
+            target_include_directories(solaris_dlopen_sdk_tests PRIVATE include "${PROJECT_BINARY_DIR}/generated")
+            target_link_libraries(solaris_dlopen_sdk_tests PRIVATE ${CMAKE_DL_LIBS})
+            add_dependencies(solaris_dlopen_sdk_tests solaris_core)
+            add_test(NAME dlopen_sdk_contract COMMAND solaris_dlopen_sdk_tests "$<TARGET_FILE:solaris_core>")
+            set_tests_properties(dlopen_sdk_contract PROPERTIES TIMEOUT 30)
+        endif()
     endif()
+    # Any change to a public declaration must bump SOLARIS_ABI_VERSION.
+    add_test(NAME abi_version_contract COMMAND "${Python3_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/scripts/verify/abi.py" --project "${PROJECT_SOURCE_DIR}")
     set(solaris_consumer_extra)
     if(TEST dns_listener_contract)
         list(APPEND solaris_consumer_extra --dns-listener)

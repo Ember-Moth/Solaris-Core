@@ -7,6 +7,7 @@
         "src/api/engine/fakeip.c",
         "src/api/common/error.c",
         "src/api/common/version.c",
+        "src/api/common/api.c",
         "src/api/observe/probe.c",
         "src/api/observe/observe.c",
         "src/api/platform/network.c",
@@ -942,8 +943,13 @@
     "include/solaris/observe.h",
     "include/solaris/probe.h",
     "include/solaris/log.h",
-    "include/solaris/platform.h"
+    "include/solaris/platform.h",
+    "include/solaris/api.h"
   ],
+  "abi": {
+    "version": 1,
+    "headers_sha256": "580fd3f5a4fb996ee09a850f78a8b5733aa7aee9ecf72e5f53af848f31e9ce79"
+  },
   "exports": [
     "solaris_engine_create",
     "solaris_engine_destroy",
@@ -954,6 +960,8 @@
     "solaris_engine_stop",
     "solaris_status_string",
     "solaris_version_string",
+    "solaris_abi_version",
+    "solaris_get_api",
     "solaris_build_module_count",
     "solaris_build_get_module",
     "solaris_engine_cancel",

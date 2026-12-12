@@ -8,6 +8,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | Solaris C 生命周期、操作事件、状态 info、flush/destroy | 已实现；macOS arm64 本机验证 | M0-03 / G-LIFE |
 | 运行时事件与监听状态 | `on_event` 按 `kind` 区分操作完成、监听/包源自行失败（LISTENER）和健康检查改变选择（SELECTION）；只在控制 owner 投递并按监听合并，控制快照报告监听 ACTIVE/FAILED 与失败状态。包源失败经公开 SDK（FD 设备对端关闭）、选择变化经健康服务契约验证；socket 监听失败路径无可控注入，仅代码覆盖 | `runtime_events_sdk_contract` / `group_health_contract` |
 | 一次调用应用配置 | `solaris_engine_apply_config` 以单一操作完成 prepare + commit，可取消；两步接口保留 | `runtime_events_sdk_contract` / 配置宿主样例 |
+| ABI 版本与函数表 | `SOLARIS_ABI_VERSION`/`solaris_abi_version` 精确匹配，公开头文件指纹强制递增；`solaris_get_api` 返回由导出清单生成的全部函数表，供 dlopen 宿主单次 dlsym 使用。macOS 共享库经 dlopen 逐项核对；Windows LoadLibrary 未验证 | `dlopen_sdk_contract` / `abi_version_contract` |
 | 构建内容与日志文本 | `solaris_build_get_module` 列出启用的可裁剪模块及各注册表的配置词；`solaris_log_level_string/event_string` 返回静态文本 | `runtime_events_sdk_contract` |
 | 共享/静态安装包与 `Solaris::core` | 已实现；macOS arm64 全模块共享/静态独立 C/C++ 与纯 C 消费，x86_64 基础共享包经 Rosetta 运行 | M0-04 / G-BUILD |
 | 多个 engine 内 I/O workers | 已实现 1–32 配置，双 worker 本机验证 | M1-01 / G-WORKER |
@@ -50,7 +51,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | REALITY | 已接入可独立裁剪的共享出站 TLS 安全模块；固定 Xray 验证 VLESS 与 Vision（仅 hybrid share、hybrid 加 X25519）及 XUDP；固定 sing-box v1.12.12 验证 AnyTLS TCP/UoT。错误公钥、short ID、过期时间及伪装站点证书均拒绝，且不发送代理数据；不支持 spider 及附加 ML-DSA 验证 | M5-02 / G-INTEROP 子项 |
 | 出站 TLS ClientHello 指纹 | 固定 [Chrome 159.0.8154.59](TLS_BACKEND.md#固定的出站-clienthello) 首次与 TLS 1.3 恢复基线；信任锚 ID 不替代宿主 PEM。普通 TLS（含 DoT/DoH）可恢复，无 0-RTT；REALITY/ShadowTLS v3 不恢复。保留协议 ALPN、DoH 套件及认证与版本限制；无配置选项，不涉及 HTTP/2 指纹或流量形态 | `tls_client_hello_contract` / G-INTEROP |
 | Restls/JLS/实际 ECH 等额外组合 | 生产出站/配置尚未接入；[TLS 库补丁](TLS_BACKEND.md) 的 Restls/JLS 认证握手经独立对端验证 | M2-03/M5-02 / G-INTEROP |
-| Windows/Linux/OpenHarmony | M0 Windows/Linux CI 已通过；本批 Windows MinGW 32/64 位基础库与 C 宿主交叉链接通过，x64 DLL 当时仅导出 56 个公开 API（ABI 整理后清单为 76 个，以 `modules/builtin.json` 的 `exports` 为准，未在 Windows 复验）；本批无 Windows/Linux 原生运行或远端 CI | M0-05/M5-03 / G-BUILD/G-DEVICE |
+| Windows/Linux/OpenHarmony | M0 Windows/Linux CI 已通过；本批 Windows MinGW 32/64 位基础库与 C 宿主交叉链接通过，x64 DLL 当时仅导出 56 个公开 API（ABI 整理后清单为 78 个，以 `modules/builtin.json` 的 `exports` 为准，未在 Windows 复验）；本批无 Windows/Linux 原生运行或远端 CI | M0-05/M5-03 / G-BUILD/G-DEVICE |
 | QUIC/Hysteria2/TUIC/DoQ/HTTP3 | 尚未实现 | M6-01 / G-INTEROP |
 | DNS-over-TLS / DNS-over-HTTPS（h2） | 已接入原生 `tls://`、`https://` 上游；独立 Python TLS 与 Go HTTP/2 对端、`.conf` → SDK → 代理流量与安装宿主验证；nghttp2 1.71.0 私有静态依赖，`udp`/`tcp`/`tls`/`https` 各为独立 DNS 传输模块，可分别裁剪（`SOLARIS_ENABLE_DNS_UDP/TCP/DOT/DOH`） | M3-02 / M3-D05 |
 | 多核吞吐、尾延迟、能耗改善 | 未测量 | M6-03–M6-04 / G-PERF |
