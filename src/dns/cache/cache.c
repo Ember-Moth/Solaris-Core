@@ -292,6 +292,22 @@ solaris_status_t solaris_dns_cache_flush(solaris_dns_cache_t *c, uint32_t fields
     if (removed) *removed = n;
     return SOLARIS_OK;
 }
+solaris_status_t solaris_dns_cache_trim(solaris_dns_cache_t *c, size_t *removed)
+{
+    if (removed) *removed = 0;
+    solaris_status_t rc = check_owner(c); if (rc != SOLARIS_OK) return rc;
+    uint64_t now = solaris_executor_now_ns(c->options.owner);
+    size_t n = 0; cache_entry_t *e = c->head;
+    while (e) {
+        cache_entry_t *next = e->next;
+        /* What get would erase anyway: past the stale window, or a clock
+         * before insertion. Stale answers stay for serve-stale. */
+        if (now < e->inserted || now >= e->stale_until) { erase(c, e); n++; }
+        e = next;
+    }
+    if (removed) *removed = n;
+    return SOLARIS_OK;
+}
 solaris_status_t solaris_dns_cache_snapshot(solaris_dns_cache_t *c, solaris_dns_cache_stats_t *out)
 {
     solaris_status_t rc = check_owner(c); if (rc != SOLARIS_OK) return rc;

@@ -28,7 +28,7 @@ static solaris_status_t datagram(void *state, uint32_t family,
 }
 
 static void retire(void *state) { ((solaris_direct_outbound_t *)state)->retired = 1; }
-static const solaris_outbound_ops_t operations = {capabilities, stream, datagram, retire};
+static const solaris_outbound_ops_t operations = {capabilities, stream, datagram, retire, NULL};
 
 solaris_status_t solaris_direct_outbound_init(solaris_direct_outbound_t *direct,
                                               solaris_executor_t *executor,

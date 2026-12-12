@@ -154,7 +154,7 @@ static solaris_status_t open_stream(void *state, const solaris_address_t *peer,
     if (m->hold_open) solaris_test_event_signal(&e->pending); else queue(e, &m->open);
     return SOLARIS_OK;
 }
-static const solaris_outbound_ops_t outbound_ops = {capabilities, open_stream, NULL, NULL};
+static const solaris_outbound_ops_t outbound_ops = {capabilities, open_stream, NULL, NULL, NULL};
 static void plan_released(void *context)
 {
     environment_t *e = context; CHECK(solaris_executor_is_owner(e->owner) && ++e->plan_releases == 1u);

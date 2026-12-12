@@ -34,11 +34,14 @@ static solaris_status_t fakeip_synthesize(void *context, solaris_executor_t *own
     if (rc != SOLARIS_OK) return rc;
     solaris_fakeip_lease_t *lease = NULL;
     rc = solaris_fakeip_acquire(manager->fakeip_store, name, family, &lease);
+    int acquired = rc == SOLARIS_OK;
     if (rc == SOLARIS_OK)
         rc = solaris_fakeip_mark_visible(manager->fakeip_store, lease, ttl_ms);
     if (rc == SOLARIS_OK)
         *out = *solaris_fakeip_lease_address(lease);
     solaris_fakeip_lease_release(lease);
+    if (acquired)
+        solaris_config_fakeip_file_changed(manager);
     return rc;
 }
 void solaris_config_fakeip_wire_dns(solaris_config_manager_t *manager, const solaris_config_dns_t *config,
@@ -165,18 +168,13 @@ void solaris_config_fakeip_wire_route(solaris_config_manager_t *manager, solaris
         out->cancel_restore = fakeip_cancel_hook;
     }
 }
-static solaris_status_t fakeip_create_pool(solaris_config_bundle_t *bundle, solaris_executor_t *owner,
-                                           const solaris_config_dns_t *dns, solaris_error_t *error)
+/* A stopped, initialized pool: imported, or fresh when checkpoint is NULL. */
+static solaris_status_t fakeip_build_pool(solaris_config_bundle_t *bundle, solaris_executor_t *owner,
+                                          const solaris_config_dns_t *dns, const solaris_buffer_t *checkpoint,
+                                          const solaris_fakeip_checkpoint_manifest_t *manifest,
+                                          solaris_fakeip_store_t **out)
 {
-    const solaris_config_request_t *request = bundle->request;
-    const solaris_buffer_t *checkpoint = request->fakeip_checkpoint;
-    const solaris_fakeip_checkpoint_manifest_t *manifest = &request->fakeip_manifest;
-    int fresh = (request->fakeip_flags & SOLARIS_FAKEIP_HOST_FRESH_POOL) != 0;
-    if (!fresh && !checkpoint)
-        return solaris_error_set(error, SOLARIS_EACCESS, 0, "Fake-IP pool needs a clean checkpoint or a fresh range");
-    if (checkpoint && (manifest->clean != 1u || !manifest->pool_epoch || !manifest->seal_id ||
-                       manifest->latest_seal_id != manifest->seal_id))
-        return solaris_error_set(error, SOLARIS_EACCESS, 0, "Fake-IP checkpoint manifest is dirty, missing or stale");
+    *out = NULL;
     solaris_fakeip_options_t options = {.owner = owner, .budget = bundle->manager->budget, .quarantine_ms = 60000,
         .pool_epoch = checkpoint ? manifest->pool_epoch : (uv_hrtime() | 1u)};
     uint64_t total = 0;
@@ -196,7 +194,7 @@ static solaris_status_t fakeip_create_pool(solaris_config_bundle_t *bundle, sola
     options.entry_limit = total > 65536 ? 65536u : (uint32_t)total;
     solaris_fakeip_store_t *pool;
     solaris_status_t rc = solaris_fakeip_create(&options, &pool);
-    if (rc != SOLARIS_OK) return solaris_error_set(error, rc, 0, "Fake-IP pool creation failed");
+    if (rc != SOLARIS_OK) return rc;
     if (checkpoint)
         rc = solaris_fakeip_import(pool, solaris_buffer_data(checkpoint), solaris_buffer_length(checkpoint), manifest);
     else {
@@ -205,7 +203,49 @@ static solaris_status_t fakeip_create_pool(solaris_config_bundle_t *bundle, sola
     }
     if (rc != SOLARIS_OK) {
         (void)solaris_fakeip_destroy(pool);
-        const char *message = rc == SOLARIS_EINVAL ? "malformed, duplicate or corrupt Fake-IP checkpoint" :
+        return rc;
+    }
+    *out = pool;
+    return SOLARIS_OK;
+}
+/* Built-in file: anything wrong with it starts the pool empty, with a log
+ * record, instead of failing the prepare. */
+static solaris_status_t fakeip_pool_from_file(solaris_config_bundle_t *bundle, solaris_executor_t *owner,
+                                              const solaris_config_dns_t *dns, solaris_fakeip_store_t **out)
+{
+    const solaris_config_request_t *request = bundle->request;
+    solaris_status_t outcome = request->fakeip_file_status;
+    *out = NULL;
+    if (request->fakeip_file) {
+        solaris_fakeip_checkpoint_manifest_t manifest;
+        outcome = solaris_config_fakeip_file_manifest(request->fakeip_file, &manifest);
+        if (outcome == SOLARIS_OK)
+            outcome = fakeip_build_pool(bundle, owner, dns, request->fakeip_file, &manifest, out);
+    } else if (outcome == SOLARIS_OK)
+        outcome = SOLARIS_ECLOSED; /* Not read: no file. */
+    solaris_config_fakeip_file_log(bundle->manager, outcome, request->operation_id);
+    return *out ? SOLARIS_OK : fakeip_build_pool(bundle, owner, dns, NULL, NULL, out);
+}
+static solaris_status_t fakeip_create_pool(solaris_config_bundle_t *bundle, solaris_executor_t *owner,
+                                           const solaris_config_dns_t *dns, solaris_error_t *error)
+{
+    const solaris_config_request_t *request = bundle->request;
+    const solaris_buffer_t *checkpoint = request->fakeip_checkpoint;
+    const solaris_fakeip_checkpoint_manifest_t *manifest = &request->fakeip_manifest;
+    int fresh = (request->fakeip_flags & SOLARIS_FAKEIP_HOST_FRESH_POOL) != 0;
+    /* Explicit host input wins over the engine's own file. */
+    int file = !fresh && !checkpoint && bundle->manager->fakeip_path;
+    if (!fresh && !checkpoint && !file)
+        return solaris_error_set(error, SOLARIS_EACCESS, 0, "Fake-IP pool needs a clean checkpoint or a fresh range");
+    if (checkpoint && (manifest->clean != 1u || !manifest->pool_epoch || !manifest->seal_id ||
+                       manifest->latest_seal_id != manifest->seal_id))
+        return solaris_error_set(error, SOLARIS_EACCESS, 0, "Fake-IP checkpoint manifest is dirty, missing or stale");
+    solaris_fakeip_store_t *pool = NULL;
+    solaris_status_t rc = file ? fakeip_pool_from_file(bundle, owner, dns, &pool) :
+        fakeip_build_pool(bundle, owner, dns, checkpoint, manifest, &pool);
+    if (rc != SOLARIS_OK) {
+        const char *message = !checkpoint ? "Fake-IP pool creation failed" :
+            rc == SOLARIS_EINVAL ? "malformed, duplicate or corrupt Fake-IP checkpoint" :
             rc == SOLARIS_EACCESS ? "Fake-IP checkpoint does not match the pool or latest clean manifest" :
             "Fake-IP checkpoint preparation failed";
         return solaris_error_set(error, rc, 0, message);
@@ -227,8 +267,9 @@ solaris_status_t solaris_config_fakeip_prepare(solaris_config_bundle_t *bundle, 
     int published = atomic_load_explicit(&manager->fakeip_published, memory_order_acquire);
     if (published && request->fakeip_checkpoint)
         return solaris_error_set(error, SOLARIS_EBUSY, 0, "cannot import into a previously published Fake-IP pool");
+    /* With its own checkpoint file the engine is the durable record. */
     if (!atomic_load_explicit(&manager->fakeip_authorized, memory_order_acquire) &&
-        !(request->fakeip_flags & SOLARIS_FAKEIP_HOST_DIRTY_RECORDED))
+        !(request->fakeip_flags & SOLARIS_FAKEIP_HOST_DIRTY_RECORDED) && !manager->fakeip_path)
         return solaris_error_set(error, SOLARIS_EACCESS, 0, "Fake-IP pool start requires a durable dirty marker");
     if (!published) return fakeip_create_pool(bundle, owner, dns, error);
     if (memcmp(manager->fakeip_prefix, dns->fakeip_prefix, sizeof(manager->fakeip_prefix)) ||
@@ -270,10 +311,21 @@ void solaris_config_fakeip_stop_owner(solaris_config_manager_t *manager, solaris
             (void)solaris_fakeip_stop(manager->fakeip_store);
             manager->fakeip_running = 0;
         }
+        solaris_config_fakeip_file_stop(manager);
     }
+}
+void solaris_config_fakeip_trim(solaris_config_manager_t *manager, solaris_executor_t *owner,
+                                solaris_trim_counts_t *counts)
+{
+    /* collect never frees a pinned, visible or quarantined mapping. */
+    size_t reclaimed = 0;
+    if (atomic_load_explicit(&manager->fakeip_published, memory_order_acquire) && owner == manager->fakeip_owner &&
+        solaris_fakeip_collect(manager->fakeip_store, &reclaimed) == SOLARIS_OK)
+        counts->entries += reclaimed;
 }
 void solaris_config_fakeip_destroy(solaris_config_manager_t *manager)
 {
+    solaris_config_fakeip_file_destroy(manager);
     if (!manager->fakeip_store)
         return;
     /* Workers are quiescent here; every flow and its pins are gone. */

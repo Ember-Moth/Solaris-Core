@@ -71,7 +71,7 @@ static void guarded_retire(void *state)
     ((config_node_slot_t *)state)->retired = 1;
 }
 static const solaris_outbound_ops_t guarded_operations = {guarded_capabilities, guarded_stream, guarded_datagram,
-                                                          guarded_retire};
+                                                          guarded_retire, NULL};
 static void module_closed(void *context)
 {
     config_node_slot_t *slot = context;
@@ -84,6 +84,17 @@ static void module_closed(void *context)
     }
     /* The registry releases our parent scope after the module's destructor,
      * not here, so worker completion cannot race a trailing destructor. */
+}
+size_t solaris_config_worker_trim(solaris_config_worker_t *worker, uint32_t level)
+{
+    size_t closed = 0;
+    if (worker->scope.cancelled)
+        return 0;
+    /* A chain's hop instances are slots too; each pool is trimmed once. */
+    for (size_t i = 0; i < worker->count; ++i)
+        if (worker->nodes[i].instance && !worker->nodes[i].retired)
+            closed += solaris_outbound_trim(solaris_module_outbound(worker->nodes[i].instance), level);
+    return closed;
 }
 static void worker_cancelled(void *context)
 {

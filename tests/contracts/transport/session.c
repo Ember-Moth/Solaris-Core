@@ -6,7 +6,7 @@
 #include <string.h>
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
 enum { MULTIPLEX, REUSE, BLAST, CANCEL_PART, STOP_PART, ALLOCATE, LATE_OPEN, IDLE, LATEST,
-    PERIODIC, MIN_IDLE, MIN_IDLE_STOP, ACK_TIMEOUT, ACK_LATE };
+    PERIODIC, MIN_IDLE, MIN_IDLE_STOP, ACK_TIMEOUT, ACK_LATE, TRIM };
 typedef struct environment environment_t;
 typedef struct channel {
     environment_t *env;
@@ -197,7 +197,7 @@ static void closed(void *context, solaris_stream_t *stream, solaris_status_t sta
     if (e->mode == REUSE && e->closes < 3u) { open_next(e, e->closes); return; }
     if ((e->mode == ACK_TIMEOUT || e->mode == ACK_LATE) && e->closes < 3u) { open_next(e, e->closes); return; }
     if ((e->mode == IDLE || e->mode == PERIODIC) && e->closes == 1u) { solaris_test_event_signal(&e->idle_ready); return; }
-    if ((e->mode == MIN_IDLE || e->mode == MIN_IDLE_STOP) && e->closes == 2u) { solaris_test_event_signal(&e->idle_ready); return; }
+    if ((e->mode == MIN_IDLE || e->mode == MIN_IDLE_STOP || e->mode == TRIM) && e->closes == 2u) { solaris_test_event_signal(&e->idle_ready); return; }
     if (e->closes == e->rounds) solaris_session_pool_retire(e->pool);
 }
 static const solaris_stream_callbacks_t callbacks = {opened, data, NULL, writable, closed};
@@ -223,7 +223,8 @@ static void start(void *context, solaris_status_t status)
     e->fail_at = e->failure; e->fail_count = 0;
     open_next(e, 0u);
     e->fail_at = 0;
-    if (e->mode == MULTIPLEX || e->mode == BLAST || e->mode == LATEST || e->mode == MIN_IDLE || e->mode == MIN_IDLE_STOP) open_next(e, 1u);
+    if (e->mode == MULTIPLEX || e->mode == BLAST || e->mode == LATEST || e->mode == MIN_IDLE || e->mode == MIN_IDLE_STOP ||
+        e->mode == TRIM) open_next(e, 1u);
     solaris_test_event_signal(&e->ready);
 }
 static void cancel(void *context, solaris_status_t status)
@@ -247,6 +248,16 @@ static void clock_changed(void *context, solaris_status_t status)
         m->callbacks.on_data(m->context, &m->stream, buffer); solaris_buffer_release(buffer);
     }
 }
+/* Memory relief with traffic: the session that carries a new child stays,
+ * the other idle one closes although the frozen clock never expires it. */
+static void trim_live(void *context, solaris_status_t status)
+{
+    environment_t *e = context; CHECK(status == SOLARIS_OK && !e->mocks[0].closing && !e->mocks[1].closing);
+    open_next(e, 2u);
+    CHECK(solaris_session_pool_close_idle(e->pool) == 1u);
+    CHECK(e->mocks[0].closing && !e->mocks[1].closing);
+    CHECK(solaris_session_pool_close_idle(e->pool) == 0u);
+}
 static void reuse_retained(void *context, solaris_status_t status)
 {
     environment_t *e = context; CHECK(status == SOLARIS_OK && e->mocks[0].closing && !e->mocks[1].closing);
@@ -255,7 +266,7 @@ static void reuse_retained(void *context, solaris_status_t status)
 static void run(int mode, int failure)
 {
     environment_t e = {.mode = mode, .failure = failure}; atomic_init(&e.clock, 0u); atomic_init(&e.closed, 0u);
-    e.rounds = (mode == REUSE || mode == LATEST || mode == MIN_IDLE || mode == ACK_TIMEOUT || mode == ACK_LATE) ? 3u :
+    e.rounds = (mode == REUSE || mode == LATEST || mode == MIN_IDLE || mode == ACK_TIMEOUT || mode == ACK_LATE || mode == TRIM) ? 3u :
         mode == MULTIPLEX || mode == BLAST || mode == IDLE || mode == PERIODIC || mode == MIN_IDLE_STOP ? 2u : 1u;
     CHECK(solaris_test_event_init(&e.ready, 0u) == 0 && solaris_test_event_init(&e.pending, 0u) == 0 &&
         solaris_test_event_init(&e.cancelled, 0u) == 0 && solaris_test_event_init(&e.complete, 0u) == 0 && solaris_test_event_init(&e.idle_ready, 0u) == 0);
@@ -281,6 +292,9 @@ static void run(int mode, int failure)
     } else if (mode == ACK_TIMEOUT || mode == ACK_LATE) {
         solaris_test_event_wait(&e.pending);
         CHECK(solaris_executor_post(e.owner, clock_changed, &e) == SOLARIS_OK);
+    } else if (mode == TRIM) {
+        solaris_test_event_wait(&e.idle_ready);
+        CHECK(solaris_executor_post(e.owner, trim_live, &e) == SOLARIS_OK);
     }
     solaris_test_event_wait(&e.complete);
     CHECK(solaris_executor_quiesce(e.owner) == SOLARIS_OK && solaris_executor_destroy(e.owner) == SOLARIS_OK);
@@ -299,6 +313,8 @@ static void run(int mode, int failure)
             CHECK(e.mocks[1].syn == 1u && e.mocks[1].data == 1u && e.callbacks == 2u);
         }
         if (mode == LATEST) CHECK(e.carriers == 2u && e.mocks[0].syn == 1u && e.mocks[1].syn == 2u);
+        if (mode == TRIM) CHECK(e.carriers == 2u && e.mocks[0].syn == 1u && e.mocks[1].syn == 2u && e.mocks[1].data == 2u &&
+            e.channels[2].bytes == 7u && e.channels[2].close_status == SOLARIS_OK && e.mocks[0].closing && e.mocks[1].closing);
         if (mode == CANCEL_PART) CHECK(e.mocks[0].data == 1u && e.mocks[0].fin == 1u && e.mocks[0].output_size == 0u && e.callbacks == 1u);
         if (mode == STOP_PART) CHECK(e.channels[0].close_status == SOLARIS_ECANCELLED && e.callbacks == 1u);
         if (mode == BLAST) CHECK(e.channels[0].close_status == SOLARIS_EIO && e.channels[1].close_status == SOLARIS_EIO);
@@ -310,7 +326,8 @@ static void run(int mode, int failure)
 }
 int main(void)
 {
-    for (int mode = MULTIPLEX; mode <= ACK_LATE; ++mode) if (mode != ALLOCATE) run(mode, 0);
+    for (int mode = MULTIPLEX; mode <= TRIM; ++mode) if (mode != ALLOCATE) run(mode, 0);
     for (int failure = 1; failure <= 16; ++failure) run(ALLOCATE, failure);
-    puts("session: multiplex, latest reuse, periodic/min-idle cleanup, ACK timeout/late reply eviction, retire/stop and allocation passed"); return 0;
+    puts("session: multiplex, latest reuse, periodic/min-idle cleanup, ACK timeout/late reply eviction, idle trim under "
+         "traffic, retire/stop and allocation passed"); return 0;
 }

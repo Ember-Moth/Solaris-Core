@@ -189,6 +189,10 @@ void solaris_proxy_transport_retire(const solaris_proxy_transport_t *transport)
 {
     if (transport->network) transport->network->retire(transport->network_state);
 }
+size_t solaris_proxy_transport_trim(const solaris_proxy_transport_t *transport, uint32_t level)
+{
+    return transport->network && transport->network->trim ? transport->network->trim(transport->network_state, level) : 0u;
+}
 void solaris_proxy_transport_clear(solaris_proxy_transport_t *transport)
 {
     if (transport->tls) solaris_tls_backend->release_context(transport->tls);

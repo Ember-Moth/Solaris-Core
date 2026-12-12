@@ -116,6 +116,25 @@ void solaris_tls_cache_invalidate(solaris_tls_session_cache_t *cache, uint64_t n
     }
     uv_mutex_unlock(&cache->lock);
 }
+size_t solaris_tls_cache_trim(solaris_tls_session_cache_t *cache, int all)
+{
+    if (!cache) return 0u;
+    uv_mutex_lock(&cache->lock);
+    size_t before = cache->count;
+    /* Keep the generation: unlike a network change, live handshakes may
+     * still insert valid tickets for the current network. */
+    if (all) while (cache->tail) remove_entry(cache, cache->tail);
+    else {
+        time_t now = time(NULL);
+        for (tls_cache_entry_t *entry = cache->head, *next; entry; entry = next) {
+            next = entry->next;
+            expire_entry(cache, entry, now);
+        }
+    }
+    size_t removed = before - cache->count;
+    uv_mutex_unlock(&cache->lock);
+    return removed;
+}
 void solaris_tls_cache_destroy(solaris_tls_session_cache_t *cache)
 {
     if (!cache) return;

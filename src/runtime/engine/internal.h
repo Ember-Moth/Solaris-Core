@@ -28,6 +28,13 @@ solaris_status_t solaris_runtime_attachment_install(solaris_engine_t *engine,
 void *solaris_runtime_attachment_get(solaris_engine_t *engine);
 /* Control-owner only. Used for bounded asynchronous library work requests. */
 uv_loop_t *solaris_runtime_control_loop(solaris_engine_t *engine);
+/* Longest accepted solaris_engine_options_t.fakeip_checkpoint_path, in bytes. */
+#define SOLARIS_FAKEIP_PATH_MAX 4095u
+/* The engine's copy of the option, valid for its lifetime; NULL when unset. */
+const char *solaris_runtime_fakeip_checkpoint_path(solaris_engine_t *engine);
+/* Any thread with a valid engine. Drops expired TLS session tickets, or all
+ * of them for CRITICAL; returns the entries removed. */
+size_t solaris_runtime_trim_sessions(solaris_engine_t *engine, solaris_memory_level_t level);
 uint32_t solaris_runtime_worker_count(solaris_engine_t *engine);
 /* Thread-safe owned capture while caller holds a valid engine lifetime. NULL
  * means no host network view. The capture never activates platform resources. */

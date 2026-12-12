@@ -464,7 +464,12 @@ UDP association 的每个目的映射各自持有租约，回复报文的来源�
 地址落在池内但没有映射，或已过最后一次可见 TTL 且没有任何租约时，以 EACCESS 拒绝（即使地址仍处于复用隔离期）；不会把合成地址当作真实目的拨出。
 共享 lane 的出站（如 Direct UDP）上，若两个映射解析到同一个真实 IP:port，后出现的映射在首次发送前改用独立 lane，回复不会被归到错误的合成地址；lane 资源不足时该报文明确失败。
 
-地址池属于 engine，在第一次启用 Fake-IP 的 prepare 私下创建（可导入宿主提供的 clean 检查点），commit 后才固定数值范围；之后 prepare 不同范围返回 ENOTSUP，需要新 engine。
+地址池属于 engine，在第一次启用 Fake-IP 的 prepare 私下创建（可导入宿主提供的 clean 检查点，或 engine 自己的检查点文件），commit 后才固定数值范围；之后 prepare 不同范围返回 ENOTSUP，需要新 engine。
+
+**检查点路径。** engine 选项 `fakeip_checkpoint_path` 缺省为 NULL，地址池的持久化由宿主通过导出/导入接口完成。设置为文件路径后由 engine 自己保存：
+创建地址池时（宿主未提供检查点、也未声明 fresh）在后台读取并导入该文件；文件缺失、损坏或与当前 `fake-ip-range`/`fake-ip6-range` 不匹配时从空池开始并记一条 `SOLARIS_LOG_FAKEIP_CHECKPOINT` 日志，配置永不因此失败；修改地址池范围后旧文件即视为不匹配。
+运行中新映射出现后约 2 秒、以及 engine stop/destroy 时，以“临时文件 → fsync → rename”原子覆盖该文件，写盘经 libuv 线程池完成，不阻塞任何 worker；stop 在最终写入完成后才完成。
+该模式不要求宿主的 dirty/fresh 声明，代价是尽力而为：进程崩溃会丢失最后一次写入后约 2 秒内的新映射。细节见 [SDK](SDK.md)。
 reload（包括关闭 Fake-IP 或修改 filter/TTL）不删除、不改绑已有映射，旧映射仍可恢复；同一 engine 的 stop/start 保留映射、可见期与隔离期，新分配从上次位置继续，不从池头重新分配。
 映射的地址在没有租约、最后一次可见期结束且再经过 60 秒隔离期后才可能复用给其他名称。宿主须在 prepare 选项中提供持久化声明，见 [SDK](SDK.md)。
 
@@ -587,7 +592,7 @@ DNS 是 TUN 与路由共用服务，覆盖报文解析、UDP/TCP 上游、hosts/
 | 观测 | uint64 上下行字节、速率、内存、连接快照、日志和运行时事件（监听失败、健康选择变化） |
 | 连接 | 按 ID 或全部关闭，定义 TCP 与 UDP association 的边界 |
 | 平台 | TUN 接入、socket protect、网络/DNS 变化、可选 UID/进程信息 |
-| 资源 | 预算、空闲缓存回收、宿主资源读取与信任材料 |
+| 资源 | 预算、内存压力回收（`solaris_engine_trim_memory`）、宿主资源读取与信任材料 |
 | 构建内容 | 列出本构建启用的可裁剪模块与可用的配置词 |
 
 SDK 不沿用 packed traffic 或进程全局 last-error。错误必须能关联到 engine/operation，查询结果使用受控生命周期的快照，跨库分配通过库的释放函数回收。JSON 可以作为绑定的便利输出，不成为所有调用的唯一编码。
@@ -606,6 +611,19 @@ SDK 不沿用 packed traffic 或进程全局 last-error。错误必须能关联�
 TUN fd 的原始句柄由宿主拥有；已有 FD 接入由库复制并只关闭副本，具体约定见 [TUN](TUN.md)。若另设所有权转移接口，须说明成功与失败时谁关闭。protect 完成前不得 connect/首次发送，取消与迟到完成要防止 fd 已关闭复用后被错误保护。
 
 packet callback 与控制事件独立管理线程和容量；库回调不假定宿主 UI 线程，也不允许慢 UI 造成无界内存积压。core 自身发生的变化（监听或包源失败、健康检查改变选择）同样经控制 owner 上的事件回调通知，按对象合并而不排队，并可从控制快照轮询。
+
+### 内存压力
+
+宿主把平台内存压力信号转成 `solaris_engine_trim_memory(engine, level, ...)`。它在任何线程调用都只排队，由各 I/O worker 在自己的循环中回收各自持有的内存，不打断在途流量；typed callback 报告丢弃的缓存记录数与被要求关闭的空闲连接数。
+
+| 级别 | 释放 |
+| --- | --- |
+| `SOLARIS_MEMORY_MODERATE` | 只丢弃已不可用的数据：超过 serve-stale 窗口的 DNS 答复、过期的 TLS 会话票据、TTL 与隔离期都已结束的 Fake-IP 映射；没有性能代价 |
+| `SOLARIS_MEMORY_CRITICAL` | 另外清空 DNS 答复缓存与 TLS 会话缓存，并关闭所有空闲的池化上游连接（AnyTLS/Naive 会话、XHTTP/gRPC 的 HTTP/2 连接、DNS 上游连接）；之后重新解析与握手 |
+
+两级都不关闭承载流量的连接、不中断在途查询、不回收仍可能被客户端使用的 Fake-IP 映射。
+建议映射：Android `onTrimMemory` 的 `RUNNING_MODERATE`/`RUNNING_LOW`/`UI_HIDDEN`/`BACKGROUND` → MODERATE，`RUNNING_CRITICAL`/`MODERATE`/`COMPLETE` 与 `onLowMemory` → CRITICAL；
+iOS/macOS dispatch 内存压力源 `.warning` → MODERATE、`.critical` 与 UIKit 内存警告 → CRITICAL（Network Extension 只有 dispatch 压力源）。平台回调到 C 调用的薄层属于宿主，详见 [SDK](SDK.md#内存压力)。
 
 ## 6. 事务式配置更新
 

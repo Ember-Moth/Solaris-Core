@@ -240,6 +240,19 @@ solaris_status_t solaris_xhttp_create(const void *compiled, const solaris_module
 solaris_status_t solaris_xhttp_open(void *state, const solaris_dialer_options_t *options,
     const solaris_stream_callbacks_t *callbacks, void *context, solaris_stream_t **out)
 { return solaris_xhttp_stream_open(state, options, callbacks, context, out); }
+/* Memory pressure: what idle_expired would close later, closed now. A client
+ * a live stream holds (packet-up between requests) is not idle. */
+size_t solaris_xhttp_trim(void *state, uint32_t level)
+{
+    solaris_xhttp_pool_t *pool = state;
+    size_t closed = 0u;
+    if (level != SOLARIS_MEMORY_CRITICAL) return 0u;
+    for (solaris_xhttp_client_t *c = pool->list; c != NULL; c = c->next)
+        if (!c->closed && c->h2 != NULL && c->active == 0u && c->holders == 0u) {
+            c->closed = 1; solaris_http2_client_close(c->h2, SOLARIS_OK); closed++;
+        }
+    return closed;
+}
 void solaris_xhttp_retain(void *state) { ((solaris_xhttp_pool_t *)state)->references++; }
 void solaris_xhttp_retire(void *state) { pool_retire(state); }
 void solaris_xhttp_release(void *state)

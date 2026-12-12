@@ -469,7 +469,7 @@ static void retire(void *state)
 {
     ((solaris_observed_plan_t *)state)->retired = 1;
 }
-static const solaris_outbound_ops_t operations = {capabilities, open_stream, open_datagram, retire};
+static const solaris_outbound_ops_t operations = {capabilities, open_stream, open_datagram, retire, NULL};
 solaris_status_t solaris_tracker_admit(solaris_tracker_t *tracker, solaris_executor_t *owner,
                                        const solaris_observe_options_t *options, void (*close)(void *), void *context,
                                        solaris_tracked_flow_t **out, uint64_t *connection_id)

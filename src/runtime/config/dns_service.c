@@ -504,8 +504,10 @@ static void dns_commit(solaris_service_commit_t phase, solaris_config_request_t 
 static solaris_status_t dns_prepare(solaris_service_prepare_t phase, solaris_config_request_t *request,
                                     solaris_config_bundle_t *bundle)
 {
-    if (phase == SOLARIS_SERVICE_PREPARE_WORK)
+    if (phase == SOLARIS_SERVICE_PREPARE_WORK) {
+        solaris_config_fakeip_file_read(request);
         return dns_prepare_view(request);
+    }
     if (phase == SOLARIS_SERVICE_PREPARE_BUNDLE) {
         bundle->dns_view = request->dns_view;
         request->dns_view = NULL;
@@ -524,7 +526,8 @@ static solaris_status_t dns_prepare(solaris_service_prepare_t phase, solaris_con
 static int dns_stop(solaris_service_stop_t phase, solaris_config_manager_t *manager)
 {
     if (phase == SOLARIS_SERVICE_DRAINED)
-        return !manager->dns_close_pending && manager->dns_state == DNS_RUNTIME_OFF;
+        return !manager->dns_close_pending && manager->dns_state == DNS_RUNTIME_OFF &&
+               solaris_config_fakeip_file_idle(manager);
     if (phase == SOLARIS_SERVICE_DESTROY) {
         assert(manager->dns_state == DNS_RUNTIME_OFF && !manager->dns_service);
         solaris_config_fakeip_destroy(manager);
@@ -535,8 +538,10 @@ static int dns_stop(solaris_service_stop_t phase, solaris_config_manager_t *mana
 static void dns_release(solaris_service_release_t phase, solaris_config_request_t *request,
                          solaris_config_bundle_t *bundle)
 {
-    if (phase == SOLARIS_SERVICE_RELEASE_REQUEST)
+    if (phase == SOLARIS_SERVICE_RELEASE_REQUEST) {
         solaris_dns_resolver_view_release(request->dns_view);
+        solaris_config_fakeip_file_release(request);
+    }
     else if (phase == SOLARIS_SERVICE_RELEASE_BUNDLE) {
         solaris_dns_binding_release(bundle->dns_binding);
         solaris_dns_resolver_view_release(bundle->dns_view);
@@ -545,8 +550,19 @@ static void dns_release(solaris_service_release_t phase, solaris_config_request_
     else if (bundle->dns_egress)
         bundle->dns_egress->bundle = NULL;
 }
+/* The service runs on worker 0 (dns_owner is always the first owner; its
+ * executor ID is immutable, unlike the field control rewrites on a restart).
+ * There, a set dns_initialized means the service pointer is the live one. */
+static void dns_trim(solaris_config_manager_t *manager, struct solaris_executor *owner, uint32_t level,
+                     solaris_trim_counts_t *counts)
+{
+    if (solaris_executor_id(owner) == 0 && manager->dns_initialized && manager->dns_service)
+        (void)solaris_dns_service_trim(manager->dns_service, level == SOLARIS_MEMORY_CRITICAL, &counts->entries,
+                                       &counts->connections);
+    solaris_config_fakeip_trim(manager, owner, counts);
+}
 const solaris_engine_service_t solaris_dns_engine_service = {.name = "dns", .prepare = dns_prepare,
-    .commit = dns_commit, .stop = dns_stop, .release = dns_release};
+    .commit = dns_commit, .stop = dns_stop, .release = dns_release, .trim = dns_trim};
 
 static solaris_status_t validate_system_hosts(solaris_budget_t *budget, const solaris_hosts_entry_t *entries,
                                               size_t count, solaris_error_t *error)

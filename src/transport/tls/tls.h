@@ -122,6 +122,7 @@ typedef struct solaris_tls_backend {
         size_t buffer_limit, uint64_t network_revision, struct solaris_tls_session_cache **out);
     void (*invalidate_cache)(struct solaris_tls_session_cache *cache, uint64_t network_revision);
     void (*destroy_cache)(struct solaris_tls_session_cache *cache);
+    size_t (*trim_cache)(struct solaris_tls_session_cache *cache, int all);
 } solaris_tls_backend_t;
 extern const solaris_tls_backend_t *const solaris_tls_backend;
 

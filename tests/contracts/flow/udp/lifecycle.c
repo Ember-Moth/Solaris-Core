@@ -149,7 +149,7 @@ static solaris_status_t mock_open(void *context, uint32_t family, const solaris_
     return SOLARIS_OK;
 }
 static void mock_retire(void *context) { (void)context; }
-static const solaris_outbound_ops_t mock_outbound_ops = {mock_caps, mock_stream, mock_open, mock_retire};
+static const solaris_outbound_ops_t mock_outbound_ops = {mock_caps, mock_stream, mock_open, mock_retire, NULL};
 static void release_plan(void *context)
 {
     environment_t *environment = context;

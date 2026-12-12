@@ -37,6 +37,7 @@
         "src/runtime/config/control.c",
         "src/runtime/config/control_ops.c",
         "src/runtime/config/events.c",
+        "src/runtime/config/trim.c",
         "src/observe/log/service.c"
       ],
       "dependencies": [
@@ -190,6 +191,7 @@
       "sources": [
         "src/runtime/config/fakeip.c",
         "src/runtime/config/fakeip_checkpoint.c",
+        "src/runtime/config/fakeip_file.c",
         "src/dns/fakeip/pool.c"
       ],
       "dependencies": [],
@@ -973,7 +975,7 @@
   ],
   "abi": {
     "version": 1,
-    "headers_sha256": "0fb5dee8fe5476ed1db9d871abcb3657fe3a2bf6b60feccff8ac7c2f391a73d0"
+    "headers_sha256": "2d0a7f3930187eaa9e49de70e07a88e5276b88f6edbc6f3ecfcb1222fec80a38"
   },
   "exports": [
     "solaris_engine_create",
@@ -990,6 +992,7 @@
     "solaris_build_module_count",
     "solaris_build_get_module",
     "solaris_engine_cancel",
+    "solaris_engine_trim_memory",
     "solaris_config_options_init",
     "solaris_config_compile_bytes",
     "solaris_config_compile_file",

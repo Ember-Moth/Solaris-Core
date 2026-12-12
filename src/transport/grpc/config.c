@@ -118,9 +118,10 @@ solaris_status_t solaris_grpc_open(void *state, const solaris_dialer_options_t *
 void solaris_grpc_retain(void *state);
 void solaris_grpc_retire(void *state);
 void solaris_grpc_release(void *state);
+size_t solaris_grpc_trim(void *state, uint32_t level);
 const solaris_proxy_network_module_t solaris_proxy_network_grpc = {
     .name = "grpc", .fields = fields, .field_count = sizeof(fields) / sizeof(*fields),
     .compile = solaris_grpc_compile, .free_config = free_config, .create = solaris_grpc_create,
     .open = solaris_grpc_open, .retain = solaris_grpc_retain, .retire = solaris_grpc_retire,
-    .release = solaris_grpc_release
+    .release = solaris_grpc_release, .trim = solaris_grpc_trim
 };

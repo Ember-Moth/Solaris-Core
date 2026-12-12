@@ -67,7 +67,12 @@ static void retire(void *state)
     naive_outbound_t *n = state; n->retired = 1;
     if (n->pool != NULL) solaris_session_pool_retire(n->pool);
 }
-static const solaris_outbound_ops_t operations = {capabilities, open_stream, open_datagram, retire};
+static size_t trim(void *state, uint32_t level)
+{
+    naive_outbound_t *n = state;
+    return level == SOLARIS_MEMORY_CRITICAL ? solaris_session_pool_close_idle(n->pool) : 0u;
+}
+static const solaris_outbound_ops_t operations = {capabilities, open_stream, open_datagram, retire, trim};
 
 static int valid_credential(const char *text, int username)
 {

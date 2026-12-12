@@ -59,7 +59,7 @@ cmake --build host-build
 正式发布前公开 ABI 不承诺兼容；以下规则适用于全部 12 个公开头文件。
 
 - **命名。** `*_info_t` 是调用方持有、不含指针的普通结构体，由 `get_info` 等函数拷贝输出；`*_snapshot_t` 是 owned、不可变、带 retain/release 的句柄，通过 `get_info`（连接快照为 `count`）与按下标的 `get_<元素>(snapshot, index, &out)` 读取，越界返回 EINVAL，可在 engine 销毁后读取。配置 image、prepared 候选、诊断和 Fake-IP 检查点是按用途命名的 owned 对象。
-- **异步操作。** prepare、commit、apply、set_mode、select、check_now、probe、关闭连接与 Fake-IP 导出都遵循同一形式：接纳时写入非零 operation ID；拒绝时写零，不持有任何输入，也没有回调或事件。每个操作恰好完成一次，可用 `solaris_engine_cancel` 请求取消。
+- **异步操作。** prepare、commit、apply、set_mode、select、check_now、probe、关闭连接、Fake-IP 导出与内存回收都遵循同一形式：接纳时写入非零 operation ID；拒绝时写零，不持有任何输入，也没有回调或事件。每个操作恰好完成一次，可用 `solaris_engine_cancel` 请求取消。
 - **回调形状。** typed callback 统一为 `(context, status, result, error)`，一律可省略（NULL）。它在控制 owner 上先于通用 OPERATION 事件执行。成功时 `result` 非 NULL、`error` 为 NULL；失败时 `error` 借用到回调返回，`result` 为 NULL，除非该操作说明了部分结果（probe 报告已观察到的节点/时延，关闭连接报告已请求关闭的数量）。省略回调时，owned 结果（prepared 候选、检查点）由 core 释放。
 - **ABI 版本。** `SOLARIS_ABI_VERSION`（`<solaris/version.h>`）与 `solaris_abi_version()` 是精确匹配的守卫：公开结构体、枚举、常量、回调或函数签名的任何变化都必须递增它。`abi_version_contract` 对去掉注释与空白的公开头文件计算指纹，与 `modules/builtin.json` 记录的版本和指纹比对，不递增就失败。它不是兼容范围，也没有结构体大小或版本字段。当前为 1。正式发布前，公开接口的改动不递增版本号，只在 `modules/builtin.json` 中重新记录版本 1 的指纹；正式发布之后才按上述规则递增。
 - **状态与文本。** `solaris_status_string`、`solaris_log_level_string`、`solaris_log_event_string` 返回进程级静态英文文本，未知码返回固定字符串；记录本身只含代码，宿主自行本地化。
@@ -76,6 +76,7 @@ cmake --build host-build
 | `solaris_engine_cancel` | 请求取消尚未完成的非生命周期操作；已确定结果返回 ECLOSED，start/stop 不支持取消 |
 | `solaris_engine_flush` | 等待入口时已接受操作及其回调完成 |
 | `solaris_engine_destroy` | 关闭新操作，取消排队操作，等待回调/线程退出并释放 |
+| `solaris_engine_trim_memory` | 异步按 MODERATE/CRITICAL 级别释放可回收内存，任何线程、任何状态可调用，见下文“内存压力” |
 | `solaris_status_string` | 返回静态状态说明 |
 | `solaris_version_string` | 返回产品版本字符串 |
 | `solaris_build_module_count/get_module` | 列出本构建包含的内容，见下文“构建内容” |
@@ -192,7 +193,13 @@ Solaris Conf 外部证书资源、客户端证书以及额外 TLS 组合仍按�
 
 宿主先停止设备生产、执行 engine stop 并等待排空，然后用 `solaris_engine_export_fakeip_checkpoint` 排队导出。成功 typed callback 转移 owned checkpoint 引用，先于 `SOLARIS_OPERATION_FAKEIP_EXPORT`；`solaris_fakeip_checkpoint_bytes` 借出字节与元数据，`solaris_fakeip_checkpoint_release` 释放。导出和 start 按操作顺序串行；已导入或导出的 seal ID 只能递增。输出包含剩余持续时间和完整性校验，不含 wall clock 或文件路径。
 
-库不读写检查点文件。宿主须先把字节及新 manifest 写入持久存储，再原子发布 latest clean 指针；写入失败或进程非正常退出时不得用旧合法文件冒充最新 clean。冷启动导入前先取得独立可信的 latest clean manifest，再持久化本次运行的 dirty 标记；两者不同。导入比对 epoch/seal/latest 与范围，重新按本地单调时间保守计时；校验和只检测损坏，不能验证真实性，也不能单靠 wall clock 或修改 epoch 证明新鲜性。无法证明 clean 且不能确认不重叠范围时拒绝启用。
+**内置检查点文件。** `solaris_engine_options_t.fakeip_checkpoint_path` 为 NULL（缺省）时库不读写任何文件，按本节其余部分由宿主持久化。设置为 UTF-8 文件路径（1–4095 字节，create 时复制；父目录须已存在，engine 另写同目录的 `路径.tmp`）后，engine 自己保存地址池：
+
+- **导入。** 某次 prepare 创建本 engine 的地址池、且宿主既没有提供 `fakeip_checkpoint` 也没有声明 `SOLARIS_FAKEIP_HOST_FRESH_POOL` 时，在后台线程读取该文件并导入（宿主的显式输入优先）。此模式下不需要 `SOLARIS_FAKEIP_HOST_DIRTY_RECORDED`，文件本身就是 engine 的持久记录。文件缺失、不可读、超过 `SOLARIS_FAKEIP_CHECKPOINT_MAX_BYTES`、损坏或属于另一地址池（范围或 epoch 不同）时，地址池从空开始并写一条 `SOLARIS_LOG_FAKEIP_CHECKPOINT` 日志（component `fakeip`），prepare 绝不因此失败。日志 status：OK（已导入，INFO）、ECLOSED（没有文件，INFO）、EIO/EOVERFLOW（不可读/过大，WARNING）、EINVAL（损坏，WARNING）、EACCESS（不匹配，WARNING）。
+- **写入。** 新映射出现后约 2 秒（防抖，期间的新映射合并为一次写入）以及 engine stop 或 destroy 时，worker 0 取一份快照，由控制线程的 libuv 异步文件请求写入：写 `路径.tmp`、fsync、close，再 rename 覆盖原文件，阻塞 I/O 在 libuv 线程池执行，不占用任何 owner 循环。stop 等这次最终写入完成后才完成，因此 stop 的 OPERATION 事件之后文件已是最新。写入失败只记 WARNING（status EIO）日志，不影响运行。同一 engine 的 stop/start 仍以内存中的地址池为准，不重新读文件。
+- **语义。** 这是尽力而为的持久化：正常 stop/destroy 保存全部映射；进程崩溃或被系统杀死时，最后一次写入之后约 2 秒内新建的映射会丢失，重启后这些数值地址可能被重新分配。文件格式与导出检查点相同，但它不是 clean manifest，不能代替宿主独立保存的 manifest 传给 `fakeip_checkpoint`。导出接口照常可用，与文件互不影响。需要严格的 dirty/clean 证明时不设置该路径，按下文由宿主持久化。
+
+未设置该路径时库不读写检查点文件。宿主须先把字节及新 manifest 写入持久存储，再原子发布 latest clean 指针；写入失败或进程非正常退出时不得用旧合法文件冒充最新 clean。冷启动导入前先取得独立可信的 latest clean manifest，再持久化本次运行的 dirty 标记；两者不同。导入比对 epoch/seal/latest 与范围，重新按本地单调时间保守计时；校验和只检测损坏，不能验证真实性，也不能单靠 wall clock 或修改 epoch 证明新鲜性。无法证明 clean 且不能确认不重叠范围时拒绝启用。
 
 状态：`EINVAL` 拒绝损坏、错误版本、重复记录和不完整输入；`EOVERFLOW` 拒绝超过 `SOLARIS_FAKEIP_CHECKPOINT_MAX_BYTES` 的输入；`EACCESS` 拒绝缺失声明、dirty/过期或不匹配的 manifest/范围、非递增 seal；`EBUSY` 表示已有 pool 的重复导入或运行时导出，`ECLOSED` 表示没有已发布的 pool 可导出。预算不足返回 `ENOMEM`。
 
@@ -308,6 +315,7 @@ stop/destroy 等待已接纳的 probe 完成取消和回调。
 日志只公开安全 component、事件类别、status 和标识元数据，不复制 peer 原始文本、URL 或凭据。
 该接口为轮询拷贝，不在 I/O worker 调用宿主回调；快照可在 engine 销毁后读取和释放。
 `solaris_log_level_string` 与 `solaris_log_event_string` 把记录中的级别和事件码映射为静态英文文本，记录仍只保存代码。
+`SOLARIS_LOG_FAKEIP_CHECKPOINT`（component `fakeip`）只在设置了 `fakeip_checkpoint_path` 时出现，报告检查点文件的导入结果与写入失败，见上文“内置检查点文件”。
 
 ## 构建内容
 
@@ -355,8 +363,37 @@ if (!api) { /* 不使用这个库，继续使用当前内核 */ }
 | `io_queue_capacity` | 每 worker 普通队列默认 128，上限 65536 |
 | `io_resource_limit` | 每 worker scope 默认上限 1024，可设到 65536；包括内部 deadline/request scopes |
 | `buffer_limit_bytes` | engine 共享 I/O 分配预算，默认 16 MiB；包含缓冲、通道与请求元数据，不等于 RSS |
+| `fakeip_checkpoint_path` | 默认 NULL（Fake-IP 持久化由宿主负责）；设置后由 engine 读写该文件，见上文“内置检查点文件” |
 
 以上零值取默认。创建时 worker 停放，start 激活，stop 排空并停放，destroy 才释放线程。worker 数在 engine 生命周期内固定。
+
+## 内存压力
+
+平台的内存压力通知目前只能记日志；`solaris_engine_trim_memory(engine, level, callback, context, &operation_id, &error)` 让 engine 真正释放内存。
+它是普通异步操作（`SOLARIS_OPERATION_TRIM_MEMORY`）：任何线程调用都只排队、不阻塞，可以直接在系统回调里调用；未知级别返回 EINVAL，队列满返回 EBUSY；重复请求不合并，各自完成一次。
+任何状态都接受：未启动或已停止的 engine 只回收 engine 级缓存。控制线程先回收 engine 级缓存，再把一次回收任务投递到当前配置的每个 I/O worker，
+在该 worker 的其他工作之间执行，因此只触碰各自 owner 的状态，与在途流量互不打断。全部 worker 完成后 typed callback 在控制线程收到
+`solaris_memory_trim_result_t`：`cache_entries` 是丢弃的缓存记录数（DNS 答复、TLS 会话条目、Fake-IP 映射），`idle_connections` 是被要求关闭的空闲池化连接数；这些连接的内存在各自关闭完成后归还，可能晚于回调。
+
+| 级别 | 释放的内容 | 代价 |
+| --- | --- | --- |
+| `SOLARIS_MEMORY_MODERATE` | 超过 serve-stale 窗口、已无法再返回的 DNS 答复（新鲜答复与仍可按 stale 返回的答复保留）；已过期的 TLS 会话票据；TTL 与复用隔离期都已结束、没有租约的 Fake-IP 映射 | 无：只丢弃已经不可用的数据 |
+| `SOLARIS_MEMORY_CRITICAL` | MODERATE 的全部，加上全部 DNS 答复与 TLS 会话票据；所有空闲的池化上游连接：没有子流的 AnyTLS/Naive 多路复用会话（包括 `min_idle_sessions` 保温的会话）、没有请求的 XHTTP/gRPC HTTP/2 连接、没有在途查询的 DNS 上游连接 | 之后的查询与连接需重新解析、握手，产生一次延迟 |
+
+两个级别都不关闭承载流量的连接或 UDP association，不中断在途 DNS 查询，也不回收客户端仍可能使用的 Fake-IP 映射（仍可见、有租约或在隔离期内）。
+空闲的流本身不按级别关闭：核心没有流级活动时间，宿主需要时可用 `solaris_engine_close_connections` 显式关闭。
+
+平台映射由宿主的薄层完成（Solaris 只提供 C 接口）：
+
+| 平台信号 | 建议级别 |
+| --- | --- |
+| Android `onTrimMemory`：`TRIM_MEMORY_RUNNING_MODERATE`、`TRIM_MEMORY_RUNNING_LOW`、`TRIM_MEMORY_UI_HIDDEN`、`TRIM_MEMORY_BACKGROUND` | MODERATE |
+| Android `onTrimMemory`：`TRIM_MEMORY_RUNNING_CRITICAL`、`TRIM_MEMORY_MODERATE`、`TRIM_MEMORY_COMPLETE`；`onLowMemory` | CRITICAL |
+| iOS/macOS `DispatchSource.makeMemoryPressureSource`（`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`）`.warning` | MODERATE |
+| 同上 `.critical`；UIKit `didReceiveMemoryWarning` / `UIApplication.didReceiveMemoryWarningNotification` | CRITICAL |
+
+Android 的级别是数值，不按大小单调对应（`UI_HIDDEN`=20 大于 `RUNNING_CRITICAL`=15），应按上表逐值映射，未知的新值按 CRITICAL 处理；较新的 Android 已弃用其余级别，实际多半只收到 `UI_HIDDEN` 与 `BACKGROUND`。
+Network Extension 进程没有 UIKit 内存警告，用 dispatch 内存压力源；它的内存上限很低，收到 `.warning` 时即可考虑直接请求 CRITICAL。
 
 ## 调用和事件契约
 

@@ -34,7 +34,7 @@ static solaris_status_t open_datagram(void *state, uint32_t family,
         &node->credentials, callbacks, context, out);
 }
 static void retire(void *state) { ((socks5_outbound_t *)state)->retired = 1; }
-static const solaris_outbound_ops_t operations = {capabilities, open_stream, open_datagram, retire};
+static const solaris_outbound_ops_t operations = {capabilities, open_stream, open_datagram, retire, NULL};
 static solaris_status_t compile(const solaris_config_view_t *view, const solaris_config_sink_t *sink,
                                 solaris_budget_t *budget, void **out)
 {

@@ -2,6 +2,7 @@
 #define SOLARIS_CONFIG_SERVICE_H
 #include <solaris/error.h>
 #include <stddef.h>
+#include <stdint.h>
 
 typedef struct solaris_config_manager solaris_config_manager_t;
 typedef struct solaris_config_bundle solaris_config_bundle_t;
@@ -31,6 +32,12 @@ typedef enum solaris_service_release {
     SOLARIS_SERVICE_RELEASE_OWNER_ZERO /* Worker 0 scope has drained. */
 } solaris_service_release_t;
 
+struct solaris_executor;
+/* What one memory trim released on one owner. */
+typedef struct solaris_trim_counts {
+    size_t entries, connections;
+} solaris_trim_counts_t;
+
 /* Optional control-owner services using the existing config transaction.
  * One final prepare gate may set bundle->prepare_pending and resume owners
  * asynchronously on the control owner. Other phases run synchronously on
@@ -43,6 +50,12 @@ typedef struct solaris_engine_service {
     int (*stop)(solaris_service_stop_t phase, solaris_config_manager_t *manager);
     void (*release)(solaris_service_release_t phase, solaris_config_request_t *request,
                     solaris_config_bundle_t *bundle);
+    /* Memory pressure (level is SOLARIS_MEMORY_*). Runs on each I/O owner of
+     * the active configuration, between that owner's other work, so it may
+     * touch the service's state confined to that owner. It must leave
+     * in-flight work intact and adds what it released to counts. */
+    void (*trim)(solaris_config_manager_t *manager, struct solaris_executor *owner, uint32_t level,
+                 solaris_trim_counts_t *counts);
 } solaris_engine_service_t;
 const solaris_engine_service_t *solaris_engine_service_at(size_t index);
 #endif

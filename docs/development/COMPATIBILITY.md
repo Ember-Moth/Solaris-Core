@@ -17,7 +17,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | 单 datagram 多目的复用、空包/真实 source | Direct socket 路径已验证 | M1-02/M1-04 / G-UDP 子项 |
 | UDP association、目的映射/reply endpoint 服务 | 已实现；命名空间隔离、固定 worker/plan、双栈/域名、deadline/关闭本机验证；映射模式可查询 | M1-05 / G-UDP 基础子集 |
 | DNAT/Fake-IP 回复恢复 | `.conf` → SDK 验证每映射租约及 Direct 隔离；SS 原生 UDP/UoT、VLESS XUDP、AnyTLS UoT、SOCKS5 各用独立对端验证同端点隔离、回复地址族与端口恢复、资源耗尽 | M3-F01–F03 / G-UDP；不外推至公网 NAT 与设备 |
-| Fake-IP 检查点 | C SDK 导入与导出、候选回滚、同 engine 重启保留与冷启动恢复；持久化由宿主负责 | M3-F04 / `fakeip_checkpoint_sdk_contract` |
+| Fake-IP 检查点 | C SDK 导入与导出、候选回滚、同 engine 重启保留与冷启动恢复；持久化由宿主负责，或设置 `fakeip_checkpoint_path` 由 engine 尽力保存到文件 | M3-F04 / `fakeip_checkpoint_sdk_contract`、`fakeip_persist_sdk_contract` |
 | 中立 TLS、裸 VLESS TCP/plain 或 TLS | 内部配置工厂已接入；固定 sing-box v1.12.12 双 worker/双栈/域名互通；显式 CA 与 identity 校验；encryption/flow 组合分别见下表，`.conf` → SDK 的 plain/TLS 与 XUDP 基线已验证 | M1-06a/b / G-INTEROP 子项 |
 | VLESS encryption | 已接入 `mlkem768x25519plus`，native/xorpub/random、1-RTT/0-RTT、X25519/ML-KEM 密钥及 relay 链；固定 Xray 的 TCP/XUDP/association 与独立 crypto fixture 本机通过 | M1-06c / G-INTEROP |
 | VLESS `xtls-rprx-vision` | 已接入 padding、内层 TLS 1.3 识别和双向 raw 切换；固定 Xray 的 TLS 1.3、三种 encryption 外观及 encryption-over-TLS 组合通过；基础 flow 拒绝 UDP 443，后缀 `-udp443` 放行 | M1-06d / G-INTEROP |
@@ -53,7 +53,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | 系统信任库 | 可裁剪模块 `tls_system_roots`：普通 TLS、HTTPS 检查/测速与加密 DNS 默认信任系统根证书，宿主 PEM 追加其上（最多 4 MiB），`SOLARIS_TRUST_PEM_ONLY` 只用 PEM。Apple 经 Security.framework 在线程池逐链评估（含用户/MDM 根）；Android（Conscrypt APEX，否则系统目录）、Linux（捆绑文件/目录与 `SSL_CERT_FILE`/`SSL_CERT_DIR`）与 Windows（CryptoAPI `ROOT`，服务器认证用途）每进程读取一次进 BoringSSL 证书库。契约覆盖 ubuntu/Windows 系统库非空、macOS 系统锚点非空与 Security.framework 拒绝临时 CA，以及临时 CA 经 PEM 追加、只用 PEM、超过 256 KiB 的 PEM 握手成功与只用系统库被拒；裁剪构建另有一组 CI 组合。尚待 CI 首次运行确认；Android/iOS 仅交叉编译与链接，未在设备上运行；系统库成功路径未用公网证书验证 | `tls_system_roots_contract` / `module-pruning` |
 | 出站 TLS ClientHello 指纹 | 固定 [Chrome 159.0.8154.59](TLS_BACKEND.md#固定的出站-clienthello) 首次与 TLS 1.3 恢复基线；信任锚 ID 不改变证书校验。普通 TLS（含 DoT/DoH）可恢复，无 0-RTT；REALITY/ShadowTLS v3 不恢复。保留协议 ALPN、DoH 套件及认证与版本限制；无配置选项，不涉及 HTTP/2 指纹或流量形态 | `tls_client_hello_contract` / G-INTEROP |
 | Restls/JLS/实际 ECH 等额外组合 | 生产出站/配置尚未接入；[TLS 库补丁](TLS_BACKEND.md) 的 Restls/JLS 认证握手经独立对端验证 | M2-03/M5-02 / G-INTEROP |
-| Windows/Linux/OpenHarmony | M0 Windows/Linux CI 已通过；本批 Windows MinGW 32/64 位基础库与 C 宿主交叉链接通过，x64 DLL 当时仅导出 56 个公开 API（ABI 整理后清单为 78 个，以 `modules/builtin.json` 的 `exports` 为准，未在 Windows 复验）；本批无 Windows/Linux 原生运行或远端 CI | M0-05/M5-03 / G-BUILD/G-DEVICE |
+| Windows/Linux/OpenHarmony | M0 Windows/Linux CI 已通过；本批 Windows MinGW 32/64 位基础库与 C 宿主交叉链接通过，x64 DLL 当时仅导出 56 个公开 API（当前清单为 79 个，以 `modules/builtin.json` 的 `exports` 为准，未在 Windows 复验）；本批无 Windows/Linux 原生运行或远端 CI | M0-05/M5-03 / G-BUILD/G-DEVICE |
 | QUIC/Hysteria2/TUIC/DoQ/HTTP3 | 尚未实现 | M6-01 / G-INTEROP |
 | DNS-over-TLS / DNS-over-HTTPS（h2） | 已接入原生 `tls://`、`https://` 上游；独立 Python TLS 与 Go HTTP/2 对端、`.conf` → SDK → 代理流量与安装宿主验证；nghttp2 1.71.0 私有静态依赖，`udp`/`tcp`/`tls`/`https` 各为独立 DNS 传输模块，可分别裁剪（`SOLARIS_ENABLE_DNS_UDP/TCP/DOT/DOH`） | M3-02 / M3-D05 |
 | 多核吞吐、尾延迟、能耗改善 | 未测量 | M6-03–M6-04 / G-PERF |

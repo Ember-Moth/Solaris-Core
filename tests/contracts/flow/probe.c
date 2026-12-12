@@ -116,7 +116,7 @@ static solaris_status_t open_stream(void *context, const solaris_address_t *targ
 static solaris_status_t open_datagram(void *context, uint32_t family, const solaris_datagram_callbacks_t *callbacks, void *user, solaris_datagram_t **out)
 { (void)context; (void)family; (void)callbacks; (void)user; *out = NULL; return SOLARIS_ENOTSUP; }
 static void retire(void *state) { (void)state; }
-static const solaris_outbound_ops_t outbound_ops = {caps, open_stream, open_datagram, retire};
+static const solaris_outbound_ops_t outbound_ops = {caps, open_stream, open_datagram, retire, NULL};
 static void done(void *context, solaris_http_probe_t *probe, const solaris_http_probe_result_t *result)
 {
     environment_t *env = context; CHECK(probe == env->probe && atomic_fetch_add(&env->done, 1u) == 0u);

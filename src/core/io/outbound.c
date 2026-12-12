@@ -32,6 +32,12 @@ solaris_status_t solaris_outbound_open_datagram(solaris_outbound_t *outbound, ui
     return outbound->ops->open_datagram(outbound->state, family, callbacks, context, out);
 }
 
+size_t solaris_outbound_trim(solaris_outbound_t *outbound, uint32_t level)
+{
+    if (outbound == NULL || outbound->ops->trim == NULL || !solaris_executor_is_owner(outbound->owner)) return 0u;
+    return outbound->ops->trim(outbound->state, level);
+}
+
 solaris_status_t solaris_outbound_retire(solaris_outbound_t *outbound)
 {
     if (outbound == NULL) return SOLARIS_EINVAL;

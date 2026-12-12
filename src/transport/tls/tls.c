@@ -1087,4 +1087,4 @@ const solaris_tls_backend_t solaris_builtin_tls_backend = {.create_context = sol
     .retain_context = solaris_tls_context_retain, .release_context = solaris_tls_context_release,
     .open = solaris_tls_open_ex, .selected_alpn = solaris_tls_selected_alpn,
     .create_cache = solaris_tls_cache_create, .invalidate_cache = solaris_tls_cache_invalidate,
-    .destroy_cache = solaris_tls_cache_destroy};
+    .destroy_cache = solaris_tls_cache_destroy, .trim_cache = solaris_tls_cache_trim};

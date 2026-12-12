@@ -18,7 +18,8 @@ extern "C" {
  *   are owned objects named for what they hold.
  *
  * Asynchronous operations (config prepare/commit/apply, set_mode, select,
- * check_now, probe, connection close, Fake-IP export) share one contract:
+ * check_now, probe, connection close, Fake-IP export, memory trim) share one
+ * contract:
  * - Acceptance writes a nonzero, engine-local operation ID. Rejection writes
  *   zero, retains nothing and has no callback or event.
  * - The typed callback is always optional. It runs once on the control owner,
@@ -55,7 +56,8 @@ enum {
     SOLARIS_OPERATION_CHECK_NOW = 9,
     SOLARIS_OPERATION_FAKEIP_EXPORT = 10,
     /* CONFIG_PREPARE followed by CONFIG_COMMIT as one operation. */
-    SOLARIS_OPERATION_CONFIG_APPLY = 11
+    SOLARIS_OPERATION_CONFIG_APPLY = 11,
+    SOLARIS_OPERATION_TRIM_MEMORY = 12
 };
 
 #define SOLARIS_TIMEOUT_INFINITE UINT64_MAX
@@ -87,6 +89,11 @@ typedef struct solaris_engine_options {
     uint32_t io_resource_limit;
     /* Shared engine quota for I/O buffers and request allocations. */
     uint64_t buffer_limit_bytes;
+    /* Optional UTF-8 file path, copied by create: the engine keeps its Fake-IP
+     * pool in this file itself (config.h, "Fake-IP checkpoint"). NULL keeps
+     * persistence with the host. The parent directory must exist; the engine
+     * also writes path + ".tmp". */
+    const char *fakeip_checkpoint_path;
 } solaris_engine_options_t;
 
 typedef uint32_t solaris_event_kind_t;
@@ -212,6 +219,46 @@ SOLARIS_API solaris_status_t solaris_engine_get_info(solaris_engine_t *engine, s
  */
 SOLARIS_API solaris_status_t solaris_engine_flush(solaris_engine_t *engine, uint64_t timeout_ms,
     solaris_error_t *error);
+
+/* ---- Memory pressure ---------------------------------------------------- */
+
+/*
+ * MODERATE drops only what is already unusable, so it costs no performance:
+ * DNS answers past their serve-stale window, expired TLS session tickets and
+ * Fake-IP mappings past their TTL and reuse quarantine. CRITICAL also drops what is
+ * rebuilt on demand at some latency: every DNS answer and TLS session ticket,
+ * and every idle pooled upstream connection (multiplexed proxy sessions,
+ * HTTP/2 connections, DNS upstream sockets). Neither level closes
+ * a connection or association that carries a flow, nor a Fake-IP mapping a
+ * client may still use.
+ */
+typedef uint32_t solaris_memory_level_t;
+enum { SOLARIS_MEMORY_MODERATE = 1, SOLARIS_MEMORY_CRITICAL = 2 };
+
+typedef struct solaris_memory_trim_result {
+    solaris_memory_level_t level;
+    /* Cache records dropped: DNS answers, TLS session entries and Fake-IP
+     * mappings. */
+    uint64_t cache_entries;
+    /* Idle pooled connections asked to close. Their memory returns as each
+     * finishes closing, which may be after the callback. */
+    uint64_t idle_connections;
+} solaris_memory_trim_result_t;
+
+/* Follows the common callback contract; result is non-NULL on success. */
+typedef void (*solaris_memory_trim_callback_t)(void *context, solaris_status_t status,
+    const solaris_memory_trim_result_t *result, const solaris_error_t *error);
+
+/*
+ * Thread-safe asynchronous SOLARIS_OPERATION_TRIM_MEMORY; never blocks the
+ * caller, so it may be called straight from a platform memory-pressure
+ * callback. The engine releases reclaimable memory on the I/O owners that own
+ * it, between their other work. Accepted in any state: a stopped engine only
+ * trims engine-wide caches. Requests are not merged; a full queue returns
+ * EBUSY. EINVAL for an unknown level.
+ */
+SOLARIS_API solaris_status_t solaris_engine_trim_memory(solaris_engine_t *engine, solaris_memory_level_t level,
+    solaris_memory_trim_callback_t callback, void *context, uint64_t *operation_id, solaris_error_t *error);
 
 /*
  * Exclusive lifetime operation: the host must stop concurrent API calls first.

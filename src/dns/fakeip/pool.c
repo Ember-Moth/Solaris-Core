@@ -24,7 +24,7 @@ struct solaris_fakeip_store {
     fakeip_entry_t *entries;
     size_t buckets;
     uint32_t count, cursor4, cursor6;
-    uint64_t last_seal;
+    uint64_t last_seal, revision;
     int initialized, running;
     fakeip_entry_t *table[]; /* names, then numeric addresses */
 };
@@ -243,7 +243,7 @@ solaris_status_t solaris_fakeip_acquire(solaris_fakeip_store_t *s, const char *n
     memcpy(e->name, canonical, strlen(canonical) + 1u); atomic_init(&e->pins, 0u);
     rc = make_lease(s, e, out);
     if (rc != SOLARIS_OK) { solaris_memory_free(e); return rc; }
-    link_entry(s, e);
+    link_entry(s, e); s->revision++;
     const solaris_fakeip_range_t *range = family == 4u ? &s->options.ipv4 : &s->options.ipv6;
     uint32_t next = slot == range->count - 1u ? 0u : slot + 1u;
     if (family == 4u) s->cursor4 = next; else s->cursor6 = next;
@@ -302,19 +302,10 @@ static uint64_t checksum(const uint8_t *p, size_t length)
     const uint8_t zero[8] = {0}; h = hash_bytes(h, zero, sizeof(zero));
     return hash_bytes(h, p + HEADER_SIZE, length - HEADER_SIZE);
 }
-solaris_status_t solaris_fakeip_seal(solaris_fakeip_store_t *s, uint64_t seal, solaris_buffer_t **out,
+/* Caller has run observe_all at now: only pinned entries still await release. */
+static solaris_status_t encode(solaris_fakeip_store_t *s, uint64_t seal, uint64_t now, solaris_buffer_t **out,
     solaris_fakeip_checkpoint_manifest_t *manifest)
 {
-    if (!out) return SOLARIS_EINVAL;
-    *out = NULL;
-    /* Engine export runs on control while workers are parked; START and STOP
-     * are serialized on that same control owner. Normal users stay on owner. */
-    if (!s) return SOLARIS_EINVAL;
-    if (!solaris_executor_is_owner(s->options.owner) && !solaris_executor_is_quiescent(s->options.owner))
-        return SOLARIS_ETHREAD;
-    if (s->running || has_pins(s)) return SOLARIS_EBUSY;
-    if (!s->initialized || !seal || seal <= s->last_seal) return SOLARIS_EACCESS;
-    uint64_t now = now_ms(s); observe_all(s, now);
     size_t length = HEADER_SIZE + (size_t)s->count * RECORD_SIZE;
     solaris_buffer_t *buffer; solaris_status_t rc = solaris_buffer_allocate(s->options.budget, length, &buffer);
     if (rc != SOLARIS_OK) return rc;
@@ -328,14 +319,42 @@ solaris_status_t solaris_fakeip_seal(solaris_fakeip_store_t *s, uint64_t seal, s
     size_t offset = HEADER_SIZE;
     for (fakeip_entry_t *e = s->entries; e; e = e->next, offset += RECORD_SIZE) {
         uint8_t *r = p + offset;
+        uint64_t reuse = e->observe_release ?
+            saturating_add(later(now, e->visible_until), s->options.quarantine_ms) : e->reuse_after;
         put32(r, e->address.family); put32(r + 4, e->slot);
-        put64(r + 8, remaining(e->visible_until, now)); put64(r + 16, remaining(e->reuse_after, now));
+        put64(r + 8, remaining(e->visible_until, now)); put64(r + 16, remaining(reuse, now));
         size_t n = strlen(e->name); put32(r + 24, (uint32_t)n); memcpy(r + 32, e->name, n);
     }
     put64(p + 120, checksum(p, length)); (void)solaris_buffer_set_length(buffer, length); solaris_buffer_publish(buffer);
     if (manifest) *manifest = (solaris_fakeip_checkpoint_manifest_t){s->options.pool_epoch, seal, seal, 1};
     *out = buffer; return SOLARIS_OK;
 }
+solaris_status_t solaris_fakeip_seal(solaris_fakeip_store_t *s, uint64_t seal, solaris_buffer_t **out,
+    solaris_fakeip_checkpoint_manifest_t *manifest)
+{
+    if (!out) return SOLARIS_EINVAL;
+    *out = NULL;
+    /* Engine export runs on control while workers are parked; START and STOP
+     * are serialized on that same control owner. Normal users stay on owner. */
+    if (!s) return SOLARIS_EINVAL;
+    if (!solaris_executor_is_owner(s->options.owner) && !solaris_executor_is_quiescent(s->options.owner))
+        return SOLARIS_ETHREAD;
+    if (s->running || has_pins(s)) return SOLARIS_EBUSY;
+    if (!s->initialized || !seal || seal <= s->last_seal) return SOLARIS_EACCESS;
+    uint64_t now = now_ms(s); observe_all(s, now);
+    return encode(s, seal, now, out, manifest);
+}
+solaris_status_t solaris_fakeip_snapshot(solaris_fakeip_store_t *s, solaris_buffer_t **out,
+    solaris_fakeip_checkpoint_manifest_t *manifest)
+{
+    if (!out) return SOLARIS_EINVAL;
+    *out = NULL;
+    solaris_status_t rc = owner(s); if (rc != SOLARIS_OK) return rc;
+    if (!s->initialized || s->last_seal == UINT64_MAX) return SOLARIS_EACCESS;
+    uint64_t now = now_ms(s); observe_all(s, now);
+    return encode(s, s->last_seal + 1u, now, out, manifest);
+}
+uint64_t solaris_fakeip_revision(const solaris_fakeip_store_t *s) { return s ? s->revision : 0u; }
 void solaris_fakeip_commit_seal(solaris_fakeip_store_t *s, uint64_t seal)
 {
     assert(!s->running && seal > s->last_seal);

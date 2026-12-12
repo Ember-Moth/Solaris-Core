@@ -22,7 +22,8 @@ static const char *safe_component(const char *component)
 {
     static const char *const names[] = {"runtime", "config", "control", "probe",       "proxy",
                                         "route",   "tls",    "anytls",  "shadowsocks", "vless",
-                                        "socks5",  "direct", "block",   "transport",   "module"};
+                                        "socks5",  "direct", "block",   "transport",   "module",
+                                        "fakeip"};
     if (component)
         for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i) {
             size_t n = strlen(names[i]), j = 0;
@@ -78,7 +79,7 @@ void solaris_log_service_emit(solaris_log_service_t *service, const solaris_log_
     if (!service || !input)
         return;
     uv_mutex_lock(&service->mutex);
-    if (service->sequence == UINT64_MAX || input->event < SOLARIS_LOG_DIAGNOSTIC || input->event > SOLARIS_LOG_PROBE ||
+    if (service->sequence == UINT64_MAX || input->event < SOLARIS_LOG_DIAGNOSTIC || input->event > SOLARIS_LOG_FAKEIP_CHECKPOINT ||
         input->level < SOLARIS_LOG_INFO || input->level > SOLARIS_LOG_ERROR) {
         if (service->dropped != UINT64_MAX)
             ++service->dropped;
@@ -217,6 +218,7 @@ const char *solaris_log_event_string(uint32_t event)
     case SOLARIS_LOG_COMMIT: return "configuration commit";
     case SOLARIS_LOG_CONTROL: return "mode or selection change";
     case SOLARIS_LOG_PROBE: return "probe";
+    case SOLARIS_LOG_FAKEIP_CHECKPOINT: return "Fake-IP checkpoint file";
     default: return "unknown";
     }
 }

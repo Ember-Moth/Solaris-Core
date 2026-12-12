@@ -103,7 +103,9 @@ static void retire(void *state)
     vless_outbound_t *vless = state;
     vless->retired = 1; solaris_proxy_transport_retire(&vless->transport);
 }
-static const solaris_outbound_ops_t outbound_ops = {capabilities, open_stream, open_datagram, retire};
+static size_t trim(void *state, uint32_t level)
+{ return solaris_proxy_transport_trim(&((vless_outbound_t *)state)->transport, level); }
+static const solaris_outbound_ops_t outbound_ops = {capabilities, open_stream, open_datagram, retire, trim};
 static solaris_status_t compile(const solaris_config_view_t *view, const solaris_config_sink_t *sink,
                                 solaris_budget_t *budget, void **out)
 {

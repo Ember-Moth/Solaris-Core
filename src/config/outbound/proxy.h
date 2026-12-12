@@ -79,6 +79,8 @@ solaris_status_t solaris_proxy_transport_init(const solaris_proxy_config_t *conf
 void solaris_proxy_transport_retain(const solaris_proxy_transport_t *transport);
 /* The owning outbound's retire: no new network streams, idle ones close. */
 void solaris_proxy_transport_retire(const solaris_proxy_transport_t *transport);
+/* The owning outbound's trim hook: forwards to the network's, if any. */
+size_t solaris_proxy_transport_trim(const solaris_proxy_transport_t *transport, uint32_t level);
 void solaris_proxy_transport_clear(solaris_proxy_transport_t *transport);
 solaris_status_t solaris_proxy_transport_open(void *context, solaris_executor_t *owner,
     const solaris_dialer_options_t *options, const solaris_address_t *peer,

@@ -100,6 +100,7 @@ struct solaris_dns_service {
 static void service_pump(void *context);
 static void request_pump(void *context);
 static void clients_close(solaris_dns_service_t *s, int all, solaris_status_t reason);
+static void client_close(dns_client_t *c, solaris_status_t reason);
 static void group_settle(dns_group_t *g, solaris_status_t status);
 static void schedule_service_locked(solaris_dns_service_t *s)
 {
@@ -221,6 +222,24 @@ static void network_apply(solaris_dns_service_t *s)
     clients_close(s, 0, SOLARIS_ENETWORK_CHANGED);
     solaris_socket_policy_t old = s->options.dialer.async_policy;
     s->options.dialer = dialer; policy_drop(&old);
+}
+solaris_status_t solaris_dns_service_trim(solaris_dns_service_t *s, int all, size_t *entries, size_t *clients)
+{
+    if (!s || !entries || !clients) return SOLARIS_EINVAL;
+    if (!solaris_executor_is_owner(s->options.owner)) return SOLARIS_ETHREAD;
+    if (s->scope.cancelled) return SOLARIS_ECLOSED;
+    size_t removed = 0;
+    /* Groups keep their own query and response; an entry is only a copy. */
+    solaris_status_t rc = all ? solaris_dns_cache_flush(s->cache, 0u, 0u, 0u, &removed) :
+        solaris_dns_cache_trim(s->cache, &removed);
+    if (rc != SOLARIS_OK) return rc;
+    *entries += removed;
+    if (all)
+        for (dns_client_t *c = s->clients, *next; c; c = next) {
+            next = c->next;
+            if (!c->closing && !c->active) { client_close(c, SOLARIS_ECLOSED); ++*clients; }
+        }
+    return SOLARIS_OK;
 }
 static void request_done(void *context)
 {

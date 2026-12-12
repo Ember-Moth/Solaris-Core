@@ -1029,6 +1029,7 @@ solaris_status_t solaris_config_manager_ensure(solaris_engine_t *engine, solaris
     }
     manager->engine = engine;
     manager->budget = solaris_runtime_budget(engine);
+    manager->fakeip_path = solaris_runtime_fakeip_checkpoint_path(engine);
     manager->wake = (solaris_control_completion_t){.run = manager_wake, .context = manager};
     solaris_config_events_init(manager);
     solaris_status_t rc = solaris_publication_create(manager->budget, &manager->publication);

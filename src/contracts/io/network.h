@@ -29,6 +29,8 @@ typedef struct solaris_proxy_network_module {
     /* Stops new opens and closes idle resources; live streams drain. */
     void (*retire)(void *state);
     void (*release)(void *state);
+    /* Optional, owner-only memory-pressure hook, as solaris_outbound_ops_t.trim. */
+    size_t (*trim)(void *state, uint32_t level);
 } solaris_proxy_network_module_t;
 
 const solaris_proxy_network_module_t *solaris_proxy_network_find(const char *name);
