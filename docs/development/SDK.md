@@ -38,10 +38,20 @@ cmake --build host-build
 ./host-build/solaris_config_host /path/to/config-host/config_host.conf --ephemeral
 ```
 
+宿主用一次 `solaris_engine_apply_config` 激活配置，`status` 从一个控制快照读取监听的实际端点与状态，并统计收到的运行时事件。
 `--ephemeral` 将 `[Listener]` 中已声明的监听显式覆盖为临时端口，输出 configured/requested/actual；不会创建其他监听。
 `--trust CA.pem` 提供 TLS/HTTPS 的显式信任。命令支持 `nodes`、`mode`、`select`、`probe`、`connections`、`traffic`、
 `logs`、`close`、`load`、`stop` 和 `start`；失败 load 保留旧配置，EOF/quit 排空并销毁。
 完整语法见 [样例说明](../../examples/config_host/README.md)。`installed_consumer` 会从搬迁后的包复制、独立构建并运行此样例。
+
+## ABI 约定
+
+正式发布前公开 ABI 不承诺兼容；以下规则适用于全部 11 个公开头文件。
+
+- **命名。** `*_info_t` 是调用方持有、不含指针的普通结构体，由 `get_info` 等函数拷贝输出；`*_snapshot_t` 是 owned、不可变、带 retain/release 的句柄，通过 `get_info`（连接快照为 `count`）与按下标的 `get_<元素>(snapshot, index, &out)` 读取，越界返回 EINVAL，可在 engine 销毁后读取。配置 image、prepared 候选、诊断和 Fake-IP 检查点是按用途命名的 owned 对象。
+- **异步操作。** prepare、commit、apply、set_mode、select、check_now、probe、关闭连接与 Fake-IP 导出都遵循同一形式：接纳时写入非零 operation ID；拒绝时写零，不持有任何输入，也没有回调或事件。每个操作恰好完成一次，可用 `solaris_engine_cancel` 请求取消。
+- **回调形状。** typed callback 统一为 `(context, status, result, error)`，一律可省略（NULL）。它在控制 owner 上先于通用 OPERATION 事件执行。成功时 `result` 非 NULL、`error` 为 NULL；失败时 `error` 借用到回调返回，`result` 为 NULL，除非该操作说明了部分结果（probe 报告已观察到的节点/时延，关闭连接报告已请求关闭的数量）。省略回调时，owned 结果（prepared 候选、检查点）由 core 释放。
+- **状态与文本。** `solaris_status_string`、`solaris_log_level_string`、`solaris_log_event_string` 返回进程级静态英文文本，未知码返回固定字符串；记录本身只含代码，宿主自行本地化。
 
 ## 已实现入口
 
@@ -51,19 +61,21 @@ cmake --build host-build
 | `solaris_engine_create` | 同步创建，复制 options/host；失败输出 NULL |
 | `solaris_engine_start` | 异步激活 I/O workers，进入新 generation |
 | `solaris_engine_stop` | 关闭 I/O admission 并等待资源/回调排空；重复 stop 仍完成一次操作 |
-| `solaris_engine_get_snapshot` | 拷贝状态、控制操作计数、generation、worker 数与 I/O 预算统计 |
+| `solaris_engine_get_info` | 拷贝状态、控制操作计数、generation、worker 数与 I/O 预算统计 |
 | `solaris_engine_cancel` | 请求取消尚未完成的非生命周期操作；已确定结果返回 ECLOSED，start/stop 不支持取消 |
 | `solaris_engine_flush` | 等待入口时已接受操作及其回调完成 |
 | `solaris_engine_destroy` | 关闭新操作，取消排队操作，等待回调/线程退出并释放 |
 | `solaris_status_string` | 返回静态状态说明 |
 | `solaris_version_string` | 返回产品版本字符串 |
+| `solaris_build_module_count/get_module` | 列出本构建包含的内容，见下文“构建内容” |
 
 公开 SDK 通过离线 Solaris Conf 编译、prepare、commit 激活 HTTP/SOCKS5/mixed 代理；下文说明资源和事务边界。
 模式与节点选择、连接查询与关闭、流量、单次测速及日志通过下述公开接口访问。
 
 **TUN。** `solaris_config_get_listener` 返回配置中的 `tun` 记录 ID；在每次 prepare 通过 `solaris_config_prepare_options_t.packet_sources` 传入同 ID 的附件，缺失时报 EINVAL。`SOLARIS_PACKET_SOURCE_FD` 需提前设为 nonblocking，指定 `SOLARIS_PACKET_FRAMING_IP` 或 `SOLARIS_PACKET_FRAMING_DARWIN`；core 在 prepare 接纳前复制且只关闭副本。更换设备且复用了 FD 数字或回调身份时，递增 `device_revision`。Apple `system` 栈另填 `interface_index`，其他平台保持 0。宿主需将 VPN 接口设为监听配置的 MTU（`mtu` 缺省 9000），核心不配置设备 MTU。`SOLARIS_PACKET_SOURCE_IO` 使用裸 IP，`emit` 在 I/O owner 调用，只借用包到返回；异步写须先复制。`retain`/`release` 可选成对提供，否则宿主自行保活回调上下文直到相关候选取消或设备排空。
 
-commit 后读取 `solaris_engine_get_bound_listener` 的 `source_generation`，调用 `solaris_engine_input_packets(engine, listener_id, generation, packets, count, &accepted)` 同步分派到 owner。每次提交同源的 1–32 个已到达报文，不为聚批等待；描述符和报文借用到返回。按顺序处理到第一个错误，`accepted` 是成功前缀的长度（不是发送保证）。队列满或同源回调重入返回 EBUSY，旧 generation 返回 EAGAIN；控制回调不能等待输入。规则更新复用相同的设备与栈；存量 TCP/UDP 保留捕获的路由计划。结构变化在 prepare 报告 `source_interrupted` 且不停止现有 source；commit 排空旧设备后才启动并发布替换。成功后用新的 generation 输入，旧包丢弃。失败时 error 说明中断及旧设备能否恢复，旧流不能恢复。stop 前先停宿主包生产者，stop/flush 完成后才释放附件上下文。宿主通过 `solaris_socket_policy_t` 保护出站 socket 并配置地址、MTU、路由和 DNS；core 不修改系统设置。
+commit 后从控制快照 `solaris_control_snapshot_get_listener` 读取该监听的 `source_generation`，调用 `solaris_engine_input_packets(engine, listener_id, generation, packets, count, &accepted)` 同步分派到 owner。每次提交同源的 1–32 个已到达报文，不为聚批等待；描述符和报文借用到返回。按顺序处理到第一个错误，`accepted` 是成功前缀的长度（不是发送保证）。队列满或同源回调重入返回 EBUSY，旧 generation 返回 EAGAIN；控制回调不能等待输入。规则更新复用相同的设备与栈；存量 TCP/UDP 保留捕获的路由计划。结构变化在 prepare 报告 `source_interrupted` 且不停止现有 source；commit 排空旧设备后才启动并发布替换。成功后用新的 generation 输入，旧包丢弃。失败时 error 说明中断及旧设备能否恢复，旧流不能恢复。stop 前先停宿主包生产者，stop/flush 完成后才释放附件上下文。宿主通过 `solaris_socket_policy_t` 保护出站 socket 并配置地址、MTU、路由和 DNS；core 不修改系统设置。
+设备自行关闭（FD 读到 EOF 或出错）时，core 发出 `SOLARIS_EVENT_LISTENER`，该监听在控制快照中变为 FAILED，见下文“运行时事件与监听状态”。
 
 Apple NetworkExtension 可在 `setTunnelNetworkSettings` 完成后用 `<solaris/platform.h>` 的 `solaris_platform_find_utun` 查找进程已有的 utun fd、接口名和索引，返回 fd 未复制；之后不得读取 `packetFlow`。非 Apple 平台返回 ENOTSUP。
 内部 Direct 与系统 resolver 的边界见 [M1 实现说明](M1_DATA_PATH.md)。
@@ -94,15 +106,15 @@ int inspect_config(const char *path) {
     }
     solaris_diagnostics_release(diagnostics);
     if (status != SOLARIS_OK) return 1;
-    solaris_config_snapshot_t snapshot;
-    status = solaris_config_get_snapshot(config, &snapshot);
+    solaris_config_info_t info;
+    status = solaris_config_get_info(config, &info);
     solaris_config_release(config);
     return status == SOLARIS_OK ? 0 : 1;
 }
 ```
 
 输入 bytes、options 字符串、`resources` 数组及其字节块、parser 生命周期均不被 image 借用。config/diagnostics 的 retain/release 可跨线程使用；
-`get_snapshot`、`get_node`、`diagnostics_get` 返回调用者持有的纯值拷贝，公开节点信息不含密码。
+`get_info`、`get_node`、`get_listener`、`diagnostics_get` 返回调用者持有的纯值拷贝，公开节点信息不含密码。
 `fingerprint` 是不包含凭据的非加密结构摘要，不能用于判断完整配置相等、跳过认证更新或安全校验。
 `source_name` 用于诊断，`base_directory` 仅作为来源元数据保留；file 入口默认使用 Solaris Conf 所在目录。
 `RULE-SET` 使用的内容必须由宿主经 `solaris_config_options_t.resources` / `resource_count` 显式传入内存字节块（受 `resource_limit_bytes` 约束，缺省 4 MiB、上限 64 MiB）；内核不读取本地规则集文件或网络，更新规则集通过提供新资源重新编译并走 `prepare → commit` 完成。
@@ -115,20 +127,24 @@ int inspect_config(const char *path) {
 
 | 函数 | 行为 |
 | --- | --- |
+| `solaris_engine_apply_config` | 一次操作完成 prepare 与 commit（`SOLARIS_OPERATION_CONFIG_APPLY`），回调给出提交的 revision 或错误；可取消 |
 | `solaris_engine_prepare_config` | 接纳后持有 image、复制 PEM 和监听覆盖参数，在所有 worker 创建模块及候选监听；成功回调交出 owned prepared handle |
-| `solaris_engine_commit_config` | 以 prepared 的 base revision 做 CAS，原子发布全部入口与选路配置；返回 applied revision |
-| `solaris_prepared_config_get_snapshot/get_listener` | 拷贝候选状态、运行 generation、base/applied revision 与真实监听地址 |
+| `solaris_engine_commit_config` | 以 prepared 的 base revision 做 CAS，原子发布全部入口与选路配置；回调结果给出提交的 revision |
+| `solaris_prepared_config_get_info/get_listener` | 拷贝候选状态、运行 generation、base/committed revision 与真实监听地址 |
 | `solaris_prepared_config_retain/release` | 跨线程管理候选元数据；释放最后一个未提交引用会异步放弃候选资源 |
-| `solaris_engine_get_config_snapshot/get_bound_listener` | 读取当前配置和实际监听，读取列表时携带 active revision 防止跨版本拼接 |
 | `solaris_config_get_listener` | 获取离线监听 ID、名称、类型名与编译地址；尚未分配 worker，`worker_id=UINT32_MAX` |
+| `solaris_control_snapshot_get_listener` | 当前 active 配置的实际监听及其状态，与节点、策略组同属一个快照 |
+
+三个监听读取入口对应三个不同对象：离线 image（取得 ID 以填写覆盖和包源）、prepared 候选（提交前检查实际端口与 `source_interrupted`）、控制快照（当前生效的监听与运行状态）。三者使用同一个 `solaris_config_listener_info_t`；只有控制快照中的记录是 ACTIVE 或 FAILED，其余为 INACTIVE。
 
 接入顺序：
 
 1. 在宿主工作线程离线 compile，并处理诊断。
-2. start engine，等待 start 的结果；仅有 RUNNING 不能说明代理就绪，首次提交前 `active_revision=0`。
-3. 初始化 `solaris_config_prepare_options_t`，调用 prepare。API 接纳后可立即释放调用方的 image、网络快照、PEM 和覆盖参数。
-4. prepare 成功回调取得一个 owned handle，检查实际绑定地址，再调用 commit。commit 接纳会额外持有 handle，调用方可立即 release。
-5. commit 成功的 revision 才表示新业务配置生效。prepare 失败或未发布的 commit 失败保持原 active 配置。
+2. start engine，等待 start 的结果；仅有 RUNNING 不能说明代理就绪，首次提交前控制快照返回 ECLOSED。
+3. 初始化 `solaris_config_prepare_options_t`，调用 apply。API 接纳后可立即释放调用方的 image、网络快照、PEM 和覆盖参数。回调给出的 revision 才表示新配置生效；失败或提交前取消保持原 active 配置。
+4. 需要在提交前检查候选时改用两步：prepare 成功回调取得一个 owned handle，检查实际绑定地址与 `source_interrupted`，再调用 commit。commit 接纳会额外持有 handle，调用方可立即 release。
+
+apply 与分开的 prepare + commit 语义相同：同样的输入、EBUSY/EAGAIN/取消规则与失败回收；它只是一个 operation ID、一次回调和一个 OPERATION 事件。apply 在 prepare 完成后立即以同一操作提交，期间有其他提交改变 base revision 时以 EAGAIN 失败。
 
 prepare 必须在已启动的 runtime 上执行。它可提前绑定并 listen，但候选端口不接纳代理协议业务；外部 TCP 握手可能成功后被关闭。
 每个物理监听由固定 worker 接纳；多个监听可分布到多个 worker。每个 worker 都有完整模块实例，单端口尚无跨 worker 接纳分发。
@@ -164,7 +180,7 @@ DNS 服务改用新快照的系统 DNS 服务器与 hosts、地址族和 socket 
 同一 engine 同时只执行一项 prepare；另一项开始执行时若已有 prepare，会以 EBUSY 完成。可以依次准备并持有多个候选。
 base revision 在 prepare 开始执行时固定，后台工作期间发生的提交不会改变它；先成功提交的候选推进 revision，其余旧 base 候选 commit 返回 EAGAIN 并撤销。
 commit 开始前取消不会消耗 handle；开始后候选为一次性。取消与发布共享线性化边界，发布后不能被报告为未应用的取消。
-typed callback 在控制 owner 执行，先于通用操作事件；失败 error 借用到回调返回。prepare 必须提供 callback，commit callback 可省略。
+typed callback 遵循上文的统一形状，均可省略；没有回调的 prepare 成功后由 core 释放候选，结果只能从事件状态得知。
 失败回调等待候选资源排空，避免失败后端口仍被本次候选占用。
 
 旧 TCP 在接纳时固定配置，包括尚未完成握手的连接。旧 UDP association 固定 plan，可以继续创建新的目标映射或地址族通道；
@@ -172,13 +188,27 @@ typed callback 在控制 owner 执行，先于通用操作事件；失败 error 
 入口删除、禁用 UDP 或认证策略变化会拒绝新关联，已存在的关联保持原配置。UDP association 空闲回收与控制 TCP 生命周期分开。
 
 stop 清空 active、关闭全部业务资源并使未提交候选失效；重启需要重新 prepare/commit。候选 handle 只保留可读元数据，
-不会阻止 stop/destroy，销毁 engine 后仍可读取并释放已持有的 handle。`publication_revision` 保留并推进，未激活时 `active_revision=0`。
+不会阻止 stop/destroy，销毁 engine 后仍可读取并释放已持有的 handle。revision 在 stop 后继续递增；没有 active 配置时控制快照返回 ECLOSED。
 成功提交的 handle 保持历史 COMMITTED 状态与 applied revision，不代表该配置仍 active；当前状态以 engine 快照为准。
 从 prepare 回调提交 commit 时，之前已进入的 flush 不会自动等待这个后续操作；等待对应 commit 事件，或在提交后再建立屏障。
 
+## 运行时事件与监听状态
+
+`on_event` 除了报告宿主提交的操作完成（`SOLARIS_EVENT_OPERATION`），还报告 core 自己发生的变化。事件结构体以 `kind` 区分：
+
+| kind | 含义与字段 |
+| --- | --- |
+| `SOLARIS_EVENT_OPERATION` | 操作完成：`operation_id`、`operation`、`status`、`config_revision` |
+| `SOLARIS_EVENT_LISTENER` | active 配置的监听 socket 或包源自行关闭（socket 错误、设备 EOF/错误）：`listener_id`、`status`（失败原因）、`config_revision` |
+| `SOLARIS_EVENT_SELECTION` | 健康检查改变了策略组选择或 FLOW 组可用成员：`group_id`（多个组同时变化时为 0）、`config_revision`、新的 `selection_revision` |
+
+运行时事件同样只在控制 owner 上调用宿主，从不在 I/O worker 上调用。生产者只登记状态：每个监听最多欠一次通知，选择变化合并为一个摘要，一个控制节点按当前 active 配置统一投递，因此反复失败的设备不会造成排队或刷屏。属于已被替换配置的事件随之丢弃。宿主发起的 stop、reload 或 set_mode/select 不产生这类事件；它们由自己的 OPERATION 事件报告。运行时事件不是操作，flush 不等待它们；结束该配置的 stop 的事件之后不会再投递。
+
+同样的状态可以轮询：控制快照中每个监听的 `state` 为 ACTIVE 或 FAILED，`last_error` 是首次失败的状态。FAILED 保持到某次提交替换该监听（例如提供新的设备与 `device_revision`）。已失败的包源不能被原样复用：以同一设备重新 prepare 返回 EAGAIN。
+
 ## 模式与节点选择
 
-`solaris_engine_get_control_snapshot` 返回 owned 不可变副本。通过 `get_info/get_node/get_group/get_group_member` 读取同一捕获点的配置、选择和健康快照，再用 `solaris_control_snapshot_release` 释放。
+`solaris_engine_get_control_snapshot` 返回当前 active 配置的 owned 不可变副本，没有 active 配置时返回 ECLOSED。通过 `get_info/get_listener/get_node/get_group/get_group_member` 读取同一捕获点的 revision、监听、配置、选择和健康状态，再用 `solaris_control_snapshot_release` 释放。
 `solaris_group_info_t` 包含组类型 `kind`、直接成员的选中 ID 与上次 ID，以及 `selection_reason`（CONFIG、MANUAL、HEALTH）与 `reason_revision`。
 `load-balance` 的两个选中 ID 为零，改报 `strategy` 和各成员的 `alive` 标记（UNKNOWN/PASS 可用）；其他组的 `strategy` 为空。成员 ID 可为节点或子组。
 `solaris_group_member_info_t` 另报告健康状态、成功时延（`latency_ns`）和 `check_revision`；没有有效检查时 revision 为零，手动组没有自己的探测结果。时延/健康更新若未改变选中成员或 alive 集合，不推进选择 revision。
@@ -196,8 +226,8 @@ TCP 在接纳时固定控制视图，包含仍在协议握手或 DNS 阶段的�
 
 ## 连接与流量
 
-`solaris_engine_get_connections` 返回 owned 列表，可选择包含有界关闭历史；列表用 retain/release 管理，
-`count/get` 读取纯值。单条查询使用 `solaris_engine_get_connection` 和完整 `{generation,id}`，不得仅按 id 跨代操作。
+`solaris_engine_get_connections` 返回 owned 连接快照，可选择包含有界关闭历史；快照用 retain/release 管理，
+`solaris_connection_snapshot_count/get_connection` 读取纯值。单条查询使用 `solaris_engine_get_connection` 和完整 `{generation,id}`，不得仅按 id 跨代操作。
 记录覆盖 TCP 接纳、握手和等待路由的阶段，以及 UDP association；尚未选路时 node/目标可能尚未确定。
 SOCKS5 UDP 控制 TCP 保留自身零业务字节记录，UDP association 单独计数，以便关闭全部也能撤销空闲控制连接。
 
@@ -208,7 +238,7 @@ SOCKS5 UDP 控制 TCP 保留自身零业务字节记录，UDP association 单独
 
 `solaris_engine_close_connection` 与 `solaris_engine_close_connections` 是异步操作。
 后者在线性化点捕获当前已接纳连接，不关闭 admission，后来建立的连接仍可用。
-完成回调给出捕获数量，并等待这些连接、待定路由与通道排空。
+完成回调的结果给出捕获数量（取消时也有），并等待这些连接、待定路由与通道排空。
 开始关闭后取消不会重新打开连接，取消结果同样等待清理完成，并保留已捕获的 matched 数量。
 单条关闭的 generation 不匹配返回 EAGAIN；不存在或已关闭的 ID 返回 ECLOSED。要停止整个 engine，使用 stop。
 
@@ -221,7 +251,7 @@ SOCKS5 UDP 控制 TCP 保留自身零业务字节记录，UDP association 单独
 ## 健康检查、单次测速与日志
 
 `solaris_engine_check_now` 提交非零配置 revision 和节点/组 ID，立即刷新匹配的已配置检查（节点按其已配置 URL；自动组按自己的 URL；手动组及其叶节点复用已存在的检查）。
-已在途的相同检查由多个调用共享；取消只移除当前调用的等待，不取消共享检查。完成回调报告成功/失败探测数量，探测 FAIL 本身不算操作失败；无配置检查时异步返回 ENOTSUP。
+已在途的相同检查由多个调用共享；取消只移除当前调用的等待，不取消共享检查。完成回调报告成功/失败探测数量，探测 FAIL 本身不算操作失败；无配置检查时异步返回 ENOTSUP。检查结果若改变了自动组的选择，宿主另收到 `SOLARIS_EVENT_SELECTION`。
 提交不同 `network_revision` 的宿主网络快照时，健康结果置为 UNKNOWN 并立即重探测，旧检查等待返回 ENETWORK_CHANGED。
 `network_revision` 不变则保留仍存在的探测键及其时延，旧配置的检查等待返回 EAGAIN；stop 取消等待和检查。裁掉健康服务后 `check_now` 返回 ENOTSUP。
 
@@ -231,9 +261,9 @@ URL 最多 2048 字节、PEM 最多 256 KiB，接纳前复制，宿主可在调�
 HTTPS 要求显式 trust PEM 并验证证书链及目标身份；TLS 被裁剪时 HTTPS 返回 ENOTSUP。
 
 测速只发送一次 HEAD，完整 2xx/3xx 响应头与请求写入完成才成功；不跟随重定向、不重试、不测正文吞吐。
-默认超时 5000 ms。用通用 `solaris_engine_cancel` 取消；typed 结果在资源排空后交付一次，并含实际配置/选择 revision、
-节点、逻辑连接 ID、HTTP 状态、时延与字节数。时延记录结果决定时刻，资源清理或 OS 取消延迟不计入时延。
-probe 的通用 event.config_revision 为 0，因为它没有发布配置；读取 typed 结果获取观察到的配置。
+默认超时 5000 ms。用通用 `solaris_engine_cancel` 取消；typed 回调在资源排空后交付一次，状态在回调参数中，结果含实际配置/选择 revision、
+节点、逻辑连接 ID、HTTP 状态、时延与字节数，失败时也报告已观察到的部分。时延记录结果决定时刻，资源清理或 OS 取消延迟不计入时延。
+probe 的 OPERATION 事件 config_revision 为 0，因为它没有发布配置；读取 typed 结果获取观察到的配置。
 stop/destroy 等待已接纳的 probe 完成取消和回调。
 
 `solaris_engine_get_logs(engine, after_sequence, max_records, ...)` 从固定容量环取得 owned 快照。
@@ -241,6 +271,24 @@ stop/destroy 等待已接纳的 probe 完成取消和回调。
 `overwritten/dropped` 是累计覆盖/丢弃数，`missed` 表示当前 cursor 已落后于保留窗口。
 日志只公开安全 component、事件类别、status 和标识元数据，不复制 peer 原始文本、URL 或凭据。
 该接口为轮询拷贝，不在 I/O worker 调用宿主回调；快照可在 engine 销毁后读取和释放。
+`solaris_log_level_string` 与 `solaris_log_event_string` 把记录中的级别和事件码映射为静态英文文本，记录仍只保存代码。
+
+## 构建内容
+
+`solaris_build_module_count` 与 `solaris_build_get_module(index, &info)` 列出本构建实际包含的内容，按 `kind` 分组，进程内不变：
+
+| kind | 名称 |
+| --- | --- |
+| `SOLARIS_MODULE_FEATURE` | 启用的可裁剪模块，即 `modules/builtin.json` 中带 `SOLARIS_ENABLE_*` 选项的模块名，如 `tls`、`reality`、`probe`、`tun_lwip` |
+| `SOLARIS_MODULE_OUTBOUND` | `[Proxy]` 类型词，如 `ss`、`vless`、`direct` |
+| `SOLARIS_MODULE_LISTENER` | `[Listener]` 类型词，如 `mixed`、`tun` |
+| `SOLARIS_MODULE_NETWORK` | 代理网络 `network=` 取值，如 `ws`、`grpc` |
+| `SOLARIS_MODULE_GROUP` | `[Proxy Group]` 类型词 |
+| `SOLARIS_MODULE_RULE` | `[Rule]` 类型词，如 `DOMAIN-SUFFIX` |
+| `SOLARIS_MODULE_DNS_TRANSPORT` | DNS 上游 scheme：`udp`、`tcp`、`tls`、`https` |
+| `SOLARIS_MODULE_PLUGIN` | 流插件，如 `shadow-tls` |
+
+名称来自构建时生成的静态注册表，与配置编译器使用的是同一份；宿主可据此隐藏不可用的协议，或在配置因模块未编入而返回 ENOTSUP 前给出提示。
 
 ## Worker 与预算
 
@@ -256,13 +304,13 @@ stop/destroy 等待已接纳的 probe 完成取消和回调。
 
 ## 调用和事件契约
 
-start/stop 成功时写入非零 operation ID，失败时写零且不触发事件。ID 在单个 engine 内严格递增；多个调用线程按接纳顺序排列。队列满返回 EBUSY，重复 start（已运行或已有运行请求）也返回 EBUSY，拒绝不会改变请求状态。
+start/stop 成功时写入非零 operation ID，失败时写零且不触发事件。事件按 `kind` 区分操作完成与运行时事件（见上文）；只关心操作结果的宿主应忽略 `kind != SOLARIS_EVENT_OPERATION`。ID 在单个 engine 内严格递增；多个调用线程按接纳顺序排列。队列满返回 EBUSY，重复 start（已运行或已有运行请求）也返回 EBUSY，拒绝不会改变请求状态。
 
 事件在控制 owner 线程执行，不会在提交调用栈内直接调用，但可能在另一线程的 start/stop 返回前到达。宿主必须在提交前准备好回调上下文，不能假设“API 返回后事件才可能出现”。event 指针借用到回调返回，拷贝整个结构体即可独立保存。
 
 回调允许提交下一操作与读取 snapshot；`flush`、`destroy` 会等待 owner，因此从本 engine 的控制回调或 I/O 回调内调用返回 EDEADLOCK，并保持对象有效。不要让回调等待其宿主线程中的 flush/destroy，否则宿主自行造成循环等待。
 
-回调可选；未安装时仍记录完成状态，flush/snapshot 可用于无事件宿主。snapshot 只保留最近完成结果，若需要每个操作结果应安装事件回调。
+回调可选；未安装时仍记录完成状态，flush 与 `solaris_engine_get_info` 可用于无事件宿主，监听状态可从控制快照轮询。engine info 只保留最近完成结果，若需要每个操作结果应安装事件回调或 typed callback。
 
 内部异步操作允许乱序完成，`completed_operations` 是完成数量，`last_operation_id` 是最近完成的 ID，不保证递增。
 有界窗口为 `command_capacity + 1`，乱序结果也占用窗口直到之前的操作完成；即使普通命令队列有空位，也可能返回 EBUSY。

@@ -52,7 +52,9 @@ QUIC 最多检查每个数据报的 32 个包、重组 16 KiB CRYPTO；未完成
 ## Reload
 
 设备和监听结构不变时复用同一 attachment（包括栈、存量流和 `source_generation`）；新流读取当前配置/策略，旧流保持 admission。栈、地址/前缀、peer、MTU、limits、DNS 劫持目标、framing 或设备变化需要重建。
-prepare 只暂存结构性变更（`source_interrupted=1`），可放弃或因 base revision 过旧失败，不影响存量。commit 校验 base 后关闭旧栈并等 owner 关闭屏障，成功启动新的 attachment 才发布。重建会中断存量流；`get_bound_listener` 报告 `source_interrupted` 和新的 `source_generation`。失败或取消会尝试恢复仍发布的旧设备，而不是旧流；补偿失败或 stop 优先时不能保证旧设备可用。宿主网络设置始终由宿主负责协调和补偿。
+prepare 只暂存结构性变更（`source_interrupted=1`），可放弃或因 base revision 过旧失败，不影响存量。commit 校验 base 后关闭旧栈并等 owner 关闭屏障，成功启动新的 attachment 才发布。重建会中断存量流；控制快照的监听记录报告 `source_interrupted` 和新的 `source_generation`。失败或取消会尝试恢复仍发布的旧设备，而不是旧流；补偿失败或 stop 优先时不能保证旧设备可用。宿主网络设置始终由宿主负责协调和补偿。
+
+设备在运行中自行关闭（FD 读到 EOF 或出错）时，模块经 `solaris_inbound_services_t.closed` 把关闭状态交回配置层；不是配置层请求的关闭即视为失败：宿主收到一次 `SOLARIS_EVENT_LISTENER`，控制快照中该监听变为 FAILED 并给出 `last_error`。死设备不能被原样复用，宿主需提供新设备（递增 `device_revision`）并重新提交，或 stop/start。
 
 ## 内部 packet I/O 契约
 

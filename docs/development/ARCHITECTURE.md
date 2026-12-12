@@ -100,6 +100,7 @@ DNS upstream 传输（udp/tcp/tls/https）与 outbound 一样以清单描述符�
 - 实例 ops 仅处理已接纳 stream、datagram、`retire` 和 `close`。核心从当前 publication 捕获 admission lease（UDP 同时保活物理回复端点）；模块可保留 lease 供旧流排空。`retire` 禁止新接纳、保留已有工作，`close` 取消并排空，owner scope 是最终析构屏障。
 - `transports = 0` 的入站（如 TUN）持有独立的 owner scope，不分配 socket slot。prepare 按 listener ID 注入宿主 packet attachment；模块从当前 publication 捕获不可变的 admission，和 socket 入站共用异步 route job。物理包源与配置代际分离，规则或控制视图变化不会替换相同的包源。DNS wire handler 接受两类入站的 TCP stream/UDP 请求，并使用其 admission 持有的 DNS binding 与 view。
 - Linux TPROXY 用静态 socket profile 扩展通用 slot：TCP 在 bind 前设置透明选项，UDP 接收器在同一 owner 用 `uv_poll`/`recvmsg` 提供每包原始目的端点。profile 身份与有效传输组合参与 slot 复用判定；发布门控、默认 socket 路径和失败回滚不识别具体协议。
+- 运行中物理监听或包源自行关闭时，slot 注册表的 `failed` 回调与 services 的 `closed` 回调只在 owner 上登记失败：按当前 publication 找到对应 binding，设置粘滞的失败状态和一个待通知标志，再投递 manager 唯一的事件节点；配置层自己请求的关闭（scope 已取消）不算失败。控制 owner 上的事件节点按 active 配置向宿主发出 `SOLARIS_EVENT_LISTENER`，健康服务改变选择时以同一节点发出合并后的 `SOLARIS_EVENT_SELECTION`。模块与 I/O 线程从不调用宿主。
 - TUN 以 `tun_backend` 登记可选的 lwIP 和 system 工厂，编译与实例化共享同一张静态表。TUN 的 stack owner 持有真实栈与 packet I/O；flow owner 按 TCP 四元组或 UDP 源端点固定，双方只经有界队列传递 owned buffer 和 admission。TCP bridge 对每个方向预留读 credit，半关闭等待两侧 DATA/FIN 排空；UDP stack owner 编码回包，流侧在 ACK 前保留 association 与租约。scope 分属各自 owner，停机通过预留完成节点交换 ACK，不跨线程 retain/release scope。
 
 ### 嗅探模块契约
@@ -222,6 +223,7 @@ descriptor 的 `name` 就是 Solaris Conf `[Proxy]` 中的协议词，没有别�
 有效能力取实现、实例配置、所选成员和底层服务的交集，至少包含 TCP、UDP、域名目标、多目的数据报、本地映射复用范围、半关闭、批量发送和长度限制。查询无网络副作用，健康状态独立报告。
 
 模块与库一起编译。内部 vtable 不构成动态插件 ABI；普通新增协议不增加宿主 API 函数或协议 enum，也不引入历史版本协商。
+宿主通过 `solaris_build_get_module` 读取本构建的内容：CMake 从清单生成启用的可裁剪模块名，其余条目直接遍历同一组生成的静态注册表（出站、入站、代理网络、策略组、规则、DNS 传输、流插件）取其配置词，因此新增模块无需改动该接口。
 
 ## 6. 需要保持的边界
 

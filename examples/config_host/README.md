@@ -1,8 +1,8 @@
 # C configuration host
 
 This console host uses only `<solaris/core.h>` and the C11 standard library. It
-loads a Solaris Conf v1 file, starts the runtime, prepares all resources and commits the
-configuration before reporting `ready`. It does not change system proxy settings,
+loads a Solaris Conf v1 file, starts the runtime and applies the configuration
+(prepare and commit as one operation) before reporting `ready`. It does not change system proxy settings,
 routes, DNS or TUN devices. The supplied configuration listens only on loopback.
 
 Build the installed example directory with the relocated SDK prefix:
@@ -19,8 +19,10 @@ directory on `PATH`. No repository checkout or internal headers are required.
 `--ephemeral` explicitly overrides the enabled listeners to ephemeral ports;
 reported metadata includes the configured, requested and actual ports. Without
 it, the sample uses ports 7890 and 7891. Remove a `[Listener]` entry to disable it;
-configuration port zero is rejected. The listener snapshot reports the module name
-in `type`. `--workers N` selects 1–32 I/O workers. `--trust CA.pem` supplies
+configuration port zero is rejected. `status` reads the active configuration from
+one control snapshot: each listener reports the module name in `type`, its `state`
+(1 active, 2 failed) and the failure `error`; `events` counts the runtime events
+(listener failures, health-driven selection changes) the core has delivered. `--workers N` selects 1–32 I/O workers. `--trust CA.pem` supplies
 explicit trust for configured TLS proxies and HTTPS probes; there is no implicit
 system-trust lookup. `--check` performs offline compilation only, without proving
 that trust material or listener resources can be prepared.
