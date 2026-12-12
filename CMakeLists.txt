@@ -1415,11 +1415,18 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
     endif()
 
     if(BUILD_SHARED_LIBS)
+        set(solaris_export_reader --nm "${CMAKE_NM}")
+        if(WIN32)
+            # lld-link has no /dump mode; dumpbin ships with every MSVC toolset.
+            get_filename_component(solaris_linker_dir "${CMAKE_LINKER}" DIRECTORY)
+            find_program(SOLARIS_DUMPBIN NAMES dumpbin HINTS "${solaris_linker_dir}" REQUIRED)
+            set(solaris_export_reader --dumpbin "${SOLARIS_DUMPBIN}")
+        endif()
         add_test(NAME sdk_exports COMMAND "${Python3_EXECUTABLE}"
             "${PROJECT_SOURCE_DIR}/scripts/verify/exports.py"
             --library "$<TARGET_FILE:solaris_core>"
             --expected "${PROJECT_BINARY_DIR}/generated/exports.txt"
-            --nm "${CMAKE_NM}" --linker "${CMAKE_LINKER}")
+            ${solaris_export_reader})
         if(UNIX)
             # A run-time loading host: headers only, no link against the SDK.
             add_executable(solaris_dlopen_sdk_tests tests/sdk/dlopen.c)

@@ -12,12 +12,12 @@ def main():
     parser.add_argument("--library", required=True)
     parser.add_argument("--expected", required=True)
     parser.add_argument("--nm", default="nm")
-    parser.add_argument("--linker", default="link")
+    parser.add_argument("--dumpbin", default="dumpbin")
     args = parser.parse_args()
     expected = set(Path(args.expected).read_text().splitlines())
     if sys.platform == "win32":
         output = subprocess.check_output(
-            [args.linker, "/dump", "/exports", args.library], text=True
+            [args.dumpbin, "/exports", args.library], text=True
         )
         actual = set(re.findall(
             r"^\s+\d+\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+(\S+)", output, re.M
