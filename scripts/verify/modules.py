@@ -50,7 +50,8 @@ def main():
         symbols = []
         for field in ("descriptor", "stream_plugin", "tls_security", "dns_transport",
                       "sniff_descriptor", "sniff_stage", "probe_submit", "engine_service", "health_control",
-                      "dns_config", "dns_runtime", "chain_config", "chain_runtime", "tun_backend", "tls_backend"):
+                      "dns_config", "dns_runtime", "chain_config", "chain_runtime", "tun_backend", "tls_backend",
+                      "tls_roots"):
             if field in module:
                 symbols.append(module[field])
         for field in ("rule_descriptors", "inbound_descriptors", "group_descriptors"):

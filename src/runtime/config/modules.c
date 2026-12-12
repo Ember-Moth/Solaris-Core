@@ -1,11 +1,10 @@
 #include "runtime/config/modules.h"
 #include "api/common/error.h"
-#include "transport/tls/tls.h"
+#include "transport/tls/roots.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
-enum { TRUST_LIMIT = 256u * 1024u };
 struct solaris_config_module_set {
     atomic_size_t references;
     solaris_config_t *image;
@@ -47,7 +46,7 @@ struct solaris_tls_context *solaris_config_module_set_trust(const solaris_config
     return set ? set->trust : NULL;
 }
 solaris_status_t solaris_config_module_set_create(solaris_budget_t *budget, solaris_config_t *image,
-                                                  const void *trust_pem, size_t trust_length,
+                                                  const void *trust_pem, size_t trust_length, uint32_t trust_flags,
                                                   solaris_config_module_set_t **out, solaris_error_t *error)
 {
     if (!out)
@@ -73,21 +72,23 @@ solaris_status_t solaris_config_module_set_create(solaris_budget_t *budget, sola
     struct solaris_tls_context *trust = NULL;
     if (needs_trust || probe_trust) {
         char message[SOLARIS_ERROR_MESSAGE_CAPACITY];
-        if (!trust_length) {
+        if (!trust_length && !(trust_flags & SOLARIS_TLS_TRUST_SYSTEM)) {
             if (!needs_trust)
                 return solaris_error_set(error, SOLARIS_EINVAL, 0, "HTTPS health probes require a host TLS trust bundle");
             (void)snprintf(message, sizeof(message), "node %.63s at %u:%u: host TLS trust bundle is required",
                            needs_trust->name, needs_trust->line, needs_trust->column);
             return solaris_error_set(error, SOLARIS_EINVAL, 0, message);
         }
-        if (trust_length > TRUST_LIMIT)
+        if (trust_length > SOLARIS_TRUST_PEM_MAX_BYTES)
             return solaris_error_set(error, SOLARIS_EMSGSIZE, 0, "host TLS trust bundle exceeds its limit");
         if (!solaris_tls_backend)
             return solaris_error_set(error, SOLARIS_ENOTSUP, 0, "TLS is disabled in this build");
-        solaris_status_t rc = solaris_tls_backend->create_context(budget, trust_pem, trust_length, &trust);
+        solaris_status_t rc = solaris_tls_backend->create_context(budget, trust_pem, trust_length, trust_flags, &trust);
         if (rc != SOLARIS_OK)
             return solaris_error_set(error, rc, 0,
-                                     rc == SOLARIS_EINVAL ? "host TLS trust bundle is invalid" : NULL);
+                                     rc == SOLARIS_EINVAL    ? "host TLS trust bundle is invalid"
+                                     : rc == SOLARIS_ENOTSUP ? "no operating-system TLS roots and no host trust bundle"
+                                                             : NULL);
     }
     solaris_config_module_set_t *set = solaris_memory_allocate(budget, sizeof(*set));
     if (!set) {

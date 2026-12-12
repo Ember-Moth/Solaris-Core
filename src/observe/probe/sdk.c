@@ -5,6 +5,7 @@
 #include "observe/probe/http_codec.h"
 #include "observe/log/service.h"
 #include "api/common/error.h"
+#include "transport/tls/roots.h"
 #include <assert.h>
 #include <string.h>
 #include <uv.h>
@@ -156,8 +157,9 @@ static void dispatch_owner(sdk_probe_t *probe)
 static void prepare_trust(uv_work_t *work)
 {
     sdk_probe_t *probe = work->data;
-    probe->setup_status = solaris_tls_backend->create_context(solaris_runtime_budget(probe->engine), probe->pem,
-                                                              probe->options.trust_length, &probe->trust);
+    probe->setup_status =
+        solaris_tls_backend->create_context(solaris_runtime_budget(probe->engine), probe->pem,
+                                            probe->options.trust_length, probe->options.trust_flags, &probe->trust);
 }
 static void prepared_trust(uv_work_t *work, int status)
 {
@@ -313,7 +315,7 @@ solaris_status_t solaris_sdk_probe_submit(solaris_engine_t *engine, const solari
     solaris_buffer_release(validation);
     if (rc != SOLARIS_OK)
         return solaris_error_set(error, rc, 0, "invalid probe URL");
-    if (target.tls && !options->trust_length)
+    if (target.tls && !options->trust_length && !solaris_tls_trust_flags(options->trust_flags))
         return solaris_error_set(error, SOLARIS_EINVAL, 0, "HTTPS probe requires explicit trust");
     if (target.tls && !solaris_tls_backend)
         return solaris_error_set(error, SOLARIS_ENOTSUP, 0, "TLS is disabled in this build");
@@ -327,6 +329,7 @@ solaris_status_t solaris_sdk_probe_submit(solaris_engine_t *engine, const solari
     }
     probe->engine = engine;
     probe->options = *options;
+    probe->options.trust_flags = solaris_tls_trust_flags(options->trust_flags); /* backend flags from here on */
     probe->destination = target.address;
     probe->tls = target.tls;
     probe->callback = callback;

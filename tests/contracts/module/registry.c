@@ -1,7 +1,7 @@
 #include <solaris/core.h>
 #include "contracts/module/module.h"
 #include "contracts/inbound/tun_stack.h"
-#include "transport/tls/tls.h"
+#include "transport/tls/roots.h"
 #include "runtime/engine/internal.h"
 #include "runtime/config/service.h"
 #include "runtime/config/control.h"
@@ -388,6 +388,11 @@ static void builtin_registration(solaris_budget_t *budget)
     CHECK((solaris_tun_backend_find(SOLARIS_TUN_STACK_SYSTEM) != NULL) == SOLARIS_HAS_TUN_SYSTEM);
     CHECK(!solaris_tun_backend_find(0));
     CHECK((solaris_tls_backend != NULL) == SOLARIS_HAS_TLS);
+    /* Exactly one form of OS trust; without the module hosts keep PEM-only trust. */
+    CHECK((solaris_tls_roots != NULL) == SOLARIS_HAS_TLS_SYSTEM_ROOTS);
+    if (solaris_tls_roots) CHECK(!solaris_tls_roots->load != !solaris_tls_roots->evaluate);
+    CHECK(solaris_tls_trust_flags(0) == (SOLARIS_HAS_TLS_SYSTEM_ROOTS ? SOLARIS_TLS_TRUST_SYSTEM : 0u));
+    CHECK(solaris_tls_trust_flags(SOLARIS_TRUST_PEM_ONLY) == 0u);
     if (solaris_tls_backend)
         CHECK(solaris_tls_backend->create_context && solaris_tls_backend->retain_context &&
               solaris_tls_backend->release_context && solaris_tls_backend->open && solaris_tls_backend->selected_alpn);

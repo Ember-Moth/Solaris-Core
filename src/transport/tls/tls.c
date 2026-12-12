@@ -1,6 +1,8 @@
 #include "transport/tls/tls.h"
 #include "transport/tls/chrome_trust_anchor_ids.h"
+#include "transport/tls/roots.h"
 #include "transport/tls/session_cache.h"
+#include "runtime/executor/uv.h"
 #include <assert.h>
 #include <limits.h>
 #include <stdatomic.h>
@@ -23,7 +25,12 @@
 #define TLS_PUMP_STEPS 32u
 enum { TLS_WRITE, TLS_SHUTDOWN, TLS_RAW };
 
-struct solaris_tls_context { atomic_size_t references; SSL_CTX *native; uint64_t id; };
+/* anchors counts the host PEM roots in native's store. system is set when the
+ * OS store evaluates chains itself (roots.h); listed OS roots are in the store. */
+struct solaris_tls_context {
+    atomic_size_t references; SSL_CTX *native; uint64_t id; size_t anchors;
+    const solaris_tls_roots_t *system;
+};
 
 static atomic_uint_fast64_t next_trust_id = 1u;
 static uv_once_t session_once = UV_ONCE_INIT;
@@ -107,7 +114,7 @@ static int configure_chrome(SSL *ssl, const solaris_tls_open_options_t *options)
         !SSL_set1_group_ids(ssl, groups, sizeof(groups) / sizeof(groups[0])) ||
         !SSL_set1_client_key_shares(ssl, groups, 2u) || !solaris_tls_set_chrome_verify_prefs(ssl, 0) ||
         SSL_set_alpn_protos(ssl, options->alpn, options->alpn_length) != 0) return 0;
-    /* This is a wire hint only; verification uses the caller's trust bundle. */
+    /* This is a wire hint only; verification uses the context's trust. */
     if (!SSL_set1_requested_trust_anchors(ssl, chrome_trust_anchor_ids, sizeof(chrome_trust_anchor_ids))) return 0;
     SSL_set_permute_extensions(ssl, 1);
     SSL_set_enable_ech_grease(ssl, 1);
@@ -123,35 +130,51 @@ static int configure_chrome(SSL *ssl, const solaris_tls_open_options_t *options)
     return 1;
 }
 
-solaris_status_t solaris_tls_context_create(solaris_budget_t *budget,
-    const void *ca_pem, size_t ca_pem_length, solaris_tls_context_t **out)
+/* Host PEM roots: at least one certificate, every one stored. */
+static solaris_status_t add_pem(X509_STORE *store, const void *pem, size_t length, size_t *count)
+{
+    BIO *input = BIO_new_mem_buf(pem, (int)length);
+    if (input == NULL) return SOLARIS_ENOMEM;
+    int valid = 1;
+    for (;;) {
+        X509 *cert = PEM_read_bio_X509(input, NULL, NULL, NULL);
+        if (cert == NULL) break;
+        if (!X509_STORE_add_cert(store, cert)) valid = 0;
+        X509_free(cert);
+        (*count)++;
+    }
+    BIO_free(input);
+    ERR_clear_error();
+    return *count && valid ? SOLARIS_OK : SOLARIS_EINVAL;
+}
+
+solaris_status_t solaris_tls_context_create_ex(solaris_budget_t *budget,
+    const void *ca_pem, size_t ca_pem_length, uint32_t flags, solaris_tls_context_t **out)
 {
     if (out == NULL) return SOLARIS_EINVAL;
     *out = NULL;
-    if (budget == NULL || ca_pem == NULL || ca_pem_length == 0u || ca_pem_length > TLS_CERT_BYTES)
-        return SOLARIS_EINVAL;
+    if (budget == NULL || (flags & ~(uint32_t)SOLARIS_TLS_TRUST_SYSTEM) || (ca_pem == NULL && ca_pem_length) ||
+        ca_pem_length > SOLARIS_TRUST_PEM_MAX_BYTES) return SOLARIS_EINVAL;
+    const solaris_tls_roots_t *roots = (flags & SOLARIS_TLS_TRUST_SYSTEM) ? solaris_tls_roots : NULL;
+    if ((flags & SOLARIS_TLS_TRUST_SYSTEM) && roots == NULL) return SOLARIS_ENOTSUP;
+    if (roots == NULL && ca_pem_length == 0u) return SOLARIS_EINVAL;
     solaris_tls_context_t *context = solaris_memory_allocate(budget, sizeof(*context));
     if (context == NULL) return SOLARIS_ENOMEM;
+    memset(context, 0, sizeof(*context));
     atomic_init(&context->references, 1u);
     context->native = client_context();
     if (context->native == NULL) { solaris_memory_free(context); return SOLARIS_ENOMEM; }
     if (!SSL_CTX_set_min_proto_version(context->native, TLS1_2_VERSION)) {
         solaris_tls_context_release(context); return SOLARIS_EIO;
     }
-    BIO *input = BIO_new_mem_buf(ca_pem, (int)ca_pem_length);
-    if (input == NULL) { solaris_tls_context_release(context); return SOLARIS_ENOMEM; }
-    size_t count = 0u;
-    int valid = 1;
-    for (;;) {
-        X509 *cert = PEM_read_bio_X509(input, NULL, NULL, NULL);
-        if (cert == NULL) break;
-        if (!X509_STORE_add_cert(SSL_CTX_get_cert_store(context->native), cert)) valid = 0;
-        X509_free(cert);
-        count++;
-    }
-    BIO_free(input);
-    ERR_clear_error();
-    if (count == 0u || !valid) { solaris_tls_context_release(context); return SOLARIS_EINVAL; }
+    X509_STORE *store = SSL_CTX_get_cert_store(context->native);
+    solaris_status_t rc = ca_pem_length ? add_pem(store, ca_pem, ca_pem_length, &context->anchors) : SOLARIS_OK;
+    if (rc == SOLARIS_OK && roots != NULL && roots->load != NULL) {
+        int added = roots->load(store);
+        ERR_clear_error();
+        rc = added < 0 ? SOLARIS_ENOMEM : !added && !context->anchors ? SOLARIS_ENOTSUP : SOLARIS_OK;
+    } else if (roots != NULL) context->system = roots;
+    if (rc != SOLARIS_OK) { solaris_tls_context_release(context); return rc; }
     context->id = trust_id();
     uv_once(&session_once, init_session_index);
     if (context->id && session_index >= 0) {
@@ -163,6 +186,10 @@ solaris_status_t solaris_tls_context_create(solaris_budget_t *budget,
     *out = context;
     return SOLARIS_OK;
 }
+
+solaris_status_t solaris_tls_context_create(solaris_budget_t *budget,
+    const void *ca_pem, size_t ca_pem_length, solaris_tls_context_t **out)
+{ return solaris_tls_context_create_ex(budget, ca_pem, ca_pem_length, 0u, out); }
 
 void solaris_tls_context_retain(solaris_tls_context_t *context)
 { (void)atomic_fetch_add_explicit(&context->references, 1u, memory_order_relaxed); }
@@ -192,6 +219,20 @@ typedef struct tls_resumption {
     uint64_t generation;
 } tls_resumption_t;
 
+/* With an evaluating OS store (roots.h), the handshake waits in
+ * SSL_ERROR_WANT_CERTIFICATE_VERIFY while the owner loop's thread pool checks
+ * the chain. The job holds a scope reference, so the stream outlives it. */
+typedef struct tls_verify {
+    uv_work_t work;
+    struct tls_stream *tls;
+    solaris_status_t (*evaluate)(CRYPTO_BUFFER *const *chain, size_t count, const char *identity);
+    CRYPTO_BUFFER **chain;
+    size_t count;
+    solaris_status_t status;
+    int pending, done;
+    char identity[254];
+} tls_verify_t;
+
 typedef struct tls_stream {
     solaris_stream_t stream, *wire;
     solaris_scope_t scope;
@@ -201,6 +242,7 @@ typedef struct tls_stream {
     uint64_t open_deadline_ns;
     solaris_tls_context_t *trust;
     tls_resumption_t *resumption;
+    tls_verify_t *verify;
     solaris_tls_handshake_only_t handshake_only;
     const solaris_tls_auth_t *auth;
     void *auth_state;
@@ -258,6 +300,7 @@ static void cancel(void *context)
     if (!tls->close_requested) { tls->close_requested = 1; tls->close_status = SOLARIS_ECANCELLED; }
     if (tls->wire != NULL) (void)solaris_stream_close(tls->wire);
     if (tls->deadline != NULL) solaris_deadline_cancel(tls->deadline);
+    if (tls->verify != NULL && tls->verify->pending) (void)uv_cancel((uv_req_t *)&tls->verify->work);
     if (tls->accepted) schedule(tls);
 }
 
@@ -268,6 +311,7 @@ static void destroyed(void *context)
     if (tls->accepted) tls->callbacks.on_close(tls->context, &tls->stream, tls->close_status);
     SSL_free(tls->ssl); BIO_free(tls->bio);
     solaris_memory_free(tls->resumption);
+    solaris_memory_free(tls->verify);
     if (tls->handshake_only.release) tls->handshake_only.release(tls->handshake_only.context);
     if (tls->auth) tls->auth->destroy(tls->auth_state);
     solaris_tls_context_release(tls->trust);
@@ -301,7 +345,7 @@ static int new_session(SSL *ssl, SSL_SESSION *session)
     tls_stream_t *tls = SSL_get_ex_data(ssl, session_index);
     /* TLS 1.2 can call back inside SSL_do_handshake, before on_open. Both
      * versions must obey the same identity and ALPN checks as the stream. */
-    if (tls && !tls->scope.cancelled && SSL_get_verify_result(ssl) == X509_V_OK &&
+    if (tls && tls->resumption && !tls->scope.cancelled && SSL_get_verify_result(ssl) == X509_V_OK &&
         select_alpn(tls) == SOLARIS_OK) {
         tls_resumption_t *r = tls->resumption;
         solaris_tls_cache_insert(r->cache, r->generation, &r->key, &r->physical_peer, session);
@@ -330,6 +374,65 @@ static enum ssl_verify_result_t verify_session(SSL *ssl, uint8_t *alert)
     return valid ? ssl_verify_ok : ssl_verify_invalid;
 }
 
+static void release_chain(tls_verify_t *verify)
+{
+    for (size_t i = 0u; i < verify->count; ++i) CRYPTO_BUFFER_free(verify->chain[i]);
+    solaris_memory_free(verify->chain);
+    verify->chain = NULL; verify->count = 0u;
+}
+static void evaluate_chain(uv_work_t *work)
+{
+    tls_verify_t *verify = work->data;
+    verify->status = verify->evaluate(verify->chain, verify->count, verify->identity);
+}
+static void evaluated(uv_work_t *work, int status)
+{
+    tls_verify_t *verify = work->data;
+    tls_stream_t *tls = verify->tls;
+    release_chain(verify);
+    verify->pending = 0; verify->done = 1;
+    if (status == UV_ECANCELED) verify->status = SOLARIS_ECANCELLED;
+    if (!tls->scope.cancelled) {
+        if (verify->status == SOLARIS_OK || verify->status == SOLARIS_EACCESS) schedule(tls);
+        else fail(tls, verify->status);
+    }
+    solaris_scope_release(&tls->scope);
+}
+
+/* Fresh and resumed handshakes alike. Host PEM roots join the OS store: a
+ * chain they anchor passes here on the owner, any other goes to the OS. */
+static enum ssl_verify_result_t verify_system(SSL *ssl, uint8_t *alert)
+{
+    tls_stream_t *tls = SSL_get_ex_data(ssl, session_index);
+    tls_verify_t *verify = tls->verify;
+    if (verify->pending) return ssl_verify_retry;
+    if (verify->done) {
+        verify->done = 0;
+        if (verify->status == SOLARIS_OK) return ssl_verify_ok;
+        *alert = SSL_AD_BAD_CERTIFICATE;
+        return ssl_verify_invalid;
+    }
+    if (tls->trust->anchors && verify_session(ssl, alert) == ssl_verify_ok) return ssl_verify_ok;
+    ERR_clear_error();
+    *alert = SSL_AD_INTERNAL_ERROR;
+    const STACK_OF(CRYPTO_BUFFER) *chain = SSL_get0_peer_certificates(ssl);
+    size_t count = chain ? sk_CRYPTO_BUFFER_num(chain) : 0u;
+    if (count == 0u) { *alert = SSL_AD_BAD_CERTIFICATE; return ssl_verify_invalid; }
+    verify->chain = solaris_memory_allocate(solaris_executor_budget(tls->scope.owner), count * sizeof(*verify->chain));
+    if (verify->chain == NULL) return ssl_verify_invalid;
+    for (; verify->count < count; ++verify->count) {
+        verify->chain[verify->count] = sk_CRYPTO_BUFFER_value(chain, verify->count);
+        CRYPTO_BUFFER_up_ref(verify->chain[verify->count]);
+    }
+    verify->work.data = verify;
+    if (uv_queue_work(solaris_executor_loop(tls->scope.owner), &verify->work, evaluate_chain, evaluated) != 0) {
+        release_chain(verify); return ssl_verify_invalid;
+    }
+    verify->pending = 1;
+    solaris_scope_retain(&tls->scope);
+    return ssl_verify_retry;
+}
+
 static void offer_session(tls_stream_t *tls, solaris_stream_t *wire)
 {
     tls_resumption_t *r = tls->resumption;
@@ -338,7 +441,7 @@ static void offer_session(tls_stream_t *tls, solaris_stream_t *wire)
         r->physical_peer.family = 0u;
     SSL_SESSION *session = solaris_tls_cache_lookup(r->cache, r->generation, &r->key, &r->physical_peer,
         SSL_get_SSL_CTX(tls->ssl));
-    if (session && SSL_set_session(tls->ssl, session))
+    if (session && SSL_set_session(tls->ssl, session) && tls->verify == NULL)
         SSL_set_custom_verify(tls->ssl, SSL_VERIFY_PEER, verify_session);
     SSL_SESSION_free(session);
 }
@@ -562,7 +665,8 @@ static int ssl_result(tls_stream_t *tls, int result, tls_write_t *request)
     if (error == SSL_ERROR_WANT_READ) {
         int changed = !tls->want_input; tls->want_input = 1; return changed;
     }
-    if (error == SSL_ERROR_WANT_WRITE) return 0;
+    /* flush_wire drains the BIO pair; an evaluated chain reschedules the pump. */
+    if (error == SSL_ERROR_WANT_WRITE || error == SSL_ERROR_WANT_CERTIFICATE_VERIFY) return 0;
     if (error == SSL_ERROR_ZERO_RETURN && tls->handshake_done) {
         if (!tls->stats.read_eof) {
             tls->stats.read_eof = 1u;
@@ -878,6 +982,15 @@ solaris_status_t solaris_tls_open_ex(solaris_executor_t *owner,
         SSL_set1_host(tls->ssl, identity) && SSL_set_tlsext_host_name(tls->ssl, identity) :
         X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(tls->ssl), identity);
     if (!valid) { destroyed(tls); return SOLARIS_EINVAL; }
+    if (trust && trust->system) {
+        tls->verify = solaris_memory_allocate(solaris_executor_budget(owner), sizeof(*tls->verify));
+        if (tls->verify == NULL) { destroyed(tls); return SOLARIS_ENOMEM; }
+        memset(tls->verify, 0, sizeof(*tls->verify));
+        tls->verify->tls = tls; tls->verify->evaluate = trust->system->evaluate;
+        memcpy(tls->verify->identity, identity, strlen(identity) + 1u);
+        if (session_index < 0 || !SSL_set_ex_data(tls->ssl, session_index, tls)) { destroyed(tls); return SOLARIS_ENOMEM; }
+        SSL_set_custom_verify(tls->ssl, SSL_VERIFY_PEER, verify_system);
+    }
     if (extra.handshake_only) {
         tls->handshake_only = *extra.handshake_only;
         tls->handshake_only.retain(tls->handshake_only.context);
@@ -970,7 +1083,7 @@ solaris_status_t solaris_tls_selected_alpn(solaris_stream_t *stream, void *out, 
     return SOLARIS_OK;
 }
 
-const solaris_tls_backend_t solaris_builtin_tls_backend = {.create_context = solaris_tls_context_create,
+const solaris_tls_backend_t solaris_builtin_tls_backend = {.create_context = solaris_tls_context_create_ex,
     .retain_context = solaris_tls_context_retain, .release_context = solaris_tls_context_release,
     .open = solaris_tls_open_ex, .selected_alpn = solaris_tls_selected_alpn,
     .create_cache = solaris_tls_cache_create, .invalidate_cache = solaris_tls_cache_invalidate,

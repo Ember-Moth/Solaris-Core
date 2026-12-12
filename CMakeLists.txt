@@ -56,7 +56,7 @@ target_include_directories(solaris_core
     PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE src "${PROJECT_BINARY_DIR}/generated")
 target_compile_definitions(solaris_core PRIVATE SOLARIS_BUILDING_CORE)
-target_link_libraries(solaris_core PRIVATE ${SOLARIS_PRIVATE_LIBRARIES})
+target_link_libraries(solaris_core PRIVATE ${SOLARIS_PRIVATE_LIBRARIES} ${SOLARIS_SYSTEM_LIBRARIES})
 set_target_properties(solaris_core PROPERTIES
     OUTPUT_NAME solaris EXPORT_NAME core
     C_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON
@@ -125,7 +125,7 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
     add_library(solaris_test_core STATIC ${SOLARIS_SOURCES})
     solaris_configure_target(solaris_test_core)
     target_include_directories(solaris_test_core PUBLIC include PRIVATE src "${PROJECT_BINARY_DIR}/generated")
-    target_link_libraries(solaris_test_core PUBLIC ${SOLARIS_PRIVATE_LIBRARIES})
+    target_link_libraries(solaris_test_core PUBLIC ${SOLARIS_PRIVATE_LIBRARIES} ${SOLARIS_SYSTEM_LIBRARIES})
     add_executable(solaris_lifecycle_tests tests/contracts/runtime/lifecycle.c)
     solaris_configure_target(solaris_lifecycle_tests)
     target_include_directories(solaris_lifecycle_tests PRIVATE src)
@@ -902,6 +902,15 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         add_test(NAME tls_contract COMMAND "${Python3_EXECUTABLE}"
             "${PROJECT_SOURCE_DIR}/tests/support/transport/tls_peers.py" "$<TARGET_FILE:solaris_tls_tests>")
         set_tests_properties(tls_contract PROPERTIES TIMEOUT 30)
+        # The OS trust store next to host PEM; also runs with the module pruned.
+        add_executable(solaris_tls_system_roots_tests tests/contracts/transport/tls_system_roots.c)
+        solaris_configure_target(solaris_tls_system_roots_tests)
+        target_include_directories(solaris_tls_system_roots_tests PRIVATE src tests "${PROJECT_BINARY_DIR}/generated")
+        target_link_libraries(solaris_tls_system_roots_tests PRIVATE solaris_test_core)
+        add_test(NAME tls_system_roots_contract COMMAND "${Python3_EXECUTABLE}"
+            "${PROJECT_SOURCE_DIR}/tests/support/transport/tls_system_roots.py"
+            "$<TARGET_FILE:solaris_tls_system_roots_tests>")
+        set_tests_properties(tls_system_roots_contract PROPERTIES TIMEOUT 90)
         add_executable(solaris_tls_client_hello_tests tests/contracts/transport/tls_client_hello.c)
         solaris_configure_target(solaris_tls_client_hello_tests)
         target_include_directories(solaris_tls_client_hello_tests PRIVATE src tests)
@@ -1486,7 +1495,7 @@ if(SOLARIS_BUILD_FUZZERS)
         list(REMOVE_ITEM solaris_fuzz_libraries solaris_llhttp)
         list(APPEND solaris_fuzz_libraries solaris_fuzz_llhttp)
     endif()
-    target_link_libraries(solaris_fuzz_core PUBLIC ${solaris_fuzz_libraries})
+    target_link_libraries(solaris_fuzz_core PUBLIC ${solaris_fuzz_libraries} ${SOLARIS_SYSTEM_LIBRARIES})
     add_executable(solaris_parser_fuzz tests/fuzz/parsers.c)
     solaris_configure_target(solaris_parser_fuzz)
     target_include_directories(solaris_parser_fuzz PRIVATE src "${PROJECT_BINARY_DIR}/generated")

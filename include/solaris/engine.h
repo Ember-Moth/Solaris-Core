@@ -66,6 +66,14 @@ enum {
 #define SOLARIS_DEFAULT_IO_RESOURCE_LIMIT 1024u
 #define SOLARIS_DEFAULT_BUFFER_LIMIT_BYTES UINT64_C(16777216)
 
+/* Host TLS trust (prepare and probe options). The PEM is copied, at most
+ * SOLARIS_TRUST_PEM_MAX_BYTES. When the build has the tls_system_roots module
+ * its certificates are added to the operating system's trust store; with
+ * SOLARIS_TRUST_PEM_ONLY in trust_flags they are the only anchors. Without the
+ * module the PEM is always the only trust. */
+#define SOLARIS_TRUST_PEM_MAX_BYTES (4u * 1024u * 1024u)
+enum { SOLARIS_TRUST_PEM_ONLY = 1 };
+
 typedef struct solaris_engine_options {
     /* Zero uses one worker. Valid explicit range: 1..SOLARIS_MAX_IO_WORKERS. */
     uint32_t io_workers;

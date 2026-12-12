@@ -225,9 +225,11 @@ typedef struct solaris_fakeip_checkpoint_input {
 enum { SOLARIS_FAKEIP_HOST_DIRTY_RECORDED = 1, SOLARIS_FAKEIP_HOST_FRESH_POOL = 2 };
 
 typedef struct solaris_config_prepare_options {
-    /* Copied before acceptance, at most 256 KiB. No implicit system trust. */
+    /* Copied before acceptance; see SOLARIS_TRUST_PEM_MAX_BYTES (engine.h)
+     * for the limit, the operating system's store and trust_flags. */
     const void *trust_pem;
     size_t trust_length;
+    uint32_t trust_flags;
     const solaris_config_bind_override_t *bindings;
     size_t binding_count;
     const solaris_config_packet_source_t *packet_sources;

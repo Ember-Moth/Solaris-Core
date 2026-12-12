@@ -84,7 +84,7 @@ static void *read_trust(const char *path, size_t *length_out)
     if (file && !fseek(file, 0, SEEK_END))
         length = ftell(file);
     void *data = NULL;
-    if (file && length > 0 && length <= 262144 && !fseek(file, 0, SEEK_SET)) {
+    if (file && length > 0 && length <= (long)SOLARIS_TRUST_PEM_MAX_BYTES && !fseek(file, 0, SEEK_SET)) {
         data = malloc((size_t)length);
         if (data && fread(data, 1, (size_t)length, file) != (size_t)length) {
             free(data);

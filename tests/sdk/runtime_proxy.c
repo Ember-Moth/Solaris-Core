@@ -251,6 +251,9 @@ int main(void)
                 }
                 prepare_options.trust_pem = borrowed_trust;
                 prepare_options.trust_length = trust_length;
+                /* Peers use ephemeral CAs: keep the OS store out, so a missing
+                 * PEM still fails at prepare on every build. */
+                prepare_options.trust_flags = SOLARIS_TRUST_PEM_ONLY;
                 prepare_options.bindings = payload[1] ? bindings : NULL;
                 prepare_options.binding_count = payload[1] ? snapshot.listener_count : 0;
                 status = solaris_engine_prepare_config(engine, image, &prepare_options, prepared, &completion,
@@ -526,6 +529,7 @@ int main(void)
             }
             p.trust_pem = copy;
             p.trust_length = trust_length;
+            p.trust_flags = SOLARIS_TRUST_PEM_ONLY;
             status = solaris_engine_probe(engine, &p, probed, &probe, &probe_id, NULL);
             if (copy)
             {

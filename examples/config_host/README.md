@@ -22,9 +22,10 @@ it, the sample uses ports 7890 and 7891. Remove a `[Listener]` entry to disable 
 configuration port zero is rejected. `status` reads the active configuration from
 one control snapshot: each listener reports the module name in `type`, its `state`
 (1 active, 2 failed) and the failure `error`; `events` counts the runtime events
-(listener failures, health-driven selection changes) the core has delivered. `--workers N` selects 1–32 I/O workers. `--trust CA.pem` supplies
-explicit trust for configured TLS proxies and HTTPS probes; there is no implicit
-system-trust lookup. `--check` performs offline compilation only, without proving
+(listener failures, health-driven selection changes) the core has delivered. `--workers N` selects 1–32 I/O workers. `--trust CA.pem` (at most 4 MiB)
+adds CAs for configured TLS proxies and HTTPS probes to the operating system's trust
+store, which is trusted by default when the library has the `tls_system_roots`
+module; without that module the PEM is the only trust. `--check` performs offline compilation only, without proving
 that trust material or listener resources can be prepared.
 
 Commands are read from standard input; paths and names can be quoted. Each command

@@ -160,7 +160,7 @@ def run(args, root, cleanup):
         udp.check()
 
     try:
-        runtime.prepare(0, node(modern, ports[modern]), ephemeral=True, expected=-1)  # no host trust
+        runtime.prepare(0, node(modern, ports[modern]), ephemeral=True, expected=-1)  # no host PEM (PEM-only host)
         runtime.command('Y', cert.read_bytes())
         for method, server in ports.items():
             socks = activate(node(method, server))
