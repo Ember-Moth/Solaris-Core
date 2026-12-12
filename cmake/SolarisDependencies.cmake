@@ -169,6 +169,10 @@ if("boringssl" IN_LIST SOLARIS_DEPENDENCIES)
         set(BUILD_TESTING OFF)
         set(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT FALSE)
         set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+        # iOS makes every executable an app bundle, and BoringSSL's install
+        # rule for its unused bssl tool has no BUNDLE destination, so configure
+        # fails. Keep its executables plain, for BoringSSL only (this scope).
+        set(CMAKE_MACOSX_BUNDLE OFF)
         set(BORINGSSL_PREFIX solaris_bssl)
         # The Visual Studio generator cannot build BoringSSL's NASM sources,
         # so it keeps the portable backend. clang-cl with Ninja and NASM (the
