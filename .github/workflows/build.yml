@@ -124,6 +124,17 @@ jobs:
             block: "ON"
             protocols: "ON"
             http2: "OFF"
+          # Without WS, then without HTTP Upgrade and gRPC: the shared HTTP/1.1
+          # upgrade handshake stays for the remaining network either way.
+          - direct: "ON"
+            block: "ON"
+            protocols: "ON"
+            ws: "OFF"
+          - direct: "ON"
+            block: "ON"
+            protocols: "ON"
+            httpupgrade: "OFF"
+            grpc: "OFF"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
@@ -151,6 +162,8 @@ jobs:
           -DSOLARIS_ENABLE_PROXY_TRANSPORT=${{ matrix.shadowsocks || matrix.protocols || 'OFF' }}
           -DSOLARIS_ENABLE_TLS=${{ matrix.protocols || 'OFF' }}
           -DSOLARIS_ENABLE_XHTTP=${{ matrix.xhttp || 'ON' }} -DSOLARIS_ENABLE_HTTP2=${{ matrix.http2 || 'ON' }}
+          -DSOLARIS_ENABLE_WS=${{ matrix.ws || 'ON' }} -DSOLARIS_ENABLE_HTTPUPGRADE=${{ matrix.httpupgrade || 'ON' }}
+          -DSOLARIS_ENABLE_GRPC=${{ matrix.grpc || 'ON' }}
       - name: Build
         run: cmake --build build --parallel
       - name: Verify registry, symbols, and installed consumer

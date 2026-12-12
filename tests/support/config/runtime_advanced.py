@@ -348,7 +348,7 @@ def test(args):
             chacha['password'] = ':'.join([base64.b64encode(bytes([85]) * 32).decode()] * 2); bad_cases.append((chacha, -1))
             legacy = dict(shadowsocks[1][1]); legacy.update({'udp-over-tcp': True, 'udp-over-tcp-version': 1}); bad_cases.append((legacy, -3))
             vision_bad = dict(vless[0][1]); vision_bad.update({'encryption': 'none', 'flow': 'xtls-rprx-vision'}); bad_cases.append((vision_bad, -1))
-            ws_bad = dict(vless[0][1]); ws_bad['network'] = 'ws'; bad_cases.append((ws_bad, -3))
+            kcp_bad = dict(vless[0][1]); kcp_bad['network'] = 'kcp'; bad_cases.append((kcp_bad, -3))
             for node, expected in bad_cases:
                 runtime.prepare(0, config(18080, 18081, route='proxy') + proxy_config(node), ephemeral=True, expected=expected)
                 assert runtime.command('Q')['revision'] == 0

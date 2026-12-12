@@ -495,6 +495,44 @@
       ]
     },
     {
+      "name": "http1_upgrade",
+      "prune_without": true,
+      "sources": ["src/transport/upgrade/client.c"],
+      "dependencies": ["boringssl"],
+      "requires": ["io", "runtime", "stream_filter", "proxy_transport"]
+    },
+    {
+      "name": "ws",
+      "option": "SOLARIS_ENABLE_WS",
+      "prune_without": ["tls", "proxy_transport"],
+      "proxy_network": "solaris_proxy_network_ws",
+      "sources": ["src/transport/upgrade/ws.c"],
+      "dependencies": [],
+      "requires": ["registry", "proxy_transport", "http1_upgrade"]
+    },
+    {
+      "name": "httpupgrade",
+      "option": "SOLARIS_ENABLE_HTTPUPGRADE",
+      "prune_without": ["tls", "proxy_transport"],
+      "proxy_network": "solaris_proxy_network_httpupgrade",
+      "sources": ["src/transport/upgrade/httpupgrade.c"],
+      "dependencies": [],
+      "requires": ["registry", "proxy_transport", "http1_upgrade"]
+    },
+    {
+      "name": "grpc",
+      "option": "SOLARIS_ENABLE_GRPC",
+      "prune_without": ["tls", "proxy_transport", "http2"],
+      "proxy_network": "solaris_proxy_network_grpc",
+      "sources": [
+        "src/transport/grpc/config.c",
+        "src/transport/grpc/codec.c",
+        "src/transport/grpc/pool.c"
+      ],
+      "dependencies": [],
+      "requires": ["registry", "tls", "proxy_transport", "http2", "stream_filter"]
+    },
+    {
       "name": "naive",
       "option": "SOLARIS_ENABLE_NAIVE",
       "prune_without": ["tls", "proxy_transport", "http2"],

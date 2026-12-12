@@ -144,7 +144,7 @@ static void basics(void) {
     invalid(DIRECT "[Proxy Group]\na = select, DIRECT, DIRECT\n", SOLARIS_EINVAL);
     invalid(DIRECT "[Proxy Group]\na = select\n", SOLARIS_EINVAL);
     invalid(DIRECT "[Proxy Group]\na = url-test, DIRECT\n", SOLARIS_HAS_GROUP_URL_TEST ? SOLARIS_EINVAL : SOLARIS_ENOTSUP);
-    invalid(DIRECT "[Proxy]\na = socks5, x, 1, network=ws\n", SOLARIS_ENOTSUP);
+    invalid(DIRECT "[Proxy]\na = socks5, x, 1, network=kcp\n", SOLARIS_ENOTSUP);
     invalid(DIRECT "[Proxy]\na = socks5, x, 1, password=SECRET-CREDENTIAL\n", SOLARIS_EINVAL);
     invalid(DIRECT "[Proxy]\na = socks5, x, 1, ca-pem=SECRET-CREDENTIAL\n", SOLARIS_ENOTSUP);
 }
@@ -203,7 +203,7 @@ static void protocols(void) {
     expect_node_error("p = block", "block", "Proxy[0]", SOLARIS_ENOTSUP);
     expect_node_error("p = socks5, x", NULL, "Proxy[0]", SOLARIS_EINVAL);
     expect_node_error("p = reject, 127.0.0.1, 80", "127", "Proxy[0]", SOLARIS_EINVAL);
-    expect_node_error("p = socks5, x, 1, network=ws", "ws", "Proxy[0].network", SOLARIS_ENOTSUP);
+    expect_node_error("p = socks5, x, 1, network=kcp", "kcp", "Proxy[0].network", SOLARIS_ENOTSUP);
     expect_node_error("p = direct, network=tcp", "tcp", "Proxy[0].network", SOLARIS_ENOTSUP);
     /* A registered network stays for the outbound, which may not accept it. */
     expect_node_error("p = socks5, x, 1, network=xhttp", SOLARIS_HAS_XHTTP ? "network" : "xhttp",

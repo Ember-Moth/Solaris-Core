@@ -73,7 +73,7 @@ def main():
                  ('Proxy[0].username', 5, 3, -1)])
     diagnostics('address-required', 'p=socks5,x', [('Proxy[0]', 5, 3, -1)])
     diagnostics('address-forbidden', 'p=direct,127.0.0.1,80', [('Proxy[0]', 5, 10, -1)])
-    diagnostics('carrier', 'p=socks5,x,1,network=ws', [('Proxy[0].network', 5, 22, -3)])
+    diagnostics('carrier', 'p=socks5,x,1,network=kcp', [('Proxy[0].network', 5, 22, -3)])
     if caps['vless']:
         diagnostics('vision-needs-tls', 'p=vless,x,1,uuid=00000000000000000000000000000001,flow=xtls-rprx-vision',
                     [('Proxy[0].flow', 5, 56, -1)])
