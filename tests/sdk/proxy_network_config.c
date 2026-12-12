@@ -37,10 +37,11 @@ static void line(char *out, size_t size, const char *protocol, const char *netwo
 
 int main(int argc, char **argv)
 {
-    int ws = 0, httpupgrade = 0, grpc = 0, reality = 0;
+    int ws = 0, httpupgrade = 0, grpc = 0, reality = 0, naive = 0, anytls = 0;
     for (int i = 1; i < argc; ++i) {
         ws |= !strcmp(argv[i], "ws"); httpupgrade |= !strcmp(argv[i], "httpupgrade");
         grpc |= !strcmp(argv[i], "grpc"); reality |= !strcmp(argv[i], "reality");
+        naive |= !strcmp(argv[i], "naive"); anytls |= !strcmp(argv[i], "anytls");
     }
     static const char *const networks[] = {"ws", "httpupgrade", "grpc"};
     const int enabled[] = {ws, httpupgrade, grpc};
@@ -51,10 +52,15 @@ int main(int argc, char **argv)
         const char *at = enabled[i] ? NULL : "Proxy[0].network";
         line(text, sizeof(text), "vless", networks[i], ""); check(text, selected, at);
         line(text, sizeof(text), "trojan", networks[i], ""); check(text, selected, at);
-        snprintf(text, sizeof(text), HEAD "edge = naive, proxy.example.com, 443, network=%s\n", networks[i]);
-        check(text, SOLARIS_ENOTSUP, "Proxy[0].network");
-        snprintf(text, sizeof(text), HEAD "edge = anytls, proxy.example.com, 443, password=x, network=%s\n", networks[i]);
-        check(text, SOLARIS_ENOTSUP, "Proxy[0].network");
+        /* Outbounds without a network field reject it; skip ones pruned from this build. */
+        if (naive) {
+            snprintf(text, sizeof(text), HEAD "edge = naive, proxy.example.com, 443, network=%s\n", networks[i]);
+            check(text, SOLARIS_ENOTSUP, "Proxy[0].network");
+        }
+        if (anytls) {
+            snprintf(text, sizeof(text), HEAD "edge = anytls, proxy.example.com, 443, password=x, network=%s\n", networks[i]);
+            check(text, SOLARIS_ENOTSUP, "Proxy[0].network");
+        }
         if (!enabled[i]) continue;
         /* Vision still needs TLS or VLESS encryption below the network. */
         snprintf(text, sizeof(text), HEAD "edge = vless, 192.0.2.1, 80, " UUID ", network=%s, flow=xtls-rprx-vision\n", networks[i]);

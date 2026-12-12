@@ -188,7 +188,7 @@ static err_t emit_packet(struct netif *netif, struct pbuf *p)
     if (solaris_buffer_allocate(solaris_executor_budget(stack->options.owner), p->tot_len, &buffer) != SOLARIS_OK) return ERR_MEM;
     uint8_t *bytes = solaris_buffer_mutable_data(buffer);
     u16_t length = pbuf_copy_partial(p, bytes, p->tot_len, 0u);
-    solaris_ip_packet_t parsed;
+    solaris_ip_packet_t parsed = {0};
     solaris_status_t rc = length == p->tot_len ? solaris_ip_parse(bytes, length, 0, &parsed) : SOLARIS_EINVAL;
     if (rc == SOLARIS_OK && parsed.protocol == SOLARIS_IP_TCP) {
         lwip_flow_t *flow = stack->flows;
