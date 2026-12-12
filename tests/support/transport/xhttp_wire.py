@@ -168,9 +168,11 @@ def test(args):
             conn.settimeout(10)
             assert_echo(conn, PAYLOAD)
         shaped = log.requests('ok')[before:]
-        assert [r['method'] for r in shaped] == ['GET', 'POST'], shaped
-        assert shaped[0]['session'] == shaped[1]['session'] and shaped[1]['seq'] == -1, shaped
-        assert shaped[1]['content_type'] == 'application/grpc' and shaped[1]['content_length'] == -1, shaped
+        # The peer runs each HTTP/2 stream in its own goroutine, so log order is not request order.
+        assert sorted(r['method'] for r in shaped) == ['GET', 'POST'], shaped
+        get, post = sorted(shaped, key=lambda r: r['method'])
+        assert get['session'] == post['session'] and post['seq'] == -1, shaped
+        assert post['content_type'] == 'application/grpc' and post['content_length'] == -1, shaped
         # stream-one: one sessionless POST; noGRPCHeader drops the type.
         for grpc in (True, False):
             node = dict(base, **{'xhttp-path': '/ok', 'xhttp-mode': 'stream-one'})
