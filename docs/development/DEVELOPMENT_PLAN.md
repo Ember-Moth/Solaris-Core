@@ -1196,6 +1196,11 @@ M5-01 Trojan 本机验收（macOS arm64、AppleClang 21）：Debug 共享、Debu
 
 M5-04 Naive 本机验收（macOS arm64、AppleClang 21）：Debug 共享、Debug 静态、ASan/UBSan 和 Release 均通过 147 项测试。经 `.conf` → SDK 对接未修改的固定 sing-box，覆盖同载体并发 TCP、双向 UoT v2 与错误凭据；受控对端验证每条 CONNECT 都可提前发 DATA，以及 ALPN、截断帧和载体故障。尚无 Windows/MSVC、Linux 原生运行或真实 NaiveProxy/Caddy 的证据。
 
+系统信任库（2026-12-12）：新增可裁剪模块 `tls_system_roots`（`SOLARIS_ENABLE_TLS_SYSTEM_ROOTS`），以单符号能力 `tls_roots` 登记，接入唯一的信任对象创建点。
+普通 TLS、HTTPS 健康检查/单次测速与加密 DNS 默认信任系统根证书，宿主 PEM 追加其上；prepare/probe 选项新增 `trust_flags`，`SOLARIS_TRUST_PEM_ONLY` 只用 PEM。PEM 上限统一为 `SOLARIS_TRUST_PEM_MAX_BYTES`（4 MiB）。公开头文件随之变化，ABI 版本仍为 1，指纹已重录，导出不变。
+Apple 经 Security.framework 在 owner 事件循环的线程池逐链评估（握手停在 `SSL_ERROR_WANT_CERTIFICATE_VERIFY`）；Windows 枚举 CryptoAPI `ROOT` 中可用于服务器认证的证书，Android 读 Conscrypt APEX 或系统目录，Linux 读捆绑文件/目录与 `SSL_CERT_FILE`/`SSL_CERT_DIR`，均每进程读取一次并加入 BoringSSL 证书库。ClientHello 不变。
+验证：本机只做静态检查（Apple 与强制 POSIX/Android 分支在模块开/关两种生成头下的 clang 语法检查、ABI 指纹脚本）；`tls_system_roots_contract`、新增的裁剪组合及其余契约待 CI，Windows 分支未经编译器检查。
+
 M6-02 代理链（2026-12-12）：新增可裁剪模块 `proxy_chain`（`SOLARIS_ENABLE_PROXY_CHAIN`），由 `chain_config` 与 `chain_runtime` 两个单符号能力登记。
 载体契约增加数据报工厂（`solaris_datagram_factory_t`）与 `solaris_outbound_stream_carrier/datagram_carrier`，SS 原生 UDP、SOCKS5 UDP 经它们发送，DNS 上游出口改用同一对函数。
 离线编译解析 `underlying-proxy`、拒绝节点/组混合引用环、校验各跳能力并生成“每条路径一个实例”的布局；worker 按布局创建实例并对承载实例持模块租约；取 plan 时用路由的控制视图选择下层组。

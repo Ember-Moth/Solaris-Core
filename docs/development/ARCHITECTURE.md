@@ -123,10 +123,10 @@ worker 按布局逐 slot 创建实例：依赖 slot 在创建时对承载 slot �
 
 ### TLS 安全模块契约
 
-`tls_backend` 登记传输层的 5 个入口（信任对象创建、持有、释放，TLS stream 打开和 ALPN 查询）。共享 probe、解析器和载体通过该能力实例化 TLS；关闭 TLS 后仅移除 TLS 路径，请求 TLS 时不会降级到明文。Shadowsocks 本身使用 crypto，可在无 TLS 的构建中保留。
+`tls_backend` 登记传输层的 5 个入口（信任对象创建、持有、释放，TLS stream 打开和 ALPN 查询）。`tls_roots`（可裁剪模块 `tls_system_roots`）登记操作系统信任库：能列出根证书的平台（Windows、Android、Linux）提供 `load`，创建信任对象时加入 BoringSSL 证书库；Apple 提供 `evaluate`，握手在 owner 事件循环的线程池上校验证书链。裁掉后只信任宿主 PEM。共享 probe、解析器和载体通过该能力实例化 TLS；关闭 TLS 后仅移除 TLS 路径，请求 TLS 时不会降级到明文。Shadowsocks 本身使用 crypto，可在无 TLS 的构建中保留。
 
 `src/transport/tls/security.h` 声明 `solaris_tls_security_module_t`，`modules/builtin.json` 的 `tls_security` 条目生成字段到描述符的查找表。支持 TLS 的出站在共享 `proxy_transport` 中选择并离线编译一个安全模块；无模块匹配的未知字段返回 ENOTSUP。
-安全模块提供自己的字段、编译和握手认证回调；每条连接在 owner 上创建并销毁握手状态。成功认证后仍使用原有 TLS stream，不加外层封装，不改变 Vision 的 raw 交接。普通 TLS 继续使用宿主的 PEM 信任与名称校验。
+安全模块提供自己的字段、编译和握手认证回调；每条连接在 owner 上创建并销毁握手状态。成功认证后仍使用原有 TLS stream，不加外层封装，不改变 Vision 的 raw 交接。普通 TLS 继续使用系统库与宿主 PEM 的信任及名称校验。
 
 ### 代理网络模块契约
 
@@ -222,7 +222,7 @@ descriptor 的 `name` 就是 Solaris Conf `[Proxy]` 中的协议词，没有别�
 3. 其余字段连同 server/port 以“带源位置的字符串 view”交给模块 `compile`。模块是字段名、默认值、范围和跨字段规则的唯一来源，
    通过诊断接收器报出任意多条错误，每条指向具体字段；通用层据此给出路径与行列号。消息是静态文本，不回显值或未知字段名。
 4. image 用自己的 budget 持有每个节点编译好的模块配置及其需求位（如需要宿主信任），释放 image 时由模块 `free_config` 清零密钥。
-5. prepare 不再编译节点：若有节点需要信任，就用宿主 PEM 创建一个不可变、可共享的 TLS 信任对象，经 `services->trust` 注入；
+5. prepare 不再编译节点：若有节点需要信任，就用系统库与宿主 PEM 创建一个不可变、可共享的 TLS 信任对象，经 `services->trust` 注入；
    各 owner 直接用 image 中的模块配置 `create`。模块配置可能被多次 prepare 共享，必须保持不可变。
    除缺少信任证书外，节点配置错误都在离线编译时带行列号报出。
 

@@ -82,7 +82,7 @@ HK = naive, hk.example.com, 443, username=user, password="pass", tls-server-name
 密码与 SS 密钥文本上限 1024 字节，VLESS encryption 文本上限 16383 字节。
 本节之外的字段（包括拨号器的绑定地址、队列与超时）都不是节点字段，按未知字段拒绝。
 字段诊断的路径为 `Proxy[序号].字段名`，行列号指向出错的 token；同一记录的多个错误一并报告；未知字段的路径为 `Proxy[序号].unknown-field`。
-普通 TLS 的根证书由宿主 prepare 的 PEM 参数注入；配置不读取证书、私钥或系统信任，不接受关闭证书验证的开关。普通 TLS 出站和 DoT/DoH 可使用 engine 内存中的会话票据恢复连接，但不发送 0-RTT。stop 或提交不同的 `network_revision` 会清空票据；新的 PEM 信任对象不沿用旧票据。Chrome 线路上的信任锚 ID 仅供对端选择证书链，不改变 PEM 验证；如果对端选择的链不受宿主信任，连接失败，不移除扩展重试。没有额外配置项。
+普通 TLS 默认信任操作系统的根证书库（可裁剪模块 `tls_system_roots`），宿主 prepare 的 PEM 参数追加到其上；宿主可要求只用 PEM，裁掉该模块时也只用 PEM，规则见 [SDK 的 TLS 信任](SDK.md#代理配置的准备与提交)。配置不读取证书或私钥，不接受关闭证书验证的开关（没有 `skip-cert-verify`）。普通 TLS 出站和 DoT/DoH 可使用 engine 内存中的会话票据恢复连接，但不发送 0-RTT。stop 或提交不同的 `network_revision` 会清空票据；新的信任对象不沿用旧票据。Chrome 线路上的信任锚 ID 仅供对端选择证书链，不改变验证；如果对端选择的链不受信任，连接失败，不移除扩展重试。没有额外配置项。
 协议组合和独立对端范围见 [能力矩阵](COMPATIBILITY.md)。
 
 **Trojan。** UDP 使用 Trojan 自身的 TLS 流内报文格式，不使用原生 UDP、UoT 或 XUDP；每个 datagram 通道可复用同一条 TLS 流发送不同目的报文，支持 IPv4、IPv6 与域名。协议没有认证确认帧：本地打开通道成功不能证明密码正确，错误凭据可能表现为对端提前关闭。
@@ -196,7 +196,7 @@ Edge = ss, proxy.example.com, 443, encrypt-method=2022-blake3-aes-128-gcm, passw
 | `shadow-tls-version` | 缺省 `3`；只支持 `3`，其他整数返回 ENOTSUP |
 | `shadow-tls-strict` | 缺省 `true`；`false` 返回 ENOTSUP，不允许回退 |
 
-实际拨号仍使用节点的地址与端口；宿主必须在 prepare 注入可校验伪装站点的 PEM 信任链。握手要求 TLS 1.3、证书链和名称匹配、ShadowTLS 鉴权；失败时不发送 SS 数据。
+实际拨号仍使用节点的地址与端口；伪装站点的证书链须受 prepare 的信任（系统库或宿主 PEM）认可。握手要求 TLS 1.3、证书链和名称匹配、ShadowTLS 鉴权；失败时不发送 SS 数据。
 插件承载 TCP 以及启用后的 UoT v2；原生 SS UDP 仍直接发往节点端口。UDP 还须显式启用 `udp-relay=true`。
 `SOLARIS_ENABLE_PLUGIN_SHADOW_TLS=OFF` 或关闭 TLS 会裁掉插件；此时 SS 节点的插件字段在编译时返回 ENOTSUP。
 
@@ -263,7 +263,7 @@ FINAL,REJECT
 | `load-balance` | 接纳时从非 FAIL 成员选择，全部失败时对全体选择。`strategy` 为 `consistent-hashing`（缺省）、`sticky-sessions` 或 `round-robin`。 |
 
 三个自动类型都必须指定 `url`（HTTP/HTTPS，最多 2048 字节），可选 `interval`（秒，1–86400，缺省 300）和 `timeout`（毫秒，1–60000，缺省 5000）。
-HTTPS 使用 prepare 注入的 PEM 信任，校验证书链与身份；关闭 TLS 时拒绝 HTTPS。健康状态为 UNKNOWN、PASS、FAIL；UNKNOWN 是尚未检查或已失效，仍可用。
+HTTPS 使用 prepare 的信任（系统库与宿主 PEM），校验证书链与身份；关闭 TLS 时拒绝 HTTPS。健康状态为 UNKNOWN、PASS、FAIL；UNKNOWN 是尚未检查或已失效，仍可用。
 健康结果跟随宿主网络快照的 `network_revision`：宿主通过 prepare/commit 提交新快照。提交相同 `network_revision` 时保留仍存在的探测键及其时延，新修订提交时置为 UNKNOWN 并立即重探测；仅 prepare 不影响当前结果。首个候选缺省使用 `solaris_host_t.network`，有活动配置后缺省继承其网络快照。
 健康服务只探测自动组可达的叶节点，通过该节点本身的 outbound 发 HEAD；相同 `(叶节点, URL)` 去重，使用这些组中最短间隔及最短超时。
 提交后立即进行首轮检查，之后每次完成后按间隔加 ±10% 抖动调度；每份配置最多 4096 个去重探测，同一 engine 最多 8 个在途，待检查节点公平取得空闲名额。
@@ -441,7 +441,7 @@ reload（包括关闭 Fake-IP 或修改 filter/TTL）不删除、不改绑已有
 映射的地址在没有租约、最后一次可见期结束且再经过 60 秒隔离期后才可能复用给其他名称。宿主须在 prepare 选项中提供持久化声明，见 [SDK](SDK.md)。
 
 **加密上游。** 连接地址仍是数字 IP；`server-name` 是 TLS 身份（SNI 与证书校验名），可为 DNS 名称或不带方括号的 IP 字面量，缺省为该数字地址本身。
-证书链与身份按 prepare 的宿主 PEM 验证：每次 prepare 由该 PEM 创建一个共享、不可变的 trust 对象，配置了加密上游而没有 PEM 时 prepare 返回 EINVAL；不读取系统信任，没有关闭校验的开关。
+证书链与身份按 prepare 的信任验证（系统库与宿主 PEM，见 [SDK 的 TLS 信任](SDK.md#代理配置的准备与提交)）：每次 prepare 创建一个共享、不可变的 trust 对象；只用 PEM 而配置了加密上游却没有 PEM 时 prepare 返回 EINVAL；没有关闭校验的开关。
 `tls://` 是 DNS-over-TLS（RFC 7858）：TLS 1.2 及以上，提供 ALPN `dot` 但不要求对方选择（对方选了其他协议则该连接失败），使用两字节长度帧并以连接内唯一的 ID 流水发送，回交时恢复原 ID。
 `https://` 是 DNS-over-HTTPS（RFC 8484），只用 HTTP/2：ALPN `h2` 与 TLS 1.2 的 ECDHE+AEAD 套件，不支持 HTTP/1.1。缺省 POST `application/dns-message`，`method=get` 改用 `?dns=` 的无填充 base64url；
 上游看到的 DNS ID 为 0，回交时恢复。`:authority` 为 `server-name`（非 443 端口时带端口）。只接受最终 200、无参数的 `application/dns-message`、与 content-length 一致且完整匹配的 DNS 答复，
@@ -512,8 +512,8 @@ source_name 上限 511 字节，base_directory 上限 4095 字节；`resources` 
 入站同样按类型查找静态描述符，只离线编译一次。通用编译器仅处理监听名称、类型、地址和端口；其余参数和跨段校验由模块通过窄编译上下文完成。
 
 image 用自己的预算持有每个节点编译好的模块配置，以及配置需要的宿主输入标记（例如 TLS 信任）；释放 image 时由模块清零密钥。
-prepare 不重新编译节点，也不把证书注入节点配置：若有节点需要信任，就检查宿主是否提供了 PEM，并为这次 prepare 创建一个
-不可变、各节点共享的 TLS 信任对象，再由各 owner 用 image 中的配置创建实例。缺少信任证书是唯一留到 prepare 的节点相关错误，
+prepare 不重新编译节点，也不把证书注入节点配置：若有节点需要信任，就检查是否有可用信任（系统库或宿主 PEM），并为这次 prepare 创建一个
+不可变、各节点共享的 TLS 信任对象，再由各 owner 用 image 中的配置创建实例。缺少可用信任是唯一留到 prepare 的节点相关错误，
 其余节点配置错误都在离线编译时带行列号报出。同一 image 可被多次 prepare，模块配置保持不可变。
 
 没有先生成 YAML 的过程。运行时不读取文本 AST，也不依赖第三方 schema；未来类型化构建 API 必须复用同一语义校验。

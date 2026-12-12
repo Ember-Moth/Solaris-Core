@@ -44,7 +44,7 @@ cmake --build host-build
 
 宿主用一次 `solaris_engine_apply_config` 激活配置，`status` 从一个控制快照读取监听的实际端点与状态，并统计收到的运行时事件。
 `--ephemeral` 将 `[Listener]` 中已声明的监听显式覆盖为临时端口，输出 configured/requested/actual；不会创建其他监听。
-`--trust CA.pem` 提供 TLS/HTTPS 的显式信任。命令支持 `nodes`、`mode`、`select`、`probe`、`connections`、`traffic`、
+`--trust CA.pem` 把 CA 追加到系统信任库（裁掉 `tls_system_roots` 时它是唯一信任）。命令支持 `nodes`、`mode`、`select`、`probe`、`connections`、`traffic`、
 `logs`、`close`、`load`、`stop` 和 `start`；失败 load 保留旧配置，EOF/quit 排空并销毁。
 完整语法见 [样例说明](../../examples/config_host/README.md)。`installed_consumer` 会从搬迁后的包复制、独立构建并运行此样例。
 
@@ -158,9 +158,26 @@ prepare 必须在已启动的 runtime 上执行。它可提前绑定并 listen�
 每个物理监听由固定 worker 接纳；多个监听可分布到多个 worker。每个 worker 都有完整模块实例，单端口尚无跨 worker 接纳分发。
 `udp-relay=false` 同时过滤选路能力并拒绝实际 datagram open。
 
-普通 TLS 节点要求 `trust_pem/trust_length` 提供显式 CA PEM，最多 256 KiB；缺失、无效或身份不匹配均失败。
-加密 DNS 上游使用同一 PEM：每次 prepare 创建一个共享的不可变 trust 对象，新候选的加密连接不会复用以旧 trust 校验过的连接。
-库不自动读取系统根证书，不关闭验证。Solaris Conf 外部证书资源、客户端证书以及额外 TLS 组合仍按兼容矩阵逐项接入。
+**TLS 信任。** 普通 TLS 节点、HTTPS 健康检查与单次测速、加密 DNS 上游使用同一套规则：
+
+- 构建含可裁剪模块 `tls_system_roots`（`SOLARIS_ENABLE_TLS_SYSTEM_ROOTS`，默认开启）时，默认信任操作系统的根证书库；
+  `trust_pem/trust_length` 中的 CA PEM **追加**到系统库之上，不替换系统库，因此 PEM 可以为空。
+- `trust_flags` 设为 `SOLARIS_TRUST_PEM_ONLY` 时只信任该 PEM，此时 PEM 必须存在。裁掉该模块后始终只信任 PEM，缺失时 prepare 返回 EINVAL。
+- PEM 上限为 `SOLARIS_TRUST_PEM_MAX_BYTES`（4 MiB，prepare 与 probe 共用），接纳前复制并计入 engine 缓冲预算；
+  `trust_flags` 的未知位返回 EINVAL。PEM 无效或证书身份不匹配均失败；系统库一个根证书也没有且未提供 PEM 时返回 ENOTSUP。
+- 没有关闭验证的开关（`.conf` 不接受 `skip-cert-verify`），信任来源不改变 ClientHello。
+
+每次 prepare 创建一个共享的不可变 trust 对象（加密 DNS 另建一个），新候选的加密连接不会复用以旧 trust 校验过的连接。各平台的系统库如下：
+
+| 平台 | 系统库 | 校验方式 |
+| --- | --- | --- |
+| macOS / iOS | Security.framework 的信任设置，含用户和 MDM 安装的根证书 | 宿主 PEM 先在 owner 上用 BoringSSL 同步校验，命中即通过；否则在 owner 事件循环的 libuv 线程池调用 `SecTrustEvaluateWithError`（SSL 策略 + DNS 名或 IP），结果投递回 owner 后继续握手。该调用可能联网获取中间证书或吊销信息 |
+| Android | `/apex/com.android.conscrypt/cacerts`（Android 14+），否则 `/system/etc/security/cacerts` | 进程内首次创建 trust 对象时读取一次（prepare/probe 的后台工作线程，不在 owner 上），加入每个 trust 对象的 BoringSSL 证书库 |
+| Linux 等 POSIX | `SSL_CERT_FILE`，否则第一个存在的发行版捆绑文件（`/etc/ssl/certs/ca-certificates.crt`、`/etc/pki/tls/certs/ca-bundle.crt` 等）；`SSL_CERT_DIR`（冒号分隔），否则仅在未找到捆绑文件时读取 `/etc/ssl/certs`、`/etc/pki/tls/certs` | 同 Android，读取一次 |
+| Windows | CryptoAPI 当前用户的 `ROOT` 视图（含本机、组策略与企业根），只取可用于服务器认证的证书 | 同 Android，枚举一次。Windows 有些根证书要等系统链引擎首次用到才下载，此前不在列表中，可由宿主 PEM 补充 |
+
+除 Apple 每次握手都询问系统外，系统库在进程内只读取一次，之后安装的根证书需重启进程生效。Android 用户安装的 CA 不在系统目录中，不被信任，与 Android 7 以来应用的默认网络安全配置一致。
+Solaris Conf 外部证书资源、客户端证书以及额外 TLS 组合仍按兼容矩阵逐项接入。
 
 **Fake-IP 停止与检查点。** 首次启用及同一 engine stop/start 后首次启用，都须设置 `SOLARIS_FAKEIP_HOST_DIRTY_RECORDED`，表示宿主已在运行前持久化 dirty 标记。首次启用另须二选一：
 
@@ -266,8 +283,9 @@ SOCKS5 UDP 控制 TCP 保留自身零业务字节记录，UDP association 单独
 
 需要对任意节点/组和任意 URL 做独立测量时，初始化 `solaris_probe_options_t` 并调用 `solaris_engine_probe`；单次测速不写入策略组健康状态。
 config_revision 为 0 时在操作开始捕获当前配置；非零时检查该 revision，过期返回 EAGAIN。
-URL 最多 2048 字节、PEM 最多 256 KiB，接纳前复制，宿主可在调用返回后释放输入。
-HTTPS 要求显式 trust PEM 并验证证书链及目标身份；TLS 被裁剪时 HTTPS 返回 ENOTSUP。
+URL 最多 2048 字节、PEM 最多 `SOLARIS_TRUST_PEM_MAX_BYTES`（4 MiB），接纳前复制，宿主可在调用返回后释放输入。
+HTTPS 按上文的 TLS 信任规则（系统库加 PEM，或 `trust_flags` 为 `SOLARIS_TRUST_PEM_ONLY` 时只用 PEM）验证证书链及目标身份；
+只用 PEM 却未提供 PEM 时提交即返回 EINVAL，TLS 被裁剪时 HTTPS 返回 ENOTSUP。
 
 测速只发送一次 HEAD，完整 2xx/3xx 响应头与请求写入完成才成功；不跟随重定向、不重试、不测正文吞吐。
 默认超时 5000 ms。用通用 `solaris_engine_cancel` 取消；typed 回调在资源排空后交付一次，状态在回调参数中，结果含实际配置/选择 revision、
