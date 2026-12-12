@@ -17,10 +17,14 @@ static cfg_node_t *get(cfg_node_t *map, const char *name) {
 }
 static int null_value(const cfg_node_t *n) { return n == NULL; }
 static void path_field(char out[256], const char *base, const char *field) {
-    /* Diagnostic paths truncate on purpose. Using the result keeps optimized
-     * GCC builds' -Wformat-truncation (an error under -Werror) quiet. */
-    if (snprintf(out, 256, "%s%s%s", base, *base ? "." : "", field) < 0)
-        out[0] = '\0';
+    /* Diagnostic paths truncate on purpose. A bounded copy, because fortified
+     * optimized GCC builds report snprintf truncation as an error. */
+    const char *parts[3] = {base, *base ? "." : "", field};
+    size_t used = 0;
+    for (size_t i = 0; i < 3; ++i)
+        for (const char *c = parts[i]; *c && used < 255; ++c)
+            out[used++] = *c;
+    out[used] = '\0';
 }
 static int boolean_value(const cfg_node_t *n, int *out) {
     if (!n || n->kind != CFG_SCALAR || !n->scalar)

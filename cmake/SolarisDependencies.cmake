@@ -175,6 +175,13 @@ if("boringssl" IN_LIST SOLARIS_DEPENDENCIES)
         if(MSVC)
             set(OPENSSL_NO_ASM ON)
         endif()
+        # BoringSSL always builds with -Werror. Optimized GCC builds flag its
+        # Keccak code with a known stringop-overflow false positive; keep that
+        # one a warning, for BoringSSL only (this function's scope).
+        if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+            string(APPEND CMAKE_C_FLAGS " -Wno-error=stringop-overflow")
+            string(APPEND CMAKE_CXX_FLAGS " -Wno-error=stringop-overflow")
+        endif()
         add_subdirectory("${solaris_bssl_SOURCE_DIR}" "${solaris_bssl_BINARY_DIR}" EXCLUDE_FROM_ALL)
     endfunction()
     solaris_add_private_boringssl()

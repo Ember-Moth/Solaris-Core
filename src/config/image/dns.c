@@ -584,7 +584,8 @@ static void dns_compile(cfg_context_t *c, cfg_node_t *root) {
             cfg_fail(c, map, "DNS.upstream", SOLARIS_EINVAL,
                      "enabled DNS requires explicit numeric upstreams; no implicit public resolvers");
         for (size_t role = 0; role < SOLARIS_DNS_ROLE_COUNT; ++role) {
-            if (!dns->upstream_count[role]) {
+            /* Empty roles inherit the client-query upstreams (never that role onto itself). */
+            if (!dns->upstream_count[role] && role != SOLARIS_DNS_CLIENT_QUERY - 1) {
                 dns->upstreams[role] = dns->upstreams[SOLARIS_DNS_CLIENT_QUERY - 1];
                 dns->upstream_count[role] = dns->upstream_count[SOLARIS_DNS_CLIENT_QUERY - 1];
                 memcpy(&role_sources[role * SOLARIS_DNS_MAX_UPSTREAMS],
