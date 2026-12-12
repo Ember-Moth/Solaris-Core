@@ -40,4 +40,7 @@ solaris_status_t solaris_config_worker_acquire(solaris_config_worker_t *worker, 
  * only after all generation use leases are gone; engine stop may force it.
  * The pointer expires when on_close returns. */
 solaris_status_t solaris_config_worker_retire(solaris_config_worker_t *worker);
+/* Owner-only memory relief: the trim hook of every live outbound instance
+ * (SOLARIS_MEMORY_* level). Returns the idle connections they asked to close. */
+size_t solaris_config_worker_trim(solaris_config_worker_t *worker, uint32_t level);
 #endif

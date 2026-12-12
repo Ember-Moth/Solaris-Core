@@ -56,7 +56,7 @@ static void test_retire(void *context)
     state->release.run = release_lease; state->release.context = state;
     CHECK(solaris_executor_defer(state->outbound.owner, &state->release) == SOLARIS_OK);
 }
-static const solaris_outbound_ops_t test_ops = {test_caps, test_stream, test_datagram, test_retire};
+static const solaris_outbound_ops_t test_ops = {test_caps, test_stream, test_datagram, test_retire, NULL};
 static solaris_status_t test_compile(const solaris_config_view_t *view, const solaris_config_sink_t *sink,
                                      solaris_budget_t *budget, void **out)
 {

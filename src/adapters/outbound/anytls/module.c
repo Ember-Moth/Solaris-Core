@@ -49,7 +49,12 @@ static void retire(void *state)
     anytls_outbound_t *a = state; a->retired = 1;
     if (a->pool != NULL) solaris_session_pool_retire(a->pool);
 }
-static const solaris_outbound_ops_t operations = {capabilities, open_stream, open_datagram, retire};
+static size_t trim(void *state, uint32_t level)
+{
+    anytls_outbound_t *a = state;
+    return level == SOLARIS_MEMORY_CRITICAL ? solaris_session_pool_close_idle(a->pool) : 0u;
+}
+static const solaris_outbound_ops_t operations = {capabilities, open_stream, open_datagram, retire, trim};
 static solaris_status_t compile(const solaris_config_view_t *view, const solaris_config_sink_t *sink,
                                 solaris_budget_t *budget, void **out)
 {

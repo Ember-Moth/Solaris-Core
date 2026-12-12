@@ -301,6 +301,18 @@ solaris_status_t solaris_grpc_open(void *state, const solaris_dialer_options_t *
     return solaris_filter_open(pool->scope.owner, &carrier, options != NULL ? options : &pool->secure.dialer,
         &pool->secure.server, &solaris_grpc_codec, NULL, callbacks, context, out);
 }
+/* Memory pressure: what idle_expired would close later, closed now. */
+size_t solaris_grpc_trim(void *state, uint32_t level)
+{
+    grpc_pool_t *pool = state;
+    size_t closed = 0u;
+    if (level != SOLARIS_MEMORY_CRITICAL) return 0u;
+    for (grpc_client_t *c = pool->list; c != NULL; c = c->next)
+        if (!c->closed && c->h2 != NULL && c->active == 0u) {
+            c->closed = 1; solaris_http2_client_close(c->h2, SOLARIS_OK); closed++;
+        }
+    return closed;
+}
 void solaris_grpc_retain(void *state) { ((grpc_pool_t *)state)->references++; }
 void solaris_grpc_retire(void *state) { pool_retire(state); }
 void solaris_grpc_release(void *state)

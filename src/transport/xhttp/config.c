@@ -394,9 +394,10 @@ solaris_status_t solaris_xhttp_open(void *state, const solaris_dialer_options_t 
 void solaris_xhttp_retain(void *state);
 void solaris_xhttp_retire(void *state);
 void solaris_xhttp_release(void *state);
+size_t solaris_xhttp_trim(void *state, uint32_t level);
 const solaris_proxy_network_module_t solaris_proxy_network_xhttp = {
     .name = "xhttp", .fields = fields, .field_count = sizeof(fields) / sizeof(*fields),
     .compile = solaris_xhttp_compile, .free_config = free_config, .create = solaris_xhttp_create,
     .open = solaris_xhttp_open, .retain = solaris_xhttp_retain, .retire = solaris_xhttp_retire,
-    .release = solaris_xhttp_release
+    .release = solaris_xhttp_release, .trim = solaris_xhttp_trim
 };

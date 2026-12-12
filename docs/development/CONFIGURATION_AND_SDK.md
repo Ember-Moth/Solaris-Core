@@ -558,7 +558,7 @@ DNS 是 TUN 与路由共用服务，覆盖报文解析、UDP/TCP 上游、hosts/
 | 观测 | uint64 上下行字节、速率、内存、连接快照、日志和运行时事件（监听失败、健康选择变化） |
 | 连接 | 按 ID 或全部关闭，定义 TCP 与 UDP association 的边界 |
 | 平台 | TUN 接入、socket protect、网络/DNS 变化、可选 UID/进程信息 |
-| 资源 | 预算、空闲缓存回收、宿主资源读取与信任材料 |
+| 资源 | 预算、内存压力回收（`solaris_engine_trim_memory`）、宿主资源读取与信任材料 |
 | 构建内容 | 列出本构建启用的可裁剪模块与可用的配置词 |
 
 SDK 不沿用 packed traffic 或进程全局 last-error。错误必须能关联到 engine/operation，查询结果使用受控生命周期的快照，跨库分配通过库的释放函数回收。JSON 可以作为绑定的便利输出，不成为所有调用的唯一编码。
@@ -577,6 +577,19 @@ SDK 不沿用 packed traffic 或进程全局 last-error。错误必须能关联�
 TUN fd 的原始句柄由宿主拥有；已有 FD 接入由库复制并只关闭副本，具体约定见 [TUN](TUN.md)。若另设所有权转移接口，须说明成功与失败时谁关闭。protect 完成前不得 connect/首次发送，取消与迟到完成要防止 fd 已关闭复用后被错误保护。
 
 packet callback 与控制事件独立管理线程和容量；库回调不假定宿主 UI 线程，也不允许慢 UI 造成无界内存积压。core 自身发生的变化（监听或包源失败、健康检查改变选择）同样经控制 owner 上的事件回调通知，按对象合并而不排队，并可从控制快照轮询。
+
+### 内存压力
+
+宿主把平台内存压力信号转成 `solaris_engine_trim_memory(engine, level, ...)`。它在任何线程调用都只排队，由各 I/O worker 在自己的循环中回收各自持有的内存，不打断在途流量；typed callback 报告丢弃的缓存记录数与被要求关闭的空闲连接数。
+
+| 级别 | 释放 |
+| --- | --- |
+| `SOLARIS_MEMORY_MODERATE` | 只丢弃已不可用的数据：超过 serve-stale 窗口的 DNS 答复、过期的 TLS 会话票据、TTL 与隔离期都已结束的 Fake-IP 映射；没有性能代价 |
+| `SOLARIS_MEMORY_CRITICAL` | 另外清空 DNS 答复缓存与 TLS 会话缓存，并关闭所有空闲的池化上游连接（AnyTLS/Naive 会话、XHTTP/gRPC 的 HTTP/2 连接、DNS 上游连接）；之后重新解析与握手 |
+
+两级都不关闭承载流量的连接、不中断在途查询、不回收仍可能被客户端使用的 Fake-IP 映射。
+建议映射：Android `onTrimMemory` 的 `RUNNING_MODERATE`/`RUNNING_LOW`/`UI_HIDDEN`/`BACKGROUND` → MODERATE，`RUNNING_CRITICAL`/`MODERATE`/`COMPLETE` 与 `onLowMemory` → CRITICAL；
+iOS/macOS dispatch 内存压力源 `.warning` → MODERATE、`.critical` 与 UIKit 内存警告 → CRITICAL（Network Extension 只有 dispatch 压力源）。平台回调到 C 调用的薄层属于宿主，详见 [SDK](SDK.md#内存压力)。
 
 ## 6. 事务式配置更新
 

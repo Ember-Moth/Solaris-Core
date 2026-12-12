@@ -37,6 +37,7 @@
         "src/runtime/config/control.c",
         "src/runtime/config/control_ops.c",
         "src/runtime/config/events.c",
+        "src/runtime/config/trim.c",
         "src/observe/log/service.c"
       ],
       "dependencies": [
@@ -964,7 +965,7 @@
   ],
   "abi": {
     "version": 1,
-    "headers_sha256": "606ebb1e5670c2131947f543a057979c60069a759bd3872a34fbb19e0d5912d3"
+    "headers_sha256": "dea0eb171875412c9e728eb1b77025ef6ac5446036329d5876dffeb32bff5f87"
   },
   "exports": [
     "solaris_engine_create",
@@ -981,6 +982,7 @@
     "solaris_build_module_count",
     "solaris_build_get_module",
     "solaris_engine_cancel",
+    "solaris_engine_trim_memory",
     "solaris_config_options_init",
     "solaris_config_compile_bytes",
     "solaris_config_compile_file",

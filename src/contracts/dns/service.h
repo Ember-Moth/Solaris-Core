@@ -170,6 +170,12 @@ solaris_status_t solaris_dns_service_close(solaris_dns_service_t *service);
  * retains it itself once applied. No host hook runs here. ECLOSED: closing. */
 solaris_status_t solaris_dns_service_invalidate_network(solaris_dns_service_t *service,
     uint64_t network_revision, const solaris_dialer_options_t *dialer);
+/* Owner-only memory relief. Drops cache entries past their stale window; with
+ * all nonzero drops every entry and closes upstream clients without an
+ * in-flight query. Pending queries, groups and busy clients are untouched. Adds what it
+ * released to the counters. ECLOSED: closing. */
+solaris_status_t solaris_dns_service_trim(solaris_dns_service_t *service, int all, size_t *entries,
+    size_t *clients);
 
 /* Inert thread-safe binding; no I/O. Pins service handle + immutable view.
  * Request view resolver/network revisions must match this binding; config and

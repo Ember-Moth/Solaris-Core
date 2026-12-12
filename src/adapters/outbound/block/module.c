@@ -25,7 +25,7 @@ static solaris_status_t datagram(void *state, uint32_t family,
     return ((solaris_block_outbound_t *)state)->retired ? SOLARIS_ECLOSED : SOLARIS_EACCESS;
 }
 static void retire(void *state) { ((solaris_block_outbound_t *)state)->retired = 1; }
-static const solaris_outbound_ops_t operations = {capabilities, stream, datagram, retire};
+static const solaris_outbound_ops_t operations = {capabilities, stream, datagram, retire, NULL};
 
 solaris_status_t solaris_block_outbound_init(solaris_block_outbound_t *block, solaris_executor_t *executor)
 {

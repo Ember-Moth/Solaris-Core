@@ -93,7 +93,7 @@ static solaris_status_t open_datagram(void *context, uint32_t family, const sola
     *out = &c->datagram; schedule(f, &c->opened, opened, c); return SOLARIS_OK;
 }
 static void retire(void *context) { (void)context; }
-static const solaris_outbound_ops_t outbound_ops = {capabilities, open_stream, open_datagram, retire};
+static const solaris_outbound_ops_t outbound_ops = {capabilities, open_stream, open_datagram, retire, NULL};
 static void release_plan(void *context)
 { captured_t *c = context; CHECK(c->plans && !c->pending); c->plans--; }
 static void retain_context(void *context) { captured_t *c = context; CHECK(solaris_executor_is_owner(c->fixture->owner)); c->references++; }

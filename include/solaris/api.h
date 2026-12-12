@@ -43,6 +43,8 @@ typedef struct solaris_api {
     solaris_status_t (*engine_get_info)(solaris_engine_t *engine, solaris_engine_info_t *out, solaris_error_t *error);
     solaris_status_t (*engine_flush)(solaris_engine_t *engine, uint64_t timeout_ms, solaris_error_t *error);
     solaris_status_t (*engine_destroy)(solaris_engine_t *engine, solaris_error_t *error);
+    solaris_status_t (*engine_trim_memory)(solaris_engine_t *engine, solaris_memory_level_t level,
+        solaris_memory_trim_callback_t callback, void *context, uint64_t *operation_id, solaris_error_t *error);
 
     /* config.h: offline compilation and the compiled image */
     void (*config_options_init)(solaris_config_options_t *options);

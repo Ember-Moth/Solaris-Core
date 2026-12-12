@@ -272,6 +272,15 @@ void solaris_config_fakeip_stop_owner(solaris_config_manager_t *manager, solaris
         }
     }
 }
+void solaris_config_fakeip_trim(solaris_config_manager_t *manager, solaris_executor_t *owner,
+                                solaris_trim_counts_t *counts)
+{
+    /* collect never frees a pinned, visible or quarantined mapping. */
+    size_t reclaimed = 0;
+    if (atomic_load_explicit(&manager->fakeip_published, memory_order_acquire) && owner == manager->fakeip_owner &&
+        solaris_fakeip_collect(manager->fakeip_store, &reclaimed) == SOLARIS_OK)
+        counts->entries += reclaimed;
+}
 void solaris_config_fakeip_destroy(solaris_config_manager_t *manager)
 {
     if (!manager->fakeip_store)

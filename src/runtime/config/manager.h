@@ -14,6 +14,10 @@ solaris_status_t solaris_config_manager_ensure(solaris_engine_t *engine, solaris
 solaris_tracker_t *solaris_config_manager_tracker(solaris_config_manager_t *manager);
 solaris_traffic_counter_t *solaris_config_manager_traffic(solaris_config_manager_t *manager);
 solaris_log_service_t *solaris_config_manager_log(solaris_config_manager_t *manager);
+/* solaris_engine_trim_memory (trim.c). */
+solaris_status_t solaris_config_trim_memory(solaris_engine_t *engine, solaris_memory_level_t level,
+                                            solaris_memory_trim_callback_t callback, void *context,
+                                            uint64_t *operation_id, solaris_error_t *error);
 /* A single immutable capture pins configuration AND control revisions. Thread-
  * safe acquire; expected=0 means current, otherwise stale configuration is
  * EAGAIN. No active configuration is ECLOSED. Owner resources remain subject to

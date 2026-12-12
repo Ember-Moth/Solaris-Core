@@ -539,8 +539,19 @@ static void dns_release(solaris_service_release_t phase, solaris_config_request_
     else if (bundle->dns_egress)
         bundle->dns_egress->bundle = NULL;
 }
+/* The service runs on worker 0 (dns_owner is always the first owner; its
+ * executor ID is immutable, unlike the field control rewrites on a restart).
+ * There, a set dns_initialized means the service pointer is the live one. */
+static void dns_trim(solaris_config_manager_t *manager, struct solaris_executor *owner, uint32_t level,
+                     solaris_trim_counts_t *counts)
+{
+    if (solaris_executor_id(owner) == 0 && manager->dns_initialized && manager->dns_service)
+        (void)solaris_dns_service_trim(manager->dns_service, level == SOLARIS_MEMORY_CRITICAL, &counts->entries,
+                                       &counts->connections);
+    solaris_config_fakeip_trim(manager, owner, counts);
+}
 const solaris_engine_service_t solaris_dns_engine_service = {.name = "dns", .prepare = dns_prepare,
-    .commit = dns_commit, .stop = dns_stop, .release = dns_release};
+    .commit = dns_commit, .stop = dns_stop, .release = dns_release, .trim = dns_trim};
 
 static solaris_status_t validate_system_hosts(solaris_budget_t *budget, const solaris_hosts_entry_t *entries,
                                               size_t count, solaris_error_t *error)

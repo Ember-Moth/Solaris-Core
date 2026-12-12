@@ -85,7 +85,7 @@ static solaris_status_t open_channel(void *context, uint32_t family, const solar
     return solaris_executor_defer(f->workers[1], &f->open);
 }
 static void retire(void *context) { (void)context; }
-static const solaris_outbound_ops_t outbound = {caps, NULL, open_channel, retire};
+static const solaris_outbound_ops_t outbound = {caps, NULL, open_channel, retire, NULL};
 static void release_plan(void *context)
 {
     fixture_t *f = context;

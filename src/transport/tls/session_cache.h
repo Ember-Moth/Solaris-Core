@@ -21,6 +21,9 @@ solaris_status_t solaris_tls_cache_create(solaris_budget_t *control, solaris_bud
 void solaris_tls_cache_destroy(solaris_tls_session_cache_t *cache);
 /* Zero flushes unconditionally; a nonzero revision only flushes on change. */
 void solaris_tls_cache_invalidate(solaris_tls_session_cache_t *cache, uint64_t network_revision);
+/* Any thread. Drops expired tickets, or every entry when all is nonzero;
+ * returns the entries removed. */
+size_t solaris_tls_cache_trim(solaris_tls_session_cache_t *cache, int all);
 /* A nonzero view restricts lookup and insertion to the committed network. */
 uint64_t solaris_tls_cache_generation(solaris_tls_session_cache_t *cache, uint64_t view);
 /* IPv4/IPv6 fallback key for static RSA only; family zero means unavailable. */

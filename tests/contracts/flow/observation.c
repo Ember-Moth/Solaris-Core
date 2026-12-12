@@ -194,7 +194,7 @@ static void retire(void *state)
 {
     (void)state;
 }
-static const solaris_outbound_ops_t outbound_ops = {capabilities, open_stream, open_datagram, retire};
+static const solaris_outbound_ops_t outbound_ops = {capabilities, open_stream, open_datagram, retire, NULL};
 static void pump(environment_t *env);
 static void completed(void *context, solaris_status_t status)
 {

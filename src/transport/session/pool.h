@@ -90,4 +90,8 @@ void solaris_pooled_session_fail(solaris_pooled_session_t *session, solaris_stat
 void solaris_pooled_session_retire(solaris_pooled_session_t *session);
 /* Retire rejects new children, closes idle sessions, and drains active ones. */
 void solaris_session_pool_retire(solaris_session_pool_t *pool);
+/* Owner-only memory relief: closes every session without a child or queued
+ * write now, including those min_idle_sessions keeps warm; the pool stays
+ * open and dials again on demand. Returns the sessions it closed. */
+size_t solaris_session_pool_close_idle(solaris_session_pool_t *pool);
 #endif

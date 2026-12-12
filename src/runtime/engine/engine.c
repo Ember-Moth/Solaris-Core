@@ -849,7 +849,7 @@ solaris_status_t solaris_runtime_request_submit(solaris_engine_t *engine, const 
     if (id)
         *id = 0;
     if (!request || !request->start || request->operation < SOLARIS_OPERATION_CONFIG_PREPARE ||
-        request->operation > SOLARIS_OPERATION_CONFIG_APPLY ||
+        request->operation > SOLARIS_OPERATION_TRIM_MEMORY ||
         (request->requires_running != 0 && request->requires_running != 1))
         return solaris_error_set(error, SOLARIS_EINVAL, 0, NULL);
     return submit(engine, request->operation, request, id, error);
@@ -879,6 +879,13 @@ solaris_status_t solaris_runtime_cancel(solaris_engine_t *engine, uint64_t id, s
 solaris_budget_t *solaris_runtime_budget(solaris_engine_t *engine)
 {
     return engine ? engine->budget : NULL;
+}
+size_t solaris_runtime_trim_sessions(solaris_engine_t *engine, solaris_memory_level_t level)
+{
+    /* The cache is engine-lifetime and serialized by its own lock. */
+    return engine && engine->tls_sessions && solaris_tls_backend->trim_cache
+               ? solaris_tls_backend->trim_cache(engine->tls_sessions, level == SOLARIS_MEMORY_CRITICAL)
+               : 0u;
 }
 uint64_t solaris_runtime_operation_id(const solaris_runtime_operation_t *operation)
 {

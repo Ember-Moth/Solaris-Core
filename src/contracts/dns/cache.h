@@ -86,6 +86,9 @@ solaris_status_t solaris_dns_cache_get(solaris_dns_cache_t *cache,
  * network-only flush invalidates that network across all roles/resolvers. */
 solaris_status_t solaris_dns_cache_flush(solaris_dns_cache_t *cache, uint32_t fields,
     uint64_t network_revision, uint64_t resolver_revision, size_t *removed);
+/* Memory relief: removes the entries no lookup can return any more (past the
+ * stale window); fresh and stale-servable answers stay. */
+solaris_status_t solaris_dns_cache_trim(solaris_dns_cache_t *cache, size_t *removed);
 solaris_status_t solaris_dns_cache_snapshot(solaris_dns_cache_t *cache,
     solaris_dns_cache_stats_t *out);
 

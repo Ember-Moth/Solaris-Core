@@ -566,6 +566,15 @@ solaris_status_t solaris_session_pool_create(solaris_executor_t *owner,
     if (rc != SOLARIS_OK) { solaris_memory_free(pool); return rc; }
     pool->accepted = 1; *out = pool; return SOLARIS_OK;
 }
+size_t solaris_session_pool_close_idle(solaris_session_pool_t *pool)
+{
+    size_t closed = 0u;
+    if (pool == NULL || pool->retired) return 0u;
+    /* The same idleness collect_idle uses: no child, nothing queued or in flight. */
+    for (session_t *s = pool->sessions; s != NULL; s = s->next)
+        if (!s->close_requested && s->child_count == 0u && s->head == NULL && !s->writing) { fail(s, SOLARIS_OK); closed++; }
+    return closed;
+}
 void solaris_session_pool_retire(solaris_session_pool_t *pool)
 {
     if (pool->retired) return;

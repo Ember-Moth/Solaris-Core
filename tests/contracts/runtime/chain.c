@@ -306,7 +306,7 @@ static solaris_status_t fake_datagram(void *state, uint32_t family, const solari
     return SOLARIS_OK;
 }
 static void fake_retire(void *state) { (void)state; }
-static const solaris_outbound_ops_t fake_ops = {fake_caps, fake_stream, fake_datagram, fake_retire};
+static const solaris_outbound_ops_t fake_ops = {fake_caps, fake_stream, fake_datagram, fake_retire, NULL};
 static void user_open(void *context, solaris_stream_t *stream, solaris_status_t status)
 { fake_t *f = context; CHECK(stream == &f->stream && status == SOLARIS_OK); f->events++; }
 static void user_data(void *context, solaris_stream_t *stream, const solaris_buffer_t *buffer)

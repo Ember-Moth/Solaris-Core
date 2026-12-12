@@ -1,5 +1,6 @@
 #include <solaris/engine.h>
 #include "api/common/error.h"
+#include "runtime/config/manager.h"
 #include "runtime/engine/internal.h"
 
 #include <string.h>
@@ -63,4 +64,11 @@ solaris_status_t solaris_engine_destroy(solaris_engine_t *engine,
                                         solaris_error_t *error)
 {
     return solaris_runtime_destroy(engine, error);
+}
+
+solaris_status_t solaris_engine_trim_memory(solaris_engine_t *engine, solaris_memory_level_t level,
+                                            solaris_memory_trim_callback_t callback, void *context,
+                                            uint64_t *operation_id, solaris_error_t *error)
+{
+    return solaris_config_trim_memory(engine, level, callback, context, operation_id, error);
 }
