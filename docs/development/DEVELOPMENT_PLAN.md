@@ -27,7 +27,7 @@ Solaris Conf v1 与 M3 基础组件已合入 main。M3-01 当前验证安装宿�
 | CFG-07 入站模块化 | 已实现，验收记录见 CFG-07 小节 | `[Listener]` 静态模块登记、窄编译与实例契约、通用监听绑定、SDK 类型字符串 |
 | M3 | 双栈 TUN 接入、TCP/UDP DNS 劫持、跨 owner 与嗅探、Fake-IP 恢复/封装隔离/SDK 检查点均已接线；两种栈的第一阶段数据面已有 Linux VM 证据 | 原生配置与宿主验收见 6.11；第二阶段真实 TUN SNI、strict TUN 与各平台验收仍待验证 |
 | Linux TPROXY | 接入 `[Listener]` 的可裁剪双栈 TCP/UDP 透明代理；复用 route job、UDP association、嗅探与 Fake-IP | 配置/控制消息/回复缓存契约；Linux root netns 测试 `SOLARIS_TEST_REAL_TPROXY=1`，参见 [Linux TPROXY](CONFIGURATION_AND_SDK.md#linux-tproxy) |
-| M4–M6 | M4-02 策略组与主动健康检查、M5-02 严格 ShadowTLS v3 与共享 TLS REALITY 子项已实现；其余按需求排期 | 策略/资源管理、协议/平台、性能；不以补齐第三方功能清单为目标 |
+| M4–M6 | M4-02 策略组与主动健康检查、M5-02 严格 ShadowTLS v3、共享 TLS REALITY 与 XHTTP/XMUX 子项已实现；其余按需求排期 | 策略/资源管理、协议/平台、性能；不以补齐第三方功能清单为目标 |
 | 新 SDK/生命周期/安装消费验收 | macOS arm64 原生配置验收通过 | 本次共享 99 项、静态安装/配置 6 项、裁剪 47 项、相关 ASan/UBSan 21 项；更早记录保留在对应阶段 |
 | 远端 CI | `f359e71` 起 Ubuntu 共享/静态 SDK、三种裁剪与 parser fuzz 通过；Windows MSVC 与 Linux ASan/TSan 的剩余失败随后修复 | CFG-05/06 与 DNS 合入后首轮远端矩阵暴露的 GCC/MSVC 诊断、Release 断言参数与 TCP 关闭原因丢失均已修复，后续以 [Actions](https://github.com/Ember-Moth/Solaris-Core/actions) 最新运行为准；本机验证只用 clang 与 MinGW GCC，MSVC 只能由 CI 确认 |
 | 代理协议互通、设备与性能验收 | M1 声明组合的常规互通通过；设备/性能未验收 | 长重复 Xray UDP 存在独立控制端也可复现的外部限制，不宣称生产稳定性 |
@@ -1184,9 +1184,9 @@ M4-02 本机验收（macOS arm64、AppleClang 21）：Debug 共享、Debug 静�
 | 任务 | 阶段 | 交付与验收 |
 | --- | --- | --- |
 | M5-01 | M5 | 已接入可裁剪 Trojan TCP/UDP，使用共享出站 TLS；`trojan_codec_contract`、`trojan_config_contract` 验证线格式边界与离线配置，`trojan_interop_contract` 经 `.conf` → SDK 对接固定 sing-box v1.12.12，验证双 worker TCP、UDP 多目的/双栈/域名及失败路径。HTTP outbound、VMess 等仍待逐项接入及 G-MODULE/G-INTEROP 验收 |
-| M5-02 | M5 | WS/gRPC/HTTP Upgrade/XHTTP，REALITY/ShadowTLS/Restls/JLS 与额外安全/指纹组合；按 TLS 补丁设计和独立对端逐项验收。已接入严格 ShadowTLS v3 流插件：SS AEAD/2022 TCP 与 UoT v2 经 `.conf` → SDK 对接固定 sing-box，负向用例验证握手失败不发送 SS 数据。共享 TLS REALITY 已接入并可独立裁剪：固定 Xray 验证 VLESS/XUDP 与 Vision 双向 raw，固定 sing-box v1.12.12 验证 AnyTLS/UoT；负向用例确认认证失败不发送代理数据。其余组合仍待逐项接入 |
+| M5-02 | M5 | WS/gRPC/HTTP Upgrade/XHTTP，REALITY/ShadowTLS/Restls/JLS 与额外安全/指纹组合；按 TLS 补丁设计和独立对端逐项验收。已接入严格 ShadowTLS v3 流插件：SS AEAD/2022 TCP 与 UoT v2 经 `.conf` → SDK 对接固定 sing-box，负向用例验证握手失败不发送 SS 数据。共享 TLS REALITY 已接入并可独立裁剪：固定 Xray 验证 VLESS/XUDP 与 Vision 双向 raw，固定 sing-box v1.12.12 验证 AnyTLS/UoT；负向用例确认认证失败不发送代理数据。XHTTP/XMUX 已作为可裁剪的代理网络模块接入（仅 HTTP/2），VLESS 与 Trojan 可在 TLS/REALITY 上使用，记录见下。其余组合仍待逐项接入 |
 | M5-03 | M5 | Windows/Linux/OpenHarmony 宿主接口、绑定与产物；各平台独立构建和设备验收 |
-| M5-04 | M5 | 已接入独立可裁剪的 NaiveProxy HTTP/2 出站（不含 HTTP/3/QUIC），复用 TLS、共享 HTTP/2 client、session pool、record filter 和 UoT v2；`naive_config_contract`、`naive_protocol_contract`、`naive_interop_contract` 验证离线配置、线路、多流、fast open 及固定 sing-box v1.12.12 的双向 UoT。共享 client 额外验证明文 h2c、TLS、流控、RST/GOAWAY；下一消费者为 XHTTP。详见 [Naive HTTP/2 基线](TLS_BACKEND.md#naive-http2-connect)。Snell/SSR/WireGuard 等按明确宿主需求另排 |
+| M5-04 | M5 | 已接入独立可裁剪的 NaiveProxy HTTP/2 出站（不含 HTTP/3/QUIC），复用 TLS、共享 HTTP/2 client、session pool、record filter 和 UoT v2；`naive_config_contract`、`naive_protocol_contract`、`naive_interop_contract` 验证离线配置、线路、多流、fast open 及固定 sing-box v1.12.12 的双向 UoT。共享 client 额外验证明文 h2c、TLS、流控、RST/GOAWAY；XHTTP 已作为第二个消费者接入。详见 [Naive HTTP/2 基线](TLS_BACKEND.md#naive-http2-connect)。Snell/SSR/WireGuard 等按明确宿主需求另排 |
 | M6-01 | M6 | QUIC backend、Hysteria2/TUIC/DoQ/HTTP3 等按实际需求顺序接入，不能绕过 socket/protect 服务 |
 | M6-02 | M6 | 额外链式代理、更多高级规则与协议组合；不突破公共依赖边界 |
 | M6-03 | M6 | 串行栈瓶颈测量、可隔离/分片栈后端验证及 worker 分配优化 |
@@ -1195,6 +1195,17 @@ M4-02 本机验收（macOS arm64、AppleClang 21）：Debug 共享、Debug 静�
 M5-01 Trojan 本机验收（macOS arm64、AppleClang 21）：Debug 共享、Debug 静态及 ASan/UBSan 完整测试各 124 项；Release 构建和三个 Trojan 契约通过。单独关闭 Trojan、关闭 TLS 及 CI 六种模块裁剪均验证；未运行 Windows/MSVC 或 Linux 原生测试。
 
 M5-04 Naive 本机验收（macOS arm64、AppleClang 21）：Debug 共享、Debug 静态、ASan/UBSan 和 Release 均通过 147 项测试。经 `.conf` → SDK 对接未修改的固定 sing-box，覆盖同载体并发 TCP、双向 UoT v2 与错误凭据；受控对端验证每条 CONNECT 都可提前发 DATA，以及 ALPN、截断帧和载体故障。尚无 Windows/MSVC、Linux 原生运行或真实 NaiveProxy/Caddy 的证据。
+
+M5-02 XHTTP/XMUX（2026-12-11）：新增代理网络注册表（`src/contracts/io/network.h`，builtin.json 的 `proxy_network`），通用编译器只把已登记的 `network=` 值留给出站，
+共享 proxy transport 校验/编译网络字段并在打开时改走网络流；VLESS、Trojan 列出 `network` 即可使用，协议层无 XHTTP 分支。`src/transport/xhttp/` 按固定 Xray v26.10.31 实现
+三种模式、XMUX 选择与轮换（maxConcurrency/maxConnections/cMaxReuseTimes/hMaxRequestTimes/hMaxReusableSecs/hKeepAlivePeriod，区间每连接随机）与全部客户端混淆、位置和限流字段；
+packet-up 上传按 Xray 的有界管道批量 POST。共享 HTTP/2 client 增加每连接头块上限与 PING 保活（缺省关闭），并按 RFC 9113 §8.1 把完整响应后的 `RST_STREAM(NO_ERROR)` 视为请求结束。
+Vision+encryption 在 XHTTP 上保留 padding 与跳过加密层的直通（无 splice）；无 encryption 的 Vision 与 Xray 一致在打开时返回 ENOTSUP。
+验证：`xhttp_request_contract`（区间、RandBetween、padding 长度与 nghttp2 Huffman 交叉校验、会话 ID、全部头/cookie/query/路径位置）、`xhttp_config_contract`（`.conf` 缺省与错误路径）、
+`http2_client_keepalive_contract`（PING 应答/超时、NO_ERROR 复位）、`xhttp_wire_contract`（独立 Go net/http 对端：seq 连续、单 POST 上限与间隔、批量、乱序完成、失败 POST/404/500）、
+`runtime_xhttp_contract`（固定 Xray：17 组协议/安全/模式组合含 TCP/UDP、Vision 直通、各混淆位置，XMUX 六项计数、错误路径、取消/关闭/重载）。
+本机（macOS arm64）Debug 155/155、ASan/UBSan 155/155；关闭 XHTTP 151/151、关闭 HTTP/2（同时裁掉 Naive、DoH）143/143。Linux VM（Ubuntu aarch64、GCC）153/155，
+失败的 `proxy_inbound_contract`（系统 curl 8.20/OpenSSL 4.0.3 的证书校验）与 `socks5_interop_contract`（混合地址族 UDP）在未改动的基线 `cdad7cb` 上同样失败。未在 Windows/MSVC 或远端 CI 运行。
 
 以上按实际需求与测量结果选取增量任务；未排期的协议、平台与策略不构成当前阶段缺口。没有独立互通证据的组合保持未验证。
 

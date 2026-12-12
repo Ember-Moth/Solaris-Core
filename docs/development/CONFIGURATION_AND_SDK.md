@@ -64,7 +64,7 @@ HK = naive, hk.example.com, 443, username=user, password="pass", tls-server-name
 远程协议的前三个位置依次为协议、地址、端口；direct/reject 只有协议位置。地址是数值 IP 或域名，端口 1–65535。
 协议词之后、第一个 `参数=值` 之前不含引号外 `=` 的项是位置参数；协议是否接受地址与端口由该协议决定，多给或少给都在编译时报错。
 未知协议与本次构建裁掉的协议报同一条 ENOTSUP（unknown or disabled in this build）。其余均为不重复的 `参数=值`。公共参数 `udp-relay` 控制配置的实际 UDP 能力：direct/reject 缺省 true，其他协议缺省 false。
-远程协议可填 `network=tcp`，缺省或空字符串均使用 TCP；其他 carrier 返回不支持。direct/reject 只接受 udp-relay。
+远程协议可填 `network=tcp`，缺省或空字符串均使用 TCP；`network=xhttp` 由 VLESS、Trojan 接受（见下文 XHTTP），其他协议在该字段返回 ENOTSUP；未知或已裁剪的 carrier 返回不支持。direct/reject 只接受 udp-relay。
 内置 `DIRECT`、`REJECT` 以及自动生成的 `GLOBAL` 是保留名称，即使裁剪对应模块也不能重新定义；节点与组共用名称空间。
 关闭 `SOLARIS_ENABLE_DIRECT` 或 `SOLARIS_ENABLE_BLOCK` 只会移除对应的内置出站。未引用它的配置仍可编译、运行；
 `mode=direct` 以及规则（含 `FINAL`）、组成员或 DNS `egress` 对已裁剪出站的引用会在对应字段报 `SOLARIS_ENOTSUP`。
@@ -73,9 +73,9 @@ HK = naive, hk.example.com, 443, username=user, password="pass", tls-server-name
 | --- | --- |
 | socks5 | 可选 `username`、`password` 必须成对出现，各为 1–255 字节；无字段表示无认证 |
 | ss | 必填 `encrypt-method`、`password`；支持现有 AEAD/2022 密钥校验。`udp-over-tcp` 缺省 false；启用时必须显式 `udp-over-tcp-version=2`，无 v1 |
-| vless | 必填 `uuid`，32 位十六进制或标准带连字符格式。`tls` 缺省 false，`encryption` 缺省/`none` 为无协议加密。`flow` 缺省/空为基础 VLESS，可用 `xtls-rprx-vision` 或 `xtls-rprx-vision-udp443`，必须有 TLS 或 VLESS encryption。`tls-server-name` 只在 TLS 开启时接受；`packet-encoding` 缺省或 `xudp` |
+| vless | 必填 `uuid`，32 位十六进制或标准带连字符格式。`tls` 缺省 false，`encryption` 缺省/`none` 为无协议加密。`flow` 缺省/空为基础 VLESS，可用 `xtls-rprx-vision` 或 `xtls-rprx-vision-udp443`，必须有 TLS 或 VLESS encryption。`tls-server-name` 只在 TLS 开启时接受；`packet-encoding` 缺省或 `xudp`；可用 `network=xhttp` |
 | anytls | 必填 `password`，可选 `tls-server-name`，始终使用 TLS（不接受 `tls` 字段）。`idle-session-timeout-ms` 与 `idle-session-check-interval-ms` 各缺省 30000，范围 1–3600000 毫秒；小值按原值生效，0 拒绝。`min-idle-session` 缺省 0，范围 0–64；每节点会话上限固定为 64 |
-| trojan | 必填 `password`（1–1024 字节），始终使用 TLS（不接受 `tls` 字段）。可选 `tls-server-name`，缺省用节点地址校验证书。`udp-relay` 缺省 `false`，显式设为 `true` 才启用 Trojan UDP |
+| trojan | 必填 `password`（1–1024 字节），始终使用 TLS（不接受 `tls` 字段）。可选 `tls-server-name`，缺省用节点地址校验证书。`udp-relay` 缺省 `false`，显式设为 `true` 才启用 Trojan UDP；可用 `network=xhttp` |
 | naive | 可选 `username`、`password`，必须成对，分别 1–255 字节；不接受控制字符，用户名另禁止冒号；都省略时不发送 Basic 认证。始终使用 TLS（不接受 `tls` 字段），`tls-server-name` 缺省用节点地址；`udp-relay` 缺省 `false`，设为 `true` 时使用 UoT v2 |
 
 密码与 SS 密钥文本上限 1024 字节，VLESS encryption 文本上限 16383 字节。
@@ -107,6 +107,52 @@ Edge = vless, proxy.example.com, 443, uuid=00112233-4455-6677-8899-aabbccddeeff,
 
 REALITY 仅使用 TLS 1.3，禁用会话恢复，不需要宿主 PEM 信任链。公钥、short ID 或客户端时钟不符合服务端要求时，或对端只返回正常站点证书时，连接失败且不发送代理数据，不回退到普通 TLS，也不实现 spider 抓取。ClientHello 使用[固定的共享出站基线](TLS_BACKEND.md#固定的出站-clienthello)，不增加指纹配置字段；不实现附加 ML-DSA 证书扩展验证。
 VLESS 可组合 Vision 与 XUDP，AnyTLS 可使用 UoT；UDP 仍须启用 `udp-relay=true`。`SOLARIS_ENABLE_REALITY=OFF` 或关闭 TLS 会裁掉 REALITY；此时配置该字段，或在不支持 TLS 的出站中填写该字段，编译返回 ENOTSUP。
+
+**XHTTP（`network=xhttp`）。** VLESS 与 Trojan 可把 TLS/REALITY 字节流换成 Xray XHTTP（splithttp），字段与行为对齐固定的 Xray v26.10.31。
+只走 HTTP/2：必须有 TLS（VLESS 需 `tls=true`）或 REALITY，ALPN 提供 Chrome 的 `h2,http/1.1`，接受 `h2` 或未选 ALPN；HTTP/2 使用固定 Chrome 159 的 SETTINGS 与头字段顺序。
+不支持 HTTP/1.1、HTTP/3、`downloadSettings`（上下行分离）与 XHTTP 入站。未选 `network=xhttp` 时 `xhttp-*` 按未知字段拒绝；仅服务端使用的 Xray 字段（如 `scMaxBufferedPosts`、`noSSEHeader`）不接受。
+
+```ini
+[Proxy]
+Edge = vless, proxy.example.com, 443, uuid=00112233-4455-6677-8899-aabbccddeeff, tls=true, tls-server-name=proxy.example.com, network=xhttp, xhttp-path=/assets, xhttp-mode=packet-up, packet-encoding=xudp, udp-relay=true
+```
+
+区间字段接受整数或 `a-b`（可用负数哨兵如 `-1`，倒序自动交换），每次使用时按 Xray `RandBetween` 取值：`[a, b)`，`a=b` 或相差 1 时取 `a`。
+
+| 字段（Xray 名） | 值与缺省 |
+| --- | --- |
+| `xhttp-host`（host） | 缺省 `tls-server-name`，再缺省节点地址；作为 `:authority`，不附加端口 |
+| `xhttp-path`（path） | 缺省 `/`，可带 `?query`；路径按 Go `EscapedPath` 转义，session/seq 放在路径时补尾部 `/`；查询须为可见 ASCII 且不含 `#` |
+| `xhttp-mode`（mode） | `auto`（缺省）、`packet-up`、`stream-up`、`stream-one`；auto 在 TLS 上为 packet-up，在 REALITY 上为 stream-one |
+| `xhttp-headers`（headers） | `名称: 值`，以 `\|` 分隔；不接受 host、content-length 与 HTTP/2 连接头。无 User-Agent 或值为 `chrome` 时加固定 Chrome 159 的 fetch 伪装头（UA、`sec-ch-ua*`、`sec-fetch-*`，以及未设置时的 accept/cache-control/pragma/priority）；其他 UA 原样发送且不加伪装；`firefox`、`safari`、`edge`、`curl`、`golang` 关键字返回 ENOTSUP |
+| `xhttp-padding-bytes`（xPaddingBytes） | 缺省 `100-1000`，不可关闭，上限 4096 |
+| `xhttp-padding-obfs-mode`（xPaddingObfsMode） | 缺省 `false`：填充放在 `Referer` URL 的 `x_padding`；`true` 时由下面三项决定 |
+| `xhttp-padding-key` / `xhttp-padding-header` | 缺省 `x_padding` / `X-Padding` |
+| `xhttp-padding-placement` | `queryInHeader`（缺省）、`header`、`cookie`、`query` |
+| `xhttp-padding-method` | `repeat-x`（缺省）、`tokenish`（base62，HPACK Huffman 长度落在目标 ±2 字节内） |
+| `xhttp-uplink-http-method`（uplinkHTTPMethod） | 缺省 `POST`，转为大写；`GET` 仅用于 packet-up |
+| `xhttp-session-id-placement` / `xhttp-seq-placement` | `path`（缺省）、`cookie`、`header`、`query`；键缺省 header 为 `X-Session`/`X-Seq`，cookie/query 为 `x_session`/`x_seq`（`xhttp-session-id-key` / `xhttp-seq-key`） |
+| `xhttp-session-id-table` / `xhttp-session-id-length` | 预置表名（`Base62`、`hex`、`number` 等）或由字母、数字、`-._~` 组成的表；组合数须不少于 2^31，长度下限大于 0、上限小于 128；不设表时为 UUIDv4 |
+| `xhttp-uplink-data-placement`（uplinkDataPlacement） | `auto`（缺省，客户端即 body）、`body`、`header`、`cookie`；后两者仅 packet-up，数据为 base64url 分片，键缺省 `X-Data`（`X-Data-0`…）/ `x_data`（`x_data_0`…），由 `xhttp-uplink-data-key` 改名 |
+| `xhttp-uplink-chunk-size`（uplinkChunkSize） | 缺省 cookie `2048-3072`、header `3000-4000`，否则同单个 POST 上限；下限不足 64 时修正为 64 |
+| `xhttp-no-grpc-header`（noGRPCHeader） | 缺省 `false`：stream-one/stream-up 的上传请求带 `Content-Type: application/grpc` |
+| `xhttp-sc-max-each-post-bytes`（scMaxEachPostBytes） | 缺省 `1000000`，下限须大于 0；每条流取一次，作为 packet-up 单个 POST 的上限 |
+| `xhttp-sc-min-posts-interval-ms`（scMinPostsIntervalMs） | 缺省 `30`；相邻 POST 的最小间隔，每次重新取值；下限不大于 0 时不等待 |
+| `xhttp-xmux-max-concurrency` | 每条连接同时承载的 XHTTP 流上限；不能与 max-connections 同时设置 |
+| `xhttp-xmux-max-connections` | 连接数未达到前总是新建连接 |
+| `xhttp-xmux-c-max-reuse-times` | 单条连接可被选中的次数 |
+| `xhttp-xmux-h-max-request-times` | 单条连接承载的 HTTP 请求数（每个 GET/POST 计一次） |
+| `xhttp-xmux-h-max-reusable-secs` | 连接建立后可被选中的秒数 |
+| `xhttp-xmux-h-keep-alive-period` | 秒；`0` 为 45 秒，负数关闭；连续该时长未收到帧即发 PING，15 秒无 ACK 关闭连接 |
+
+六个 XMUX 字段都未出现时使用 Xray 缺省：max-connections `3`、h-max-request-times `600-900`、h-max-reusable-secs `1800-3000`；出现任一字段即只用显式值，其余不限。
+XMUX 池属于每个 owner 上的出站实例，多 worker 时各自计数；没有请求的连接 300 秒后关闭，GOAWAY 或出错的连接不再被选中。
+packet-up 的写入先进入有界缓冲（容量为单个 POST 上限减 8 KiB，空缓冲总能接受一次写入），POST 按 seq 从 0 依次发送：上一个请求体写完并满足间隔后才发下一个，不等待响应；
+单个请求失败或非 200 时关闭整条流，不重放。packet-up 没有半关闭标记，shutdown 在缓冲数据全部 POST 后完成；stream-up 的上传响应结束后上传方向关闭。
+每个请求头都编在一个 HTTP/2 HEADERS 帧内（不超过 16379 字节、64 个字段）：编译时按填充、header/cookie 上传数据等最坏情况检查，超出返回 EOVERFLOW。不发送 accept-encoding。
+
+Vision 可配在 XHTTP 上。配合 VLESS encryption 时，padding 与跳过加密层的直通切换照常工作，内核 splice 不可用；没有 encryption 时与 Xray 一致不可用（Xray 出站拒绝 TCP，入站拒绝 TCP 与 XUDP Mux），
+TCP 与 UDP 打开都返回 ENOTSUP。VLESS encryption、XUDP 与 Trojan UDP 都可走 XHTTP。`SOLARIS_ENABLE_XHTTP=OFF`，或关闭 TLS、HTTP/2、共享 proxy transport 时裁掉，此时 `network=xhttp` 返回 ENOTSUP。
 
 **SS + ShadowTLS v3。** `shadow-tls-*` 字段启用此流插件；`plugin` / `plugin-opts` 不接受，也不启动外部进程。
 

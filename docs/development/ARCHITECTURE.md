@@ -119,6 +119,14 @@ DNS upstream 传输（udp/tcp/tls/https）与 outbound 一样以清单描述符�
 `src/transport/tls/security.h` 声明 `solaris_tls_security_module_t`，`modules/builtin.json` 的 `tls_security` 条目生成字段到描述符的查找表。支持 TLS 的出站在共享 `proxy_transport` 中选择并离线编译一个安全模块；无模块匹配的未知字段返回 ENOTSUP。
 安全模块提供自己的字段、编译和握手认证回调；每条连接在 owner 上创建并销毁握手状态。成功认证后仍使用原有 TLS stream，不加外层封装，不改变 Vision 的 raw 交接。普通 TLS 继续使用宿主的 PEM 信任与名称校验。
 
+### 代理网络模块契约
+
+`src/contracts/io/network.h` 定义 `solaris_proxy_network_module_t`：`network=` 的取值、自己的字段表、离线 `compile`，以及实例级 `create`/`open`/`retain`/`retire`/`release`。
+`modules/builtin.json` 的 `proxy_network` 条目生成按名称查找的静态表（当前仅 XHTTP）。通用编译器只认 `network=tcp`（或空）与已登记的名称；名称保留在视图中交给出站，
+出站在字段表中列出 `network` 才接受，否则在该字段报 ENOTSUP。共享 `proxy_transport` 一并校验并编译所选网络的字段，`create` 拿到不含网络的 TLS/REALITY 传输副本，
+`solaris_proxy_transport_open` 改由网络实例返回字节流；协议适配层（VLESS、Trojan 及其 datagram 后端）无需 XHTTP 分支。实例由传输引用计数持有内存，由自己的 scope 持有 I/O，
+出站退休时 `retire` 关闭空闲连接、拒绝新流，已有流自然排空。网络流不提供 raw 能力，Vision 的直通切换只发生在其上方的 VLESS encryption 层。
+
 ### 策略组模块契约
 
 `src/contracts/policy/group.h` 定义 5 成员 `solaris_group_module_t`：`name`、`needs`、`compile`、`choose`、`free_config`。
@@ -235,12 +243,13 @@ Shadowsocks 和 VLESS 分别在 `src/adapters/outbound/shadowsocks/`、`src/adap
 | AnyTLS | 协议握手/帧与 session 调度分开 | 通过 session 子流接入共享 UoT |
 | Trojan | `src/adapters/outbound/trojan/` 内编译凭据并实现请求、分帧；复用共享出站 TLS | Trojan 帧保留在协议模块；共享流式 datagram 后端管理队列、背压与关闭 |
 | NaiveProxy | `src/adapters/outbound/naive/` 实现 CONNECT 头、认证和 padding codec；组合共享出站 TLS、HTTP/2 client、session pool 与 record filter | 经 CONNECT 子流接入共享 UoT v2，不拨号到 UoT 特殊目标 |
+| XHTTP（代理网络） | `src/transport/xhttp/` 的 config/request/pool/stream：字段编译、请求头与填充、XMUX 连接池（HTTP/2 client）、三种模式的单条字节流 | 不改变上层封装：VLESS 仍用 XUDP、Trojan 仍用自身 UDP 帧 |
 
 裸 VLESS 指没有 VLESS encryption、没有 Vision flow 的基础协议，可使用已声明的 plain/TLS carrier。VLESS encryption 是协议自身的加密层，Vision 是 flow 行为，两者不能用普通 TLS 的实现代替；允许的组合分别声明和验证。Vision 所需的 raw 切换由中立 transport 的窄能力接口提供，禁止访问 TLS 后端私有结构。协议依据见 [Project X 的 encryption/flow 定义](https://xtls.github.io/config/outbounds/vless.html)。
 
 UoT/XUDP 的线格式 codec 与有界流式 datagram 生命周期放在共享层；adapter 负责选择封装、协议请求和承载。UoT 不能放入 AnyTLS 私有目录后供 Shadowsocks 反向引用。SS 的原生 UDP 与 UoT 共用 datagram 契约，但分别拥有对应封装、背压和错误路径；失败不静默切换方案。参考 [VLESS XUDP 配置](https://sing-box.sagernet.org/configuration/outbound/vless/)、[SS UoT 配置](https://sing-box.sagernet.org/configuration/outbound/shadowsocks/) 与 [UoT 线格式](https://sing-box.sagernet.org/configuration/shared/udp-over-tcp/)。
 
-共享 `http2` 模块（`src/transport/http2/`、`SOLARIS_ENABLE_HTTP2`）拥有私有 nghttp2 依赖。其 owner 内 client 接口在任意流载体上建立 prior-knowledge HTTP/2（包括明文 h2c），接受调用方头字段，管理请求体、响应头/响应体、双级流控、RST/GOAWAY 与关闭排空。TLS、ALPN 和代理语义均由调用方决定；Chrome 模板可独立选择。Naive 已接入，下一计划消费者为 XHTTP；DoH 目前仅共享依赖并保留自身 session 实现。关闭 HTTP/2 会裁掉依赖它的模块，无消费者时亦不构建、不链接 nghttp2。
+共享 `http2` 模块（`src/transport/http2/`、`SOLARIS_ENABLE_HTTP2`）拥有私有 nghttp2 依赖。其 owner 内 client 接口在任意流载体上建立 prior-knowledge HTTP/2（包括明文 h2c），接受调用方头字段，管理请求体、响应头/响应体、双级流控、RST/GOAWAY 与关闭排空。TLS、ALPN 和代理语义均由调用方决定；Chrome 模板可独立选择。Naive 与 XHTTP 已接入（XHTTP 另用每连接头块上限与 PING 保活选项，均缺省关闭）；完整响应后的 `RST_STREAM(NO_ERROR)` 按 RFC 9113 §8.1 结束请求而非报错。DoH 目前仅共享依赖并保留自身 session 实现。关闭 HTTP/2 会裁掉依赖它的模块，无消费者时亦不构建、不链接 nghttp2。
 
 这些是目标边界；未实现组合不发布能力、不接受后忽略配置。实际支持项见 [兼容矩阵](COMPATIBILITY.md)，M1 的逐项验收见 [开发计划](DEVELOPMENT_PLAN.md)。
 
