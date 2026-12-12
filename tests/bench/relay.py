@@ -26,7 +26,12 @@ sys.path.insert(0, str(SUPPORT / 'outbound'))
 from vless_peers import UUID
 from shadowsocks.peers import password
 
-CASES = ('tcp', 'tcp-bulk', 'udp', 'ss', 'ss2022', 'vless-tls', 'vless-vision', 'tun-tcp', 'tun-udp', 'dns')
+# Xray-served VLESS over TLS: raw baseline, then each XHTTP uplink mode on HTTP/2.
+XRAY_CASES = {'vless-xray-tls': None, 'vless-xhttp-packet': 'packet-up', 'vless-xhttp-up': 'stream-up',
+              'vless-xhttp-one': 'stream-one'}
+CASES = ('tcp', 'tcp-bulk', 'udp', 'ss', 'ss2022', 'vless-tls', 'vless-vision', *XRAY_CASES, 'tun-tcp', 'tun-udp',
+         'dns')
+TLS_CASES = {'vless-tls', 'vless-vision', *XRAY_CASES}
 LOCAL = '127.0.0.1'
 CLIENT_IP = '10.12.0.2'
 MIB = 1024 * 1024
@@ -260,7 +265,7 @@ def reference_peer(binary, root, config, reservations):
 
 def peers(args, root, stack, selected):
     nodes, tls_client = {}, None
-    if selected & {'vless-tls', 'vless-vision'}:
+    if selected & TLS_CASES:
         key, cert, conf = (root / name for name in ('key.pem', 'cert.pem', 'cert.cnf'))
         conf.write_text('[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=localhost\n'
                         '[ext]\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n')
@@ -289,6 +294,27 @@ def peers(args, root, stack, selected):
                                  'flow=xtls-rprx-vision')
     else:
         inner = None
+    xray = sorted(selected & set(XRAY_CASES))
+    if xray:
+        inbounds, reservations = [], []
+        for case in xray:
+            reservation = reserved(stack)
+            reservations.append(reservation)
+            port = reservation.getsockname()[1]
+            mode = XRAY_CASES[case]
+            stream = {'network': 'xhttp' if mode else 'raw', 'security': 'tls',
+                      'tlsSettings': {'certificates': [{'certificateFile': str(cert), 'keyFile': str(key)}]}}
+            nodes[case] = f'vless, {LOCAL}, {port}, uuid={UUID}, tls=true, tls-server-name=localhost'
+            if mode:
+                stream['xhttpSettings'] = {'path': '/bench', 'mode': 'auto'}
+                nodes[case] += f', network=xhttp, xhttp-path=/bench, xhttp-mode={mode}'
+            inbounds.append({'listen': LOCAL, 'port': port, 'protocol': 'vless', 'streamSettings': stream,
+                             'settings': {'clients': [{'id': UUID}], 'decryption': 'none'}})
+        config = {'log': {'loglevel': 'warning'}, 'inbounds': inbounds,
+                  'outbounds': [{'protocol': 'freedom', 'streamSettings': {'sockopt': {'domainStrategy': 'UseIPv4'}},
+                                 'settings': {'finalRules': [{'action': 'allow', 'network': 'tcp',
+                                                              'ip': ['127.0.0.1/32']}]}}]}
+        stack.enter_context(reference_peer(args.xray, root / 'xray-network', config, reservations))
     inbounds, reservations = [], []
     for case in sorted(selected & {'ss', 'ss2022', 'vless-tls'}):
         reservation = reserved(stack)
@@ -580,7 +606,7 @@ def tun_run(host, case, destination, flows, scale, batch):
 
 def workload(args, case, workers, flows, root, nodes, cert, target, targets, upstream, inner_tls, iteration):
     configuration_text = configuration(case, workers, nodes, upstream)
-    cert = cert if case in ('vless-tls', 'vless-vision') else None
+    cert = cert if case in TLS_CASES else None
     with Host(args, workers, configuration_text, cert, root, args.tun_fd and case.startswith('tun-')) as host:
         listeners = host.listeners()
         ports, owners = zip(*listeners)
@@ -679,9 +705,9 @@ def main():
         if not args.sing_box:
             parser.error('--sing-box is required for ss, ss2022 and vless-tls')
         print(reference_version(args.sing_box, lock['reference_sing_box']['version']), file=sys.stderr)
-    if 'vless-vision' in selected:
+    if set(selected) & {'vless-vision', *XRAY_CASES}:
         if not args.xray:
-            parser.error('--xray is required for vless-vision')
+            parser.error('--xray is required for vless-vision and the Xray-served VLESS cases')
         print(reference_version(args.xray, lock['reference_xray']['version']), file=sys.stderr)
     with contextlib.ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='solaris-bench-')))

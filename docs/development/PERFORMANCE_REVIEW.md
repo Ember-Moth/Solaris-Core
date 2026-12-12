@@ -272,6 +272,28 @@ Linux `ss` 1/8 流的 TX/MiB **670 [635–688] → 538 [509–544] / 653 [600–
 原矩阵的 8 流 Direct 对照触发 Linux 吞吐/CPU 门槛，原结果不替换。该路径不走任何改动层，Linux 的 TCP/relay/SOCKS5 入站目标文件反汇编一致，包数及分配稳定。等量独立 5 对复测，Linux 纯 A/A 吞吐配对 −7.3% [−12.5%, +24.5%]；Direct A/B 的吞吐和 CPU 配对分别为 −0.3% [−10.7%, +11.9%]、+1.3% [−5.2%, +5.3%]；macOS 为 +0.7% [−4.6%, +4.7%]、−1.4% [−3.9%, −0.8%]。原对照异常未复现，不把它归因为加密层变化，也不改写原门槛结果。
 
 macOS 全量 151/151、ASan/UBSan 相关与协议合约 44/44；MinGW x64 `OPENSSL_NO_ASM=ON` 链接通过。Linux 非 root 的 curl 证书检查和 SOCKS5 IPv6 `localhost` 两个已知环境项仍失败；排除两项复测为 148 通过、1 项 TProxy 特权合约跳过。DoT 对端 EOF 观察一次竞态，单独和全量排除复测均通过。
+
+### 6. XHTTP 基线（未优化）
+
+`relay.py` 另有四个由同一个固定 Xray 26.10.31 进程服务的 VLESS+TLS 用例，只差网络层：`vless-xray-tls`（raw 对照）、`vless-xhttp-up`、`vless-xhttp-one`、`vless-xhttp-packet`（HTTP/2 XHTTP，XMUX 与 padding 取缺省，服务端 `mode=auto`）。
+
+```sh
+python3 tests/bench/relay.py "$H" --cases vless-xray-tls,vless-xhttp-up,vless-xhttp-one,vless-xhttp-packet \
+  --workers 1 --flows 1,8,64 --repeats 5 --xray build/reference-tools/main > xhttp.jsonl
+```
+
+macOS arm64，RelWithDebInfo `aa9e2bb`，1 worker，每格 5 次，64 KiB 往返回显的中位数。客户端、Xray 和宿主同机，单格范围很宽（如 raw 单流 103–208 MiB/s），不是成对 A/B。
+
+| 用例 | MiB/s（1 / 8 / 64 流） | CPU ms/MiB（1 / 8 / 64） | p50 µs（1 / 8 / 64） |
+| --- | ---: | ---: | ---: |
+| raw TLS（对照） | 117 / 227 / 247 | 3.82 / 3.13 / 3.62 | 257 / 676 / 6029 |
+| stream-up | 88 / 203 / 164 | 7.03 / 4.44 / 5.08 | 283 / 582 / 5277 |
+| stream-one | 81 / 175 / 172 | 6.58 / 4.96 / 4.88 | 283 / 599 / 5540 |
+| packet-up | 2.0 / 15.8 / 128 | 8.59 / 6.07 / 5.94 | 31509 / 31747 / 31106 |
+
+- stream-up / stream-one 的吞吐为对照的 69–90%（1–8 流）与 66–70%（64 流），每 MiB 宿主 CPU 多 35–84%；p50 不高于对照的 1.1 倍，引擎峰值与 RSS 持平。
+- packet-up 每轮约 31.5 ms：缺省 `scMinPostsIntervalMs=30`（与 Xray 一致）使每次往返都等到下一次 POST 的间隔，吞吐约为流数 × 64 KiB / 30 ms，不是丢包或排队。单向大块上传的上限约为每流 1,000,000 B / 30 ms，本工具未测。
+- 额外 CPU 未采样分摊。HTTP/2 client 当前每次复制一段 nghttp2 输出、同时只有一笔写在途，尚未做第 5 节的同轮提交。
 ## TUN 真实链路测量
 
 **状态：真实 TUN 基线 160/160、独立原型 A/B + 采样/丢包 602/602 次成功；合并实现的真实 TUN A/B 201/201 次成功，全部验收门槛通过（见本节末尾）。** Linux aarch64 Lima VM（6 vCPU，Ubuntu、7.3.0-9、GCC 15.3），RelWithDebInfo，veth MTU 固定 1500。VM/宿主同时有其它构建和基准，范围反映共享环境波动。上面的 SDK 合成 peer 数字不是本节基线。
