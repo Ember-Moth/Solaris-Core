@@ -139,6 +139,7 @@ struct solaris_config_request {
     size_t source_count;
     void *trust;
     size_t trust_length;
+    uint32_t trust_flags; /* backend flags (solaris_tls_trust_flags) */
     uint32_t fakeip_flags;
     solaris_buffer_t *fakeip_checkpoint;
     solaris_fakeip_checkpoint_manifest_t fakeip_manifest;

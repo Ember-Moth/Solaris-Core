@@ -75,8 +75,10 @@ def main(binary):
             plain = f'http://127.0.0.1:{ports[False]}/secure'
             secure = f'https://127.0.0.1:{ports[True]}/secure'
             wrong_host = f'https://localhost:{ports[True]}/secure'
+            # No PEM: the OS store alone rejects the ephemeral CA (EACCESS), or
+            # EINVAL at submission in a build without tls_system_roots.
             for url, trust, expected in [(plain, '-', 0), (secure, 'trusted.pem', 0),
-                                         (secure, '-', -1), (secure, 'invalid.pem', -1),
+                                         (secure, '-', 999), (secure, 'invalid.pem', -1),
                                          (secure, 'untrusted.pem', 999), (wrong_host, 'trusted.pem', 999)]:
                 previous_failures = len(handshake_failures)
                 previous_requests = len(requests)

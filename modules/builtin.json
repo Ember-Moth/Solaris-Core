@@ -215,6 +215,15 @@
       ]
     },
     {
+      "name": "tls_system_roots",
+      "option": "SOLARIS_ENABLE_TLS_SYSTEM_ROOTS",
+      "tls_roots": "solaris_system_tls_roots",
+      "sources": ["src/transport/tls/system_roots.c"],
+      "dependencies": [],
+      "requires": ["tls"],
+      "prune_without": ["tls"]
+    },
+    {
       "name": "reality",
       "option": "SOLARIS_ENABLE_REALITY",
       "tls_security": "solaris_tls_security_reality",
@@ -964,7 +973,7 @@
   ],
   "abi": {
     "version": 1,
-    "headers_sha256": "606ebb1e5670c2131947f543a057979c60069a759bd3872a34fbb19e0d5912d3"
+    "headers_sha256": "0fb5dee8fe5476ed1db9d871abcb3657fe3a2bf6b60feccff8ac7c2f391a73d0"
   },
   "exports": [
     "solaris_engine_create",

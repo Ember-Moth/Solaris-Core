@@ -17,8 +17,10 @@ typedef struct solaris_probe_options {
     uint64_t target_id;
     uint64_t timeout_ms;
     const char *url;
+    /* As for prepare: SOLARIS_TRUST_PEM_MAX_BYTES and trust_flags (engine.h). */
     const void *trust_pem;
     size_t trust_length;
+    uint32_t trust_flags;
 } solaris_probe_options_t;
 
 typedef struct solaris_probe_result {
@@ -48,13 +50,14 @@ SOLARIS_API void solaris_probe_options_init(solaris_probe_options_t *options);
  * Thread-safe, cancelable through solaris_engine_cancel. One HTTP(S) HEAD
  * request; complete 2xx/3xx response headers plus a completed write mean
  * success. No redirects, retries or body throughput measurement. The timeout
- * defaults to 5000 ms. The URL (at most 2048 bytes) and PEM (at most 256 KiB)
- * are copied before acceptance. HTTPS requires explicit trust; there is no
- * implicit system trust. Accepted work completes once after cleanup, including
- * cancellation and engine stop/destroy. The OPERATION event's config_revision
- * is zero: only the typed result identifies the observed configuration. PROBE
- * traffic is counted apart from USER logical bytes. Without the probe module
- * in the build this returns ENOTSUP and accepts nothing.
+ * defaults to 5000 ms. The URL (at most 2048 bytes) and PEM are copied before
+ * acceptance. HTTPS trusts the operating system's store plus the PEM when the
+ * build has the tls_system_roots module, else requires the PEM. Accepted work
+ * completes once after cleanup, including cancellation and engine stop/destroy.
+ * The OPERATION event's config_revision is zero: only the typed result
+ * identifies the observed configuration. PROBE traffic is counted apart from
+ * USER logical bytes. Without the probe module in the build this returns
+ * ENOTSUP and accepts nothing.
  */
 SOLARIS_API solaris_status_t solaris_engine_probe(solaris_engine_t *engine, const solaris_probe_options_t *options,
     solaris_probe_callback_t callback, void *context, uint64_t *operation_id, solaris_error_t *error);

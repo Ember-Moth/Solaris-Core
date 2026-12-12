@@ -40,7 +40,7 @@ set(solaris_stream_plugin_entries "")
 set(solaris_proxy_network_symbols)
 set(solaris_proxy_network_entries "")
 string(APPEND solaris_registry_declarations "#include \"contracts/io/network.h\"\n")
-string(APPEND solaris_registry_declarations "#include \"transport/tls/security.h\"\n#include \"transport/tls/tls.h\"\n")
+string(APPEND solaris_registry_declarations "#include \"transport/tls/security.h\"\n#include \"transport/tls/tls.h\"\n#include \"transport/tls/roots.h\"\n")
 set(solaris_tls_backend "NULL")
 set(solaris_tls_security_symbols)
 set(solaris_tls_security_entries "")
@@ -53,6 +53,7 @@ set(solaris_dns_config "NULL")
 set(solaris_dns_runtime "NULL")
 set(solaris_chain_config "NULL")
 set(solaris_chain_runtime "NULL")
+set(solaris_tls_roots "NULL")
 set(solaris_tun_backend_symbols)
 set(solaris_tun_backend_entries "")
 string(APPEND solaris_registry_declarations "#include \"contracts/inbound/tun_stack.h\"\n")
@@ -213,7 +214,8 @@ foreach(index RANGE 0 ${solaris_module_last})
     set(solaris_port_type_dns_runtime solaris_dns_runtime_t)
     set(solaris_port_type_chain_config solaris_chain_config_t)
     set(solaris_port_type_chain_runtime solaris_chain_runtime_t)
-    foreach(port IN ITEMS dns_config dns_runtime chain_config chain_runtime)
+    set(solaris_port_type_tls_roots solaris_tls_roots_t)
+    foreach(port IN ITEMS dns_config dns_runtime chain_config chain_runtime tls_roots)
         string(JSON symbol ERROR_VARIABLE no_symbol GET "${solaris_manifest}" modules ${index} ${port})
         if(NOT no_symbol)
             if(NOT symbol MATCHES "^solaris_[a-z0-9_]+_${port}$" OR NOT solaris_${port} STREQUAL "NULL")
@@ -425,6 +427,7 @@ file(APPEND "${PROJECT_BINARY_DIR}/generated/solaris_builtin_modules.c"
     "const solaris_dns_runtime_t *const solaris_dns_runtime = ${solaris_dns_runtime};\n"
     "const solaris_chain_config_t *const solaris_chain_config = ${solaris_chain_config};\n"
     "const solaris_chain_runtime_t *const solaris_chain_runtime = ${solaris_chain_runtime};\n"
+    "const solaris_tls_roots_t *const solaris_tls_roots = ${solaris_tls_roots};\n"
     "\nstatic const solaris_engine_service_t *const engine_services[] = {\n${solaris_engine_service_entries}    NULL\n};\n"
     "\nstatic const solaris_tun_backend_t *const tun_backends[] = {\n${solaris_tun_backend_entries}    NULL\n};\n")
 file(APPEND "${PROJECT_BINARY_DIR}/generated/solaris_builtin_modules.c" [=[

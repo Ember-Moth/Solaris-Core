@@ -50,11 +50,21 @@ typedef struct solaris_tls_open_options {
     const solaris_buffer_t *auth_config;
 } solaris_tls_open_options_t;
 
-/* Immutable, shareable trust configuration. PEM roots are copied/parsed now;
- * no network/filesystem I/O or implicit system trust lookup. At least one CA
- * is required. TLS >= 1.2; chain and DNS/IP identity verification are mandatory.
+/* Immutable, shareable trust configuration. PEM roots (at most
+ * SOLARIS_TRUST_PEM_MAX_BYTES) are copied/parsed now. With
+ * SOLARIS_TLS_TRUST_SYSTEM the operating system's store (roots.h) is trusted
+ * too and the PEM may be empty: platforms that list their roots add them now,
+ * which may read files once per process, so create contexts off owner loops;
+ * the others evaluate each server chain on the owner loop's thread pool. Without
+ * the flag at least one PEM CA is required (EINVAL); ENOTSUP when the flag
+ * brings no roots and the PEM is empty. TLS >= 1.2; chain and DNS/IP identity
+ * verification are mandatory and the ClientHello does not depend on the trust.
  * BoringSSL's internal allocations are not part of the Solaris buffer budget.
  * SSL handshake size and BIO capacity are bounded independently. */
+enum { SOLARIS_TLS_TRUST_SYSTEM = 1u };
+solaris_status_t solaris_tls_context_create_ex(solaris_budget_t *budget,
+    const void *ca_pem, size_t ca_pem_length, uint32_t flags, solaris_tls_context_t **out);
+/* PEM only: solaris_tls_context_create_ex with no flags. */
 solaris_status_t solaris_tls_context_create(solaris_budget_t *budget,
     const void *ca_pem, size_t ca_pem_length, solaris_tls_context_t **out);
 void solaris_tls_context_retain(solaris_tls_context_t *context);
@@ -99,7 +109,7 @@ int solaris_tls_set_chrome_verify_prefs(struct ssl_st *ssl, int allow_ed25519);
  * non-null trust context always came from the registered backend. */
 typedef struct solaris_tls_backend {
     solaris_status_t (*create_context)(solaris_budget_t *budget,
-        const void *ca_pem, size_t ca_pem_length, solaris_tls_context_t **out);
+        const void *ca_pem, size_t ca_pem_length, uint32_t flags, solaris_tls_context_t **out);
     void (*retain_context)(solaris_tls_context_t *context);
     void (*release_context)(solaris_tls_context_t *context);
     solaris_status_t (*open)(solaris_executor_t *owner, solaris_tls_context_t *context,

@@ -104,7 +104,7 @@ def run(args, root, cleanup):
         return listeners
 
     try:
-        runtime.prepare(0, conf(), ephemeral=True, expected=-1)  # TLS always requires host trust
+        runtime.prepare(0, conf(), ephemeral=True, expected=-1)  # the PEM-only host has no trust yet
         runtime.command('Y', cert.read_bytes())
         listeners = activate()
         assert listeners['web']['worker'] != listeners['socks']['worker']

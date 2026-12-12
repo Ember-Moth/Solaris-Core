@@ -253,3 +253,14 @@ if("blake3" IN_LIST SOLARIS_DEPENDENCIES)
     endforeach()
     list(APPEND SOLARIS_PRIVATE_LIBRARIES solaris_blake3)
 endif()
+
+# Operating-system libraries of enabled modules. Linked like the private
+# dependencies; a static package exports them as link-only requirements.
+set(SOLARIS_SYSTEM_LIBRARIES)
+if("tls_system_roots" IN_LIST solaris_enabled_modules)
+    if(APPLE)
+        list(APPEND SOLARIS_SYSTEM_LIBRARIES "-framework CoreFoundation" "-framework Security")
+    elseif(WIN32)
+        list(APPEND SOLARIS_SYSTEM_LIBRARIES crypt32)
+    endif()
+endif()

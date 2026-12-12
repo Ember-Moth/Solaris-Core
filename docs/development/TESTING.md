@@ -136,6 +136,10 @@ build-fuzz/solaris_parser_fuzz build-fuzz/corpus build-fuzz/seeds -dict=tests/fu
 TLS 基线和补丁有独立的 `tls_patch_contract`、`tls_recipe_contract`，范围见 [TLS 后端](TLS_BACKEND.md)。
 `tls_contract` 包含确定性的停止边界：底层 open 已通知 TLS、握手 pump 已排队，此时先关闭 admission，
 确认 scope 取消先于 pump 推进，accepted open 返回 ECANCELLED 且实际回调/资源全部排空。
+`tls_system_roots_contract` 用一次性 CA（不在任何系统库中）和本机 TLS 服务端验证系统信任库：列出根证书的平台（ubuntu、Windows）
+从系统库读到非空且每进程只读一次的根证书集合；macOS 检查系统锚点非空，并确认 Security.framework 拒绝只由该 CA 签发的链。
+三个平台都验证只用 PEM、PEM 追加到系统库、超过 256 KiB 的 PEM 握手成功，只用系统库则以 EACCESS 失败（Apple 经线程池评估），
+并检查 4 MiB 上限与预算回收。裁掉 `tls_system_roots` 的构建运行同一测试，确认只有 PEM 信任。
 
 Xray 的 UDP 测试目标使用 `tests/support/loopback.py` 在 IPv4/IPv6 同时预留端口，防止 macOS
 双栈临时端口与单族回显 socket 重合。回显检测到源端口等于目标端口即停止并报错，不允许形成自回环洪泛。

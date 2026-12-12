@@ -1,6 +1,7 @@
 #include "runtime/config/worker.h"
 #include "support/runtime/event.h"
 #include "solaris_builtin_modules.h"
+#include "transport/tls/tls.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,7 +77,7 @@ static solaris_config_module_set_t *make_set(solaris_budget_t *budget, const cha
 {
     solaris_config_t *image = config(input);
     solaris_config_module_set_t *set;
-    CHECK(solaris_config_module_set_create(budget, image, NULL, 0, &set, NULL) == SOLARIS_OK);
+    CHECK(solaris_config_module_set_create(budget, image, NULL, 0, 0, &set, NULL) == SOLARIS_OK);
     solaris_config_release(image);
     return set;
 }
@@ -453,21 +454,21 @@ static void module_sets(solaris_budget_t *budget, allocations_t *a)
     "FINAL,DIRECT\n");
     size_t baseline = solaris_budget_used(budget);
     solaris_config_module_set_t *set = NULL;
-    CHECK(solaris_config_module_set_create(budget, image, NULL, 0, &set, NULL) == SOLARIS_OK);
+    CHECK(solaris_config_module_set_create(budget, image, NULL, 0, 0, &set, NULL) == SOLARIS_OK);
     CHECK(solaris_config_module_set_image(set) == image);
     solaris_config_module_set_retain(set);
     solaris_config_module_set_release(set);
     solaris_config_module_set_release(set);
     CHECK(solaris_budget_used(budget) == baseline);
     atomic_store(&a->calls, 0);
-    CHECK(solaris_config_module_set_create(budget, image, NULL, 0, &set, NULL) == SOLARIS_OK);
+    CHECK(solaris_config_module_set_create(budget, image, NULL, 0, 0, &set, NULL) == SOLARIS_OK);
     size_t count = atomic_load(&a->calls);
     solaris_config_module_set_release(set);
     for (size_t fail = 1; fail <= count; ++fail) {
         atomic_store(&a->calls, 0);
         atomic_store(&a->fail, fail);
         set = (void *)1;
-        CHECK(solaris_config_module_set_create(budget, image, NULL, 0, &set, NULL) == SOLARIS_ENOMEM && !set);
+        CHECK(solaris_config_module_set_create(budget, image, NULL, 0, 0, &set, NULL) == SOLARIS_ENOMEM && !set);
         atomic_store(&a->fail, 0);
         CHECK(solaris_budget_used(budget) == baseline);
     }
@@ -512,13 +513,24 @@ static void tls_sets(solaris_budget_t *budget, allocations_t *a)
     solaris_config_module_set_t *set = (void *)1;
     solaris_error_t error;
     size_t baseline = solaris_budget_used(budget);
-    CHECK(solaris_config_module_set_create(budget, image, NULL, 0, &set, &error) == SOLARIS_EINVAL && !set &&
+    CHECK(solaris_config_module_set_create(budget, image, NULL, 0, 0, &set, &error) == SOLARIS_EINVAL && !set &&
           strstr(error.message, "node secured at 6:") && strstr(error.message, "host TLS trust bundle is required"));
-    CHECK(solaris_config_module_set_create(budget, image, "invalid trust", 13, &set, &error) == SOLARIS_EINVAL && !set &&
+    CHECK(solaris_config_module_set_create(budget, image, "invalid trust", 13, 0, &set, &error) == SOLARIS_EINVAL && !set &&
           strstr(error.message, "invalid"));
+#if SOLARIS_HAS_TLS_SYSTEM_ROOTS
+    /* The operating system's store needs no host PEM; a bad PEM still fails. */
+    CHECK(solaris_config_module_set_create(budget, image, NULL, 0, SOLARIS_TLS_TRUST_SYSTEM, &set, &error) == SOLARIS_OK &&
+          solaris_config_module_set_trust(set));
+    solaris_config_module_set_release(set);
+    CHECK(solaris_config_module_set_create(budget, image, trust_pem, sizeof(trust_pem) - 1, SOLARIS_TLS_TRUST_SYSTEM, &set,
+                                           &error) == SOLARIS_OK && solaris_config_module_set_trust(set));
+    solaris_config_module_set_release(set);
+    CHECK(solaris_config_module_set_create(budget, image, "invalid trust", 13, SOLARIS_TLS_TRUST_SYSTEM, &set, &error) ==
+              SOLARIS_EINVAL && !set);
+#endif
     CHECK(solaris_budget_used(budget) == baseline);
     atomic_store(&a->calls, 0);
-    CHECK(solaris_config_module_set_create(budget, image, trust_pem, sizeof(trust_pem) - 1, &set, &error) ==
+    CHECK(solaris_config_module_set_create(budget, image, trust_pem, sizeof(trust_pem) - 1, 0, &set, &error) ==
           SOLARIS_OK);
     size_t one = atomic_load(&a->calls);
     size_t count;
@@ -545,7 +557,7 @@ static void tls_sets(solaris_budget_t *budget, allocations_t *a)
 #endif
     );
     atomic_store(&a->calls, 0);
-    CHECK(solaris_config_module_set_create(budget, image, trust_pem, sizeof(trust_pem) - 1, &set, &error) ==
+    CHECK(solaris_config_module_set_create(budget, image, trust_pem, sizeof(trust_pem) - 1, 0, &set, &error) ==
           SOLARIS_OK);
     CHECK(atomic_load(&a->calls) == one && solaris_config_module_set_trust(set));
 #if SOLARIS_HAS_VLESS
@@ -560,17 +572,17 @@ static void tls_sets(solaris_budget_t *budget, allocations_t *a)
     /* HTTPS checks require trust even without any TLS outbound. */
     image = config("[General]\nconfig-version=1\nmode=direct\n"
                    "[Proxy Group]\nHealth=url-test,DIRECT,url=https://example.test/\n");
-    CHECK(solaris_config_module_set_create(budget, image, NULL, 0, &set, &error) == SOLARIS_EINVAL && !set &&
+    CHECK(solaris_config_module_set_create(budget, image, NULL, 0, 0, &set, &error) == SOLARIS_EINVAL && !set &&
           strstr(error.message, "HTTPS health probes"));
     atomic_store(&a->calls, 0);
-    CHECK(solaris_config_module_set_create(budget, image, trust_pem, sizeof(trust_pem) - 1, &set, &error) == SOLARIS_OK);
+    CHECK(solaris_config_module_set_create(budget, image, trust_pem, sizeof(trust_pem) - 1, 0, &set, &error) == SOLARIS_OK);
     CHECK(atomic_load(&a->calls) == one && solaris_config_module_set_trust(set));
     solaris_config_module_set_release(set);
     solaris_config_release(image);
 #endif
     /* No node or group needs trust: host PEM is ignored. */
     image = config("[General]\nconfig-version = 1\nmode = direct\n");
-    CHECK(solaris_config_module_set_create(budget, image, "unused", 6, &set, &error) == SOLARIS_OK);
+    CHECK(solaris_config_module_set_create(budget, image, "unused", 6, 0, &set, &error) == SOLARIS_OK);
     CHECK(!solaris_config_module_set_trust(set));
     solaris_config_module_set_release(set);
     solaris_config_release(image);

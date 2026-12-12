@@ -158,6 +158,11 @@ jobs:
             block: "ON"
             protocols: "ON"
             proxy_chain: "OFF"
+          # Without the operating system's trust store: host PEM only.
+          - direct: "ON"
+            block: "ON"
+            protocols: "ON"
+            tls_system_roots: "OFF"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/llvm
@@ -189,6 +194,7 @@ jobs:
           -DSOLARIS_ENABLE_WS=${{ matrix.ws || 'ON' }} -DSOLARIS_ENABLE_HTTPUPGRADE=${{ matrix.httpupgrade || 'ON' }}
           -DSOLARIS_ENABLE_GRPC=${{ matrix.grpc || 'ON' }}
           -DSOLARIS_ENABLE_PROXY_CHAIN=${{ matrix.proxy_chain || 'ON' }}
+          -DSOLARIS_ENABLE_TLS_SYSTEM_ROOTS=${{ matrix.tls_system_roots || 'ON' }}
       - name: Build
         run: cmake --build build --parallel
       - name: Verify registry, symbols, and installed consumer

@@ -2,7 +2,7 @@
 #include "contracts/dns/module.h"
 #include "dns/listener/listener.h"
 #include "api/engine/fakeip.h"
-#include "transport/tls/tls.h"
+#include "transport/tls/roots.h"
 #include "api/common/error.h"
 #include <assert.h>
 #include <string.h>
@@ -154,13 +154,15 @@ static solaris_status_t dns_create_trust(solaris_config_request_t *request, sola
      * encrypted connection pools across trust changes. */
     if (!solaris_tls_backend)
         return solaris_error_set(&request->error, SOLARIS_ENOTSUP, 0, "encrypted DNS is disabled in this build");
-    if (!request->trust_length)
+    if (!request->trust_length && !(request->trust_flags & SOLARIS_TLS_TRUST_SYSTEM))
         return solaris_error_set(&request->error, SOLARIS_EINVAL, 0,
                                  "encrypted DNS upstreams require a host TLS trust bundle");
-    solaris_status_t rc =
-        solaris_tls_backend->create_context(request->manager->budget, request->trust, request->trust_length, out);
+    solaris_status_t rc = solaris_tls_backend->create_context(request->manager->budget, request->trust,
+                                                              request->trust_length, request->trust_flags, out);
     if (rc != SOLARIS_OK)
-        return solaris_error_set(&request->error, rc, 0, "invalid host TLS trust bundle for DNS upstreams");
+        return solaris_error_set(&request->error, rc, 0,
+                                 rc == SOLARIS_ENOTSUP ? "no TLS roots for DNS upstreams"
+                                                       : "invalid host TLS trust bundle for DNS upstreams");
     return SOLARIS_OK;
 }
 static solaris_status_t dns_create_egress(solaris_config_request_t *request, solaris_dns_egress_t *out)

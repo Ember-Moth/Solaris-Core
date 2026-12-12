@@ -2,6 +2,7 @@
 #include "runtime/engine/internal.h"
 #include "support/runtime/event.h"
 #include "support/runtime/files.h"
+#include "transport/tls/roots.h"
 #include "transport/tls/security.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -110,7 +111,8 @@ static void resumption(capture_t *capture, const char *pem, size_t length)
     CHECK(solaris_engine_create(&options, NULL, &engine, NULL) == SOLARIS_OK);
     solaris_budget_t *budget = solaris_runtime_budget(engine);
     solaris_tls_context_t *trust = NULL, *other_trust = NULL;
-    CHECK(solaris_tls_context_create(budget, pem, length, &trust) == SOLARIS_OK);
+    /* The operating system's store (when built) changes no wire byte. */
+    CHECK(solaris_tls_context_create_ex(budget, pem, length, solaris_tls_trust_flags(0), &trust) == SOLARIS_OK);
     CHECK(solaris_tls_context_create(budget, pem, length, &other_trust) == SOLARIS_OK);
     uint64_t operation;
     CHECK(solaris_engine_start(engine, &operation, NULL) == SOLARIS_OK);
@@ -153,7 +155,7 @@ int main(int argc, char **argv)
     }
     solaris_budget_t *budget = NULL;
     CHECK(solaris_budget_create(1024u * 1024u, NULL, &budget) == SOLARIS_OK);
-    CHECK(solaris_tls_context_create(budget, pem, length, &capture.trust) == SOLARIS_OK);
+    CHECK(solaris_tls_context_create_ex(budget, pem, length, solaris_tls_trust_flags(0), &capture.trust) == SOLARIS_OK);
     solaris_executor_t *owner = NULL;
     const solaris_executor_options_t options = {.id = 2u, .queue_capacity = 16u, .resource_limit = 32u, .budget = budget};
     CHECK(solaris_executor_create(&options, &owner) == SOLARIS_OK);

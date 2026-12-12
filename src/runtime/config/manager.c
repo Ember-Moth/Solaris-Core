@@ -1,5 +1,6 @@
 #include "runtime/config/manager_internal.h"
 #include "api/common/error.h"
+#include "transport/tls/roots.h"
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -466,8 +467,9 @@ void solaris_config_manager_progress(solaris_config_manager_t *manager)
 static void prepare_work(uv_work_t *work)
 {
     solaris_config_request_t *request = work->data;
-    request->status = solaris_config_module_set_create(request->manager->budget, request->image, request->trust,
-                                                       request->trust_length, &request->set, &request->error);
+    request->status =
+        solaris_config_module_set_create(request->manager->budget, request->image, request->trust,
+                                         request->trust_length, request->trust_flags, &request->set, &request->error);
     if (request->status == SOLARIS_OK)
         request->status = services_prepare(SOLARIS_SERVICE_PREPARE_WORK, request, NULL);
 }
@@ -1081,7 +1083,9 @@ static solaris_status_t submit_prepare(solaris_engine_t *engine, solaris_config_
     if (operation_id)
         *operation_id = 0;
     if (!engine || !image || !operation_id ||
-        (options && ((options->trust_length && !options->trust_pem) || options->trust_length > 262144 ||
+        (options && ((options->trust_length && !options->trust_pem) ||
+                     options->trust_length > SOLARIS_TRUST_PEM_MAX_BYTES ||
+                     (options->trust_flags & ~(uint32_t)SOLARIS_TRUST_PEM_ONLY) ||
                      (options->binding_count && !options->bindings) ||
                      (options->packet_source_count && !options->packet_sources) ||
                      (options->fakeip_flags &
@@ -1134,6 +1138,7 @@ static solaris_status_t submit_prepare(solaris_engine_t *engine, solaris_config_
         if (rc != SOLARIS_OK) goto rejected;
     }
     request->trust_length = options ? options->trust_length : 0;
+    request->trust_flags = solaris_tls_trust_flags(options ? options->trust_flags : 0);
     if (request->trust_length) {
         request->trust = solaris_memory_allocate(manager->budget, request->trust_length);
         if (!request->trust) {

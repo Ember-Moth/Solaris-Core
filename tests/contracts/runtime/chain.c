@@ -239,7 +239,7 @@ static void worker_paths(solaris_budget_t *budget, solaris_executor_t *owner, so
     /* B: one instance per Hop leaf (A, C, DIRECT); Far: one per B instance. */
     CHECK(chain && chain->slot_count == count + 2 + 2);
     fixture_t f = {.owner = owner, .replay = replay};
-    CHECK(solaris_config_module_set_create(budget, image, NULL, 0, &f.set, NULL) == SOLARIS_OK);
+    CHECK(solaris_config_module_set_create(budget, image, NULL, 0, 0, &f.set, NULL) == SOLARIS_OK);
     solaris_config_release(image);
     CHECK(!solaris_test_event_init(&f.step, 0) && !solaris_test_event_init(&f.done, 0) &&
           !solaris_test_event_init(&f.closed, 0));
