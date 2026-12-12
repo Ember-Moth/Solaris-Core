@@ -50,6 +50,8 @@ typedef struct solaris_tun_stack_ops {
     /* The caller must structurally validate the exact packet and verify its checksums. */
     solaris_status_t (*input)(void *state, const uint8_t *packet, size_t length,
                               const struct solaris_ip_packet *parsed);
+    /* Optional. The device made space after rejecting output with EAGAIN. */
+    void (*output_writable)(void *state);
     void (*close)(void *state);
 } solaris_tun_stack_ops_t;
 struct solaris_tun_stack { const solaris_tun_stack_ops_t *ops; void *state; };

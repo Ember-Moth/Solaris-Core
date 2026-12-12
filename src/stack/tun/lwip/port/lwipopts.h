@@ -51,8 +51,12 @@ void solaris_lwip_deallocate(void *pointer);
 /* IPv4 at MTU 9000. lwIP subtracts the actual IP/TCP headers when
  * advertising and using the MSS, then clamps to this ceiling. */
 #define TCP_MSS 8960
-#define TCP_WND 32768
-#define TCP_SND_BUF 32768
+/* Largest unscaled TCP window, still within the listener's 64 KiB
+ * minimum pending-byte budget. */
+#define TCP_WND 65535
+#define TCP_SND_BUF 65535
+/* Preserve the baseline send low-water mark. */
+#define TCP_SNDLOWAT ((2 * TCP_MSS) + 1)
 #define TCP_SND_QUEUELEN 128
 #define TCP_QUEUE_OOSEQ 1
 #define TCP_OOSEQ_MAX_BYTES 32768

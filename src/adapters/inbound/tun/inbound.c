@@ -407,6 +407,12 @@ static void device_closed(void *context, solaris_status_t status)
 }
 static void device_packet(void *context, const uint8_t *packet, size_t length)
 { (void)solaris_tun_input(context, packet, length); }
+static void device_writable(void *context)
+{
+    solaris_tun_t *tun = context;
+    if (!tun->scope.cancelled && tun->stack && tun->stack->ops->output_writable)
+        tun->stack->ops->output_writable(tun->stack->state);
+}
 void solaris_tun_options_init(solaris_tun_options_t *options)
 {
     if (!options) return;
@@ -499,7 +505,7 @@ solaris_status_t solaris_tun_create(const solaris_tun_options_t *options, solari
         device.owner = options->owner; device.parent = &tun->scope;
         device.context = tun; device.mtu = options->mtu;
         device.queue_packet_limit = options->pending_packet_limit; device.queue_byte_limit = options->pending_byte_limit;
-        device.on_packet = device_packet; device.on_writable = NULL; device.on_close = device_closed;
+        device.on_packet = device_packet; device.on_writable = device_writable; device.on_close = device_closed;
         solaris_scope_retain(&tun->scope);
         rc = solaris_tun_device_open(&device, &tun->device);
         if (rc != SOLARIS_OK) { solaris_scope_release(&tun->scope); goto fail; }

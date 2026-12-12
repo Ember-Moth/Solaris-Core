@@ -31,7 +31,7 @@ system 的映射仅由合法初始 SYN 建立，绑定源/目标四元组，接�
 
 Apple NetworkExtension 不会把扩展进程自己的流量送进它的隧道，system 的转发 listener 绑定在 TUN 地址上，回包 `A:P → B:natPort` 可能按路由从物理网卡发出，握手无法完成。Apple 宿主须在 options 中填写 utun 的 `interface_index`：system 在 listen 前以 `IP_BOUND_IF` / `IPV6_BOUND_IF` 绑定 listener，accept 出的连接继承该绑定。其他平台的非零值返回 ENOTSUP。UDP、ICMP 和 lwIP 在用户态处理，不受此影响。
 
-lwIP 使用监听配置的 MTU 协商 MSS：MTU 9000 时 IPv4/IPv6 分别最多 8960/8940 B（TCP 选项另占空间），更高 MTU 仍受 lwIP 的 8960 B 编译上限约束。两种 backend 共用 TCP relay、UDP association 和异步 route job。TCP 在初始 SYN 捕获 admission，握手后运行 route job；UDP 在首包接纳时固定 admission，目标变化不重新选择既有 association 的 plan。TCP 按 attachment 与四元组分配 flow owner；UDP 按 attachment 与客户端源端点分配，目标 A/B/A 不换 owner。相同 owner 直接调用，共用一套 relay/association；跨 owner 时 TCP 使用预留读 credit 的有界 stream bridge，UDP 使用双向有界消息队列。收到对端确认后才释放已接纳缓冲与 Fake-IP 租约；回复由 stack owner 编码、分片和 emit。停止等待两侧关闭和所有完成，不会向替换后的设备写入旧代际报文。出站自身没有 HALF_CLOSE 能力时，TUN 不能创造该能力。
+lwIP 使用监听配置的 MTU 协商 MSS：MTU 9000 时 IPv4/IPv6 分别最多 8960/8940 B（TCP 选项另占空间），更高 MTU 仍受 lwIP 的 8960 B 编译上限约束。lwIP TCP 接收窗口与发送缓存上限均为 65535 B（约 64 KiB，不使用窗口缩放），不改变 `pending-byte-limit` 的范围或缺省值。两种 backend 共用 TCP relay、UDP association 和异步 route job。TCP 在初始 SYN 捕获 admission，握手后运行 route job；UDP 在首包接纳时固定 admission，目标变化不重新选择既有 association 的 plan。TCP 按 attachment 与四元组分配 flow owner；UDP 按 attachment 与客户端源端点分配，目标 A/B/A 不换 owner。相同 owner 直接调用，共用一套 relay/association；跨 owner 时 TCP 使用预留读 credit 的有界 stream bridge，UDP 使用双向有界消息队列。收到对端确认后才释放已接纳缓冲与 Fake-IP 租约；回复由 stack owner 编码、分片和 emit。停止等待两侧关闭和所有完成，不会向替换后的设备写入旧代际报文。出站自身没有 HALF_CLOSE 能力时，TUN 不能创造该能力。
 
 ## 嗅探
 
@@ -62,7 +62,7 @@ prepare 只暂存结构性变更（`source_interrupted=1`），可放弃或因 b
 - 至少一个 `address4` / `address6`；不启用的地址族保持 family=0。system 还需要 `peer4` / `peer6`。
 - `device.kind=0` 与 `emit`，使用裸 IP 包收发；lwIP 的 MTU 至少 1280；system 的 IPv4 可低至 576，启用 IPv6 时至少 1280。
 
-宿主把输入拷贝或保留到 owner 执行时，再调用 `solaris_tun_input`。输入字节借用到返回；内部 emit 借用裸 IP `solaris_buffer_t`，成功时异步 sink 可以 retain 队列引用，调用方释放自己的引用。SDK 的 `emit` 字节指针仍只借用到回调返回。emit 返回 EAGAIN 表示有界输出拥塞，TCP 由栈重传；UDP 不自动重放。input/emit 内同步重入 input 返回 EBUSY，新的包应排队到 owner；emit 内允许关闭。
+宿主把输入拷贝或保留到 owner 执行时，再调用 `solaris_tun_input`。输入字节借用到返回；内部 emit 借用裸 IP `solaris_buffer_t`，成功时异步 sink 可以 retain 队列引用，调用方释放自己的引用。SDK 的 `emit` 字节指针仍只借用到回调返回。emit 返回 EAGAIN 表示有界输出拥塞。入站直接持有设备时，设备队列腾出空间即通知 lwIP 重试被阻塞的 TCP 输出，不必等 ACK 或定时器；宿主提供的 packet I/O 回调不提供此通知，仍由 TCP 自己恢复。UDP 不自动重放。input/emit 内同步重入 input 返回 EBUSY，新的包应排队到 owner；emit 内允许关闭。
 
 关闭前停止生产者并排空或撤销宿主排队的输入。排队任务执行时检查宿主保存的 live handle 和 generation，不能捕获裸指针并跨过 on_close 使用。`solaris_tun_close` 开始排空；`on_close` 是内部 device、stack、TCP、UDP 和已接纳 I/O 的最后屏障，返回后句柄失效。宿主自行排队的任务不属于这个屏障。engine stop 使用相同取消路径。
 

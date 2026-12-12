@@ -404,7 +404,7 @@ static void close_stack(void *context)
 {
     system_stack_t *stack = context; assert(solaris_executor_is_owner(stack->scope.owner)); close_status(stack, SOLARIS_OK);
 }
-static const solaris_tun_stack_ops_t operations = {input, close_stack};
+static const solaris_tun_stack_ops_t operations = {.input = input, .close = close_stack};
 solaris_status_t solaris_tun_system_create_with_services(const solaris_tun_stack_options_t *options,
     const solaris_tun_system_services_t *services, solaris_tun_stack_t **out)
 {

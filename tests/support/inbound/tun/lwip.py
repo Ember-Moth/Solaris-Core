@@ -271,17 +271,21 @@ def main(binary):
         ack = decode(h.take("P", lambda wire: tail.matching(wire) and decode(wire)[5] == tail.seq))
         assert ack[6] & 0x10 and not ack[6] & 4
         Peer(h, sport=40060).send(2, expected=-11)
-        # No ACK means the lwIP send window remains occupied. The next full
-        # request stays pending, the third is rejected and owns no callback.
+        # Fill the unscaled send buffer without ACKs, then fill the 64 KiB
+        # pending budget. A further request is rejected and owns no callback.
         peer = Peer(h, sport=40100).connect()
         peer.write(b"a" * 32768, 300)
         h.status("W", 300)
-        peer.write(b"b" * 32768, 301)
-        peer.write(b"c", 302, -11)
+        peer.write(b"b" * 32767, 301)
+        h.status("W", 301)
+        peer.write(b"c" * 32768, 302)
+        peer.write(b"d" * 32768, 303)
+        peer.write(b"e", 304, -11)
         peer.close()
-        h.status("W", 301, -9)
+        h.status("W", 302, -9)
+        h.status("W", 303, -9)
         h.drain()
-        assert not any(kind == "W" and struct.unpack_from("!I", data)[0] == 302 for kind, data in h.history)
+        assert not any(kind == "W" and struct.unpack_from("!I", data)[0] == 304 for kind, data in h.history)
         # An allocation rejection does not consume a tuple or send data.
         h.command("M", struct.pack("!i", 0))
         failed = Peer(h, sport=40200)

@@ -111,7 +111,7 @@ static void execute(void *context, solaris_status_t posted_status)
     if (command->type == 'N' || command->type == 'B' || command->type == 'X') {
         solaris_tun_stack_options_t options = {.owner = command->owner, .context = test, .emit = emit,
             .accept = accept_connection, .on_close = stack_closed, .mtu = 1500u, .flow_limit = 8u,
-            .pending_byte_limit = 32768u, .idle_timeout_ms = 10000u};
+            .pending_byte_limit = 65536u, .idle_timeout_ms = 10000u};
         if (command->length == 4u) options.idle_timeout_ms = read32(command->bytes);
         CHECK(solaris_address_parse("198.18.0.1", 0u, &options.address4) == SOLARIS_OK);
         CHECK(solaris_address_parse("fd00::1", 0u, &options.address6) == SOLARIS_OK);

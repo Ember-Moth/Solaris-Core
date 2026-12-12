@@ -555,7 +555,19 @@ static solaris_status_t input_stack(void *state, const uint8_t *packet, size_t l
     if (stack->entropy_failed) { stack_close_status(stack, SOLARIS_EIO); return SOLARIS_EIO; }
     return err == ERR_OK ? SOLARIS_OK : SOLARIS_EIO;
 }
-static const solaris_tun_stack_ops_t stack_ops = {.input = input_stack, .close = close_stack};
+static void output_writable(void *state)
+{
+    lwip_stack_t *stack = state;
+    assert(solaris_executor_is_owner(stack->options.owner));
+    if (stack->closing || stack->emitting) return;
+    /* A failed netif output leaves the segment on unsent and marks the PCB.
+     * There may be no packet in flight to elicit an ACK and retry it. */
+    for (struct tcp_pcb *pcb = tcp_active_pcbs; pcb != NULL && !stack->closing; pcb = pcb->next)
+        if (pcb->flags & TF_NAGLEMEMERR) (void)tcp_output(pcb);
+}
+static const solaris_tun_stack_ops_t stack_ops = {
+    .input = input_stack, .output_writable = output_writable, .close = close_stack
+};
 solaris_status_t solaris_tun_lwip_create(const solaris_tun_stack_options_t *options, solaris_tun_stack_t **out)
 {
     if (out == NULL) return SOLARIS_EINVAL;
