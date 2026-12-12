@@ -133,7 +133,7 @@ static void headers_and_preface(solaris_budget_t *budget)
     CHECK(solaris_naive_headers(&peer, auth, &crypto, &headers) == SOLARIS_OK);
     nghttp2_nv fields_nv[SOLARIS_HTTP2_HEADER_COUNT];
     solaris_http2_request_t request = {.headers = headers.fields, .header_count = headers.count};
-    CHECK(solaris_http2_profile_headers(SOLARIS_HTTP2_CHROME_159, &request, fields_nv) == SOLARIS_OK);
+    CHECK(solaris_http2_profile_headers(SOLARIS_HTTP2_CHROME_159, SOLARIS_HTTP2_HEADER_BLOCK, &request, fields_nv) == SOLARIS_OK);
     CHECK(nghttp2_submit_request2(client, NULL, fields_nv, headers.count, NULL, NULL) == 1);
     n = nghttp2_session_mem_send2(client, &wire);
     CHECK(n > 9);

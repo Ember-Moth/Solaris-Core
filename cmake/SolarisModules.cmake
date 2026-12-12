@@ -37,6 +37,9 @@ set(solaris_group_descriptor_symbols)
 set(solaris_group_descriptor_entries "")
 set(solaris_stream_plugin_symbols)
 set(solaris_stream_plugin_entries "")
+set(solaris_proxy_network_symbols)
+set(solaris_proxy_network_entries "")
+string(APPEND solaris_registry_declarations "#include \"contracts/io/network.h\"\n")
 string(APPEND solaris_registry_declarations "#include \"transport/tls/security.h\"\n#include \"transport/tls/tls.h\"\n")
 set(solaris_tls_backend "NULL")
 set(solaris_tls_security_symbols)
@@ -262,6 +265,15 @@ foreach(index RANGE 0 ${solaris_module_last})
         string(APPEND solaris_registry_declarations "extern const solaris_stream_plugin_module_t ${stream_plugin};\n")
         string(APPEND solaris_stream_plugin_entries "    &${stream_plugin},\n")
     endif()
+    string(JSON proxy_network ERROR_VARIABLE no_proxy_network GET "${solaris_manifest}" modules ${index} proxy_network)
+    if(NOT no_proxy_network)
+        if(NOT proxy_network MATCHES "^solaris_proxy_network_[a-z0-9_]+$" OR proxy_network IN_LIST solaris_proxy_network_symbols)
+            message(FATAL_ERROR "Invalid or duplicate proxy network: ${proxy_network}")
+        endif()
+        list(APPEND solaris_proxy_network_symbols "${proxy_network}")
+        string(APPEND solaris_registry_declarations "extern const solaris_proxy_network_module_t ${proxy_network};\n")
+        string(APPEND solaris_proxy_network_entries "    &${proxy_network},\n")
+    endif()
     string(JSON tls_backend ERROR_VARIABLE no_tls_backend GET "${solaris_manifest}" modules ${index} tls_backend)
     if(NOT no_tls_backend)
         if(NOT tls_backend MATCHES "^solaris_[a-z0-9_]+_tls_backend$" OR NOT solaris_tls_backend STREQUAL "NULL")
@@ -358,6 +370,17 @@ if(solaris_sniff_count GREATER 32)
 endif()
 file(APPEND "${PROJECT_BINARY_DIR}/generated/solaris_builtin_modules.c"
     "\nstatic const solaris_sniff_module_t *const sniffer_modules[] = {\n${solaris_sniff_entries}    NULL\n};\n\nconst solaris_sniff_module_t *solaris_sniff_module_at(size_t index)\n{\n    return index < sizeof(sniffer_modules) / sizeof(sniffer_modules[0]) ? sniffer_modules[index] : NULL;\n}\n")
+file(APPEND "${PROJECT_BINARY_DIR}/generated/solaris_builtin_modules.c"
+    "\nstatic const solaris_proxy_network_module_t *const proxy_networks[] = {\n${solaris_proxy_network_entries}    NULL\n};\n")
+file(APPEND "${PROJECT_BINARY_DIR}/generated/solaris_builtin_modules.c" [=[
+
+const solaris_proxy_network_module_t *solaris_proxy_network_find(const char *name)
+{
+    for (size_t i = 0; name && proxy_networks[i]; ++i)
+        if (!strcmp(proxy_networks[i]->name, name)) return proxy_networks[i];
+    return NULL;
+}
+]=])
 file(APPEND "${PROJECT_BINARY_DIR}/generated/solaris_builtin_modules.c"
     "\nstatic const solaris_tls_security_module_t *const tls_security_modules[] = {\n${solaris_tls_security_entries}    NULL\n};\n")
 file(APPEND "${PROJECT_BINARY_DIR}/generated/solaris_builtin_modules.c" [=[

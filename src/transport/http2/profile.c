@@ -31,14 +31,15 @@ static size_t bounded_length(const char *text, size_t maximum)
     return n;
 }
 
-solaris_status_t solaris_http2_profile_headers(uint32_t profile, const solaris_http2_request_t *request,
+solaris_status_t solaris_http2_profile_headers(uint32_t profile, size_t block, const solaris_http2_request_t *request,
     nghttp2_nv fields[SOLARIS_HTTP2_HEADER_COUNT])
 {
-    if (request->headers == NULL || request->header_count == 0u) return SOLARIS_EINVAL;
+    if (request->headers == NULL || request->header_count == 0u || block < 16u * SOLARIS_HTTP2_HEADER_COUNT ||
+        block > SOLARIS_HTTP2_HEADER_BLOCK_MAX) return SOLARIS_EINVAL;
     if (request->header_count > SOLARIS_HTTP2_HEADER_COUNT) return SOLARIS_EMSGSIZE;
     /* Leave room for HPACK representation overhead even if all names/values
      * are new, so any Chrome HEADERS fits in one fixed-size frame. */
-    size_t remaining = SOLARIS_HTTP2_HEADER_BLOCK - 16u * request->header_count;
+    size_t remaining = block - 16u * request->header_count;
     int regular = 0;
     for (size_t i = 0u; i < request->header_count; ++i) {
         const solaris_http2_header_t *f = &request->headers[i];

@@ -39,19 +39,24 @@ static solaris_status_t open_datagram(void *state, uint32_t family,
     return solaris_datagram_stream_open(trojan->outbound.owner, &factory, &trojan->transport.dialer, &trojan->transport.server,
         &solaris_trojan_datagram_codec, trojan->auth, callbacks, context, out);
 }
-static void retire(void *state) { ((trojan_outbound_t *)state)->retired = 1; }
+static void retire(void *state)
+{
+    trojan_outbound_t *trojan = state;
+    trojan->retired = 1; solaris_proxy_transport_retire(&trojan->transport);
+}
 static const solaris_outbound_ops_t operations = {capabilities, open_stream, open_datagram, retire};
 
 static solaris_status_t compile(const solaris_config_view_t *view, const solaris_config_sink_t *sink,
     solaris_budget_t *budget, void **out)
 {
-    static const char *const fields[] = {SOLARIS_PROXY_CONFIG_FIELDS, "tls-server-name", "password"};
+    static const char *const fields[] = {SOLARIS_PROXY_CONFIG_FIELDS, "tls-server-name", "password",
+                                         SOLARIS_PROXY_NETWORK_FIELD};
     trojan_config_t *config = solaris_memory_allocate(budget, sizeof(*config));
     if (config == NULL) return SOLARIS_ENOMEM;
     memset(config, 0, sizeof(*config)); *out = config;
-    const solaris_tls_security_module_t *security;
+    solaris_proxy_profile_t profile;
     solaris_status_t rc = solaris_proxy_tls_config_check_fields(view, fields, sizeof(fields) / sizeof(fields[0]),
-        budget, sink, &security);
+        budget, sink, &profile);
     char password[1025];
     rc = solaris_config_first(rc, solaris_config_string(view, "password", SOLARIS_CONFIG_REQUIRED, password, sizeof(password), sink));
     if (rc == SOLARIS_OK) {
@@ -66,7 +71,7 @@ static solaris_status_t compile(const solaris_config_view_t *view, const solaris
     }
     OPENSSL_cleanse(password, sizeof(password));
     return solaris_config_first(rc, solaris_proxy_tls_config_compile(view, sink, SOLARIS_PROXY_TLS_ALWAYS,
-        security, budget, &config->proxy));
+        &profile, budget, &config->proxy));
 }
 static uint32_t requirements(const void *config)
 { return solaris_proxy_config_requirements(&((const trojan_config_t *)config)->proxy); }

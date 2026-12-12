@@ -45,6 +45,11 @@ static int parse_uuid(const char *text, uint8_t out[16])
     return pos == length;
 }
 static uint32_t capabilities(void *state) { return ((vless_outbound_t *)state)->retired ? 0u : VLESS_CAPS; }
+/* Xray accepts a Vision record over a network transport, but its outbound
+ * (TCP) and inbound (TCP and XUDP Mux) need TLS/REALITY directly below
+ * Vision, or VLESS encryption: "XTLS only supports TLS and REALITY directly". */
+static int vision_carrier(const vless_outbound_t *vless)
+{ return !vless->vision || vless->transport.network == NULL || vless->encryption != NULL; }
 static solaris_status_t open_carrier(void *context, solaris_executor_t *owner,
     const solaris_dialer_options_t *options, const solaris_address_t *peer,
     const solaris_stream_callbacks_t *callbacks, void *callback_context, solaris_stream_t **out)
@@ -61,6 +66,7 @@ static solaris_status_t open_stream(void *state, const solaris_address_t *destin
 {
     vless_outbound_t *vless = state;
     if (vless->retired) return SOLARIS_ECLOSED;
+    if (!vision_carrier(vless)) return SOLARIS_ENOTSUP;
     if (destination->port == 0u || destination->scope_id != 0u ||
         (destination->family != SOLARIS_ADDRESS_IPV4 && destination->family != SOLARIS_ADDRESS_IPV6 &&
          destination->family != SOLARIS_ADDRESS_DOMAIN)) return SOLARIS_EINVAL;
@@ -82,6 +88,7 @@ static solaris_status_t open_datagram(void *state, uint32_t family,
 {
     vless_outbound_t *vless = state;
     if (vless->retired) return SOLARIS_ECLOSED;
+    if (!vision_carrier(vless)) return SOLARIS_ENOTSUP;
     if (family != SOLARIS_ADDRESS_IPV4 && family != SOLARIS_ADDRESS_IPV6 && family != SOLARIS_ADDRESS_DOMAIN)
         return SOLARIS_EINVAL;
     solaris_vless_datagram_parameters_t parameters = {
@@ -91,19 +98,23 @@ static solaris_status_t open_datagram(void *state, uint32_t family,
     memcpy(parameters.uuid, vless->uuid, sizeof(parameters.uuid));
     return solaris_vless_datagram_open(vless->outbound.owner, &parameters, callbacks, context, out);
 }
-static void retire(void *state) { ((vless_outbound_t *)state)->retired = 1; }
+static void retire(void *state)
+{
+    vless_outbound_t *vless = state;
+    vless->retired = 1; solaris_proxy_transport_retire(&vless->transport);
+}
 static const solaris_outbound_ops_t outbound_ops = {capabilities, open_stream, open_datagram, retire};
 static solaris_status_t compile(const solaris_config_view_t *view, const solaris_config_sink_t *sink,
                                 solaris_budget_t *budget, void **out)
 {
     static const char *const fields[] = {SOLARIS_PROXY_CONFIG_FIELDS, SOLARIS_PROXY_TLS_FIELDS,
-                                         "uuid", "encryption", "flow", "packet-encoding"};
+                                         "uuid", "encryption", "flow", "packet-encoding", SOLARIS_PROXY_NETWORK_FIELD};
     vless_config_t *config = solaris_memory_allocate(budget, sizeof(*config));
     if (config == NULL) return SOLARIS_ENOMEM;
     memset(config, 0, sizeof(*config)); *out = config;
-    const solaris_tls_security_module_t *security;
+    solaris_proxy_profile_t profile;
     solaris_status_t rc = solaris_proxy_tls_config_check_fields(view, fields, sizeof(fields) / sizeof(fields[0]),
-        budget, sink, &security);
+        budget, sink, &profile);
     char uuid[37], flow[32], packet[33], encryption[SOLARIS_VLESS_ENCRYPTION_TEXT];
     rc = solaris_config_first(rc, solaris_config_string(view, "uuid", SOLARIS_CONFIG_REQUIRED, uuid, sizeof(uuid), sink));
     if (rc == SOLARIS_OK && !parse_uuid(uuid, config->uuid))
@@ -125,12 +136,14 @@ static solaris_status_t compile(const solaris_config_view_t *view, const solaris
         rc = solaris_config_fail(sink, solaris_config_get(view, "packet-encoding"), "packet-encoding", SOLARIS_ENOTSUP,
                                  "only XUDP packet encoding is implemented");
     rc = solaris_config_first(rc, solaris_proxy_tls_config_compile(view, sink, SOLARIS_PROXY_TLS_OPTIONAL,
-        security, budget, &config->proxy));
+        &profile, budget, &config->proxy));
     if (rc == SOLARIS_OK && config->vision && config->encryption.key_count == 0u) {
         if (!config->proxy.tls)
             return solaris_config_fail(sink, solaris_config_get(view, "flow"), "flow", SOLARIS_EINVAL,
                                        "Vision requires TLS or VLESS encryption");
-        config->proxy.tls_minimum_version = SOLARIS_TLS_1_3;
+        /* Raw Vision checks the outer TLS version; over a network it is not
+         * the stream below Vision (Xray accepts the record, TCP fails). */
+        if (config->proxy.network == NULL) config->proxy.tls_minimum_version = SOLARIS_TLS_1_3;
     }
     return rc;
 }

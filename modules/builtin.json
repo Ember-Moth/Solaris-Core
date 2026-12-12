@@ -470,6 +470,31 @@
       ]
     },
     {
+      "name": "xhttp",
+      "option": "SOLARIS_ENABLE_XHTTP",
+      "prune_without": [
+        "tls",
+        "proxy_transport",
+        "http2"
+      ],
+      "proxy_network": "solaris_proxy_network_xhttp",
+      "sources": [
+        "src/transport/xhttp/config.c",
+        "src/transport/xhttp/request.c",
+        "src/transport/xhttp/pool.c",
+        "src/transport/xhttp/stream.c"
+      ],
+      "dependencies": [
+        "boringssl"
+      ],
+      "requires": [
+        "registry",
+        "tls",
+        "proxy_transport",
+        "http2"
+      ]
+    },
+    {
       "name": "naive",
       "option": "SOLARIS_ENABLE_NAIVE",
       "prune_without": ["tls", "proxy_transport", "http2"],

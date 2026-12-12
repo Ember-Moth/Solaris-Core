@@ -6,6 +6,9 @@ target_link_libraries(solaris_http2_tests PRIVATE solaris_test_core)
 add_test(NAME http2_client_h2c_contract COMMAND "${Python3_EXECUTABLE}"
     "${PROJECT_SOURCE_DIR}/tests/support/transport/http2.py" "$<TARGET_FILE:solaris_http2_tests>")
 set_tests_properties(http2_client_h2c_contract PROPERTIES TIMEOUT 30 LABELS "http2;transport")
+add_test(NAME http2_client_keepalive_contract COMMAND "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/tests/support/transport/http2.py" "$<TARGET_FILE:solaris_http2_tests>" --keepalive)
+set_tests_properties(http2_client_keepalive_contract PROPERTIES TIMEOUT 30 LABELS "http2;transport")
 if("tls" IN_LIST solaris_enabled_modules)
     add_test(NAME http2_client_tls_contract COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/support/transport/http2.py" "$<TARGET_FILE:solaris_http2_tests>" --tls)

@@ -22,6 +22,8 @@ struct solaris_http2_client {
     solaris_scope_t scope, *parent;
     solaris_http2_client_options_t options;
     solaris_deferred_t pump;
+    solaris_deadline_t *keepalive;
+    uint64_t received_ns, ping_ns;
     solaris_stream_t *wire;
     nghttp2_session *h2;
     h2_stream_t *streams, *completion;
@@ -30,7 +32,7 @@ struct solaris_http2_client {
     solaris_status_t status;
     int32_t last_stream_id;
     uint32_t goaway_error;
-    int accepted, connected, closing, writing, draining, report_goaway;
+    int accepted, connected, closing, writing, draining, report_goaway, ping;
 };
 struct h2_stream {
     h2_stream_t *next;
@@ -54,7 +56,7 @@ struct h2_stream {
     solaris_status_t status;
     unsigned status_code;
     int accepted, headers_sent, ready, opened, remote_end, h2_closed, report_reset;
-    int closing, reading, writable, deferred;
+    int closing, reading, writable, deferred, aborted;
 };
 
 static void schedule(solaris_http2_client_t *s)
@@ -163,6 +165,7 @@ static int frame_received(nghttp2_session *h2, const nghttp2_frame *frame, void 
 {
     (void)h2;
     solaris_http2_client_t *s = context;
+    if (frame->hd.type == NGHTTP2_PING && (frame->hd.flags & NGHTTP2_FLAG_ACK) != 0u) s->ping = 0;
     if (frame->hd.type == NGHTTP2_GOAWAY) {
         s->draining = 1; s->report_goaway = 1;
         s->last_stream_id = frame->goaway.last_stream_id; s->goaway_error = frame->goaway.error_code;
@@ -176,6 +179,13 @@ static int frame_received(nghttp2_session *h2, const nghttp2_frame *frame, void 
     if (c == NULL || c->closing) return 0;
     int end = (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0u;
     if (frame->hd.type == NGHTTP2_RST_STREAM) {
+        /* RFC 9113 8.1: after a complete response, NO_ERROR asks the client
+         * to stop sending the request; the response stays valid. A request
+         * frame already in flight may still draw STREAM_CLOSED afterwards. */
+        if (c->aborted) return 0;
+        if (frame->rst_stream.error_code == NGHTTP2_NO_ERROR && c->ready && c->remote_end) {
+            c->aborted = 1; schedule(s); return 0;
+        }
         c->report_reset = 1; c->reset_error = frame->rst_stream.error_code;
         child_close(c, SOLARIS_EIO);
     } else if (frame->hd.type == NGHTTP2_HEADERS) {
@@ -283,7 +293,7 @@ static solaris_status_t codec_init(solaris_http2_client_t *s)
         nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks, data_received);
         nghttp2_session_callbacks_set_on_stream_close_callback(callbacks, stream_closed);
         nghttp2_option_set_no_auto_window_update(option, 1);
-        nghttp2_option_set_max_send_header_block_length(option, SOLARIS_HTTP2_HEADER_BLOCK);
+        nghttp2_option_set_max_send_header_block_length(option, s->options.header_block);
         nghttp2_option_set_max_settings(option, 32);
         nghttp2_option_set_max_outbound_ack(option, 64);
         nghttp2_option_set_max_continuations(option, 4);
@@ -415,6 +425,10 @@ static void pump(void *context)
             c->opened = 1;
             c->callbacks.on_open(c->context, &c->stream, SOLARIS_OK);
         }
+        if (!c->closing && c->opened && c->aborted && !c->stats.write_shutdown) {
+            c->stats.write_shutdown = 1u;
+            if (c->write.done != NULL) settle_write(c, SOLARIS_OK);
+        }
         if (!c->closing && c->opened && c->reading && c->input != NULL) {
             consume_input(c, 1);
             if (c->input != NULL && c->reading) schedule(s);
@@ -518,7 +532,7 @@ solaris_status_t solaris_http2_request_open(solaris_http2_client_t *s, const sol
     if (parent != NULL && parent->owner != s->scope.owner) return SOLARIS_ETHREAD;
     if (parent != NULL && (parent->cancelled || parent->finishing)) return SOLARIS_ECLOSED;
     nghttp2_nv fields[SOLARIS_HTTP2_HEADER_COUNT];
-    rc = solaris_http2_profile_headers(s->options.profile, request, fields);
+    rc = solaris_http2_profile_headers(s->options.profile, s->options.header_block, request, fields);
     if (rc != SOLARIS_OK) return rc;
     uint64_t now = solaris_executor_now_ns(s->scope.owner), duration = limits.open_timeout_ms * UINT64_C(1000000);
     if (duration > UINT64_MAX - now) return SOLARIS_EOVERFLOW;
@@ -552,6 +566,35 @@ solaris_status_t solaris_http2_request_open(solaris_http2_client_t *s, const sol
     c->accepted = 1; *out = &c->stream; schedule(s); return SOLARIS_OK;
 }
 
+/* Go x/net/http2 ReadIdleTimeout: PING after a quiet period, fail on a
+ * missing ACK. Any received frame or byte restarts the quiet period. */
+static void keepalive_arm(solaris_http2_client_t *s, uint64_t delay_ms);
+static void keepalive_fired(void *context, solaris_status_t status)
+{
+    solaris_http2_client_t *s = context;
+    s->keepalive = NULL;
+    if (status == SOLARIS_OK && !s->closing) {
+        uint64_t now = solaris_executor_now_ns(s->scope.owner), quiet = s->options.keepalive_ms * UINT64_C(1000000);
+        if (s->ping) {
+            if (now - s->ping_ns >= s->options.ping_timeout_ms * UINT64_C(1000000)) fail(s, SOLARIS_ETIMEDOUT);
+            else keepalive_arm(s, (s->options.ping_timeout_ms * UINT64_C(1000000) - (now - s->ping_ns)) / UINT64_C(1000000) + 1u);
+        } else if (now - s->received_ns < quiet) {
+            keepalive_arm(s, (quiet - (now - s->received_ns)) / UINT64_C(1000000) + 1u);
+        } else {
+            int rc = nghttp2_submit_ping(s->h2, NGHTTP2_FLAG_NONE, NULL);
+            if (rc != 0) fail(s, h2_error(rc));
+            else { s->ping = 1; s->ping_ns = now; schedule(s); keepalive_arm(s, s->options.ping_timeout_ms); }
+        }
+    }
+    solaris_scope_release(&s->scope);
+}
+static void keepalive_arm(solaris_http2_client_t *s, uint64_t delay_ms)
+{
+    if (s->closing || s->keepalive != NULL || s->options.keepalive_ms == 0u) return;
+    solaris_scope_retain(&s->scope);
+    solaris_status_t rc = solaris_deadline_start(s->scope.owner, delay_ms, keepalive_fired, s, &s->keepalive);
+    if (rc != SOLARIS_OK) { solaris_scope_release(&s->scope); fail(s, rc); }
+}
 static void wire_opened(void *context, solaris_stream_t *stream, solaris_status_t status)
 {
     solaris_http2_client_t *s = context;
@@ -559,13 +602,17 @@ static void wire_opened(void *context, solaris_stream_t *stream, solaris_status_
     if (status == SOLARIS_OK && s->options.check_carrier != NULL)
         status = s->options.check_carrier(s->options.context, stream);
     if (status != SOLARIS_OK) fail(s, status);
-    else { s->connected = 1; schedule(s); }
+    else {
+        s->connected = 1; s->received_ns = solaris_executor_now_ns(s->scope.owner);
+        keepalive_arm(s, s->options.keepalive_ms); schedule(s);
+    }
 }
 static void wire_data(void *context, solaris_stream_t *stream, const solaris_buffer_t *buffer)
 {
     (void)stream;
     solaris_http2_client_t *s = context;
     if (s->closing) return;
+    s->received_ns = solaris_executor_now_ns(s->scope.owner);
     size_t length = solaris_buffer_length(buffer);
     nghttp2_ssize used = nghttp2_session_mem_recv2(s->h2, solaris_buffer_data(buffer), length);
     if (used < 0 || (size_t)used != length) fail(s, used == NGHTTP2_ERR_NOMEM ? SOLARIS_ENOMEM : SOLARIS_EIO);
@@ -588,6 +635,7 @@ static void cancelled(void *context)
     solaris_http2_client_t *s = context;
     s->closing = 1;
     solaris_status_t status = s->status == SOLARIS_OK ? SOLARIS_ECANCELLED : s->status;
+    if (s->keepalive != NULL) solaris_deadline_cancel(s->keepalive);
     if (s->wire != NULL) (void)solaris_stream_close(s->wire);
     for (h2_stream_t *c = s->streams; c != NULL; c = c->next) child_close(c, status);
     solaris_buffer_release(s->output); s->output = NULL;
@@ -608,7 +656,10 @@ solaris_status_t solaris_http2_client_open(solaris_executor_t *owner, const sola
 {
     if (out == NULL) return SOLARIS_EINVAL;
     *out = NULL;
-    if (owner == NULL || options == NULL || options->profile > SOLARIS_HTTP2_CHROME_159 || options->max_streams > 1024u)
+    if (owner == NULL || options == NULL || options->profile > SOLARIS_HTTP2_CHROME_159 || options->max_streams > 1024u ||
+        (options->header_block != 0u && (options->header_block < SOLARIS_HTTP2_HEADER_BLOCK ||
+         options->header_block > SOLARIS_HTTP2_HEADER_BLOCK_MAX)) ||
+        options->keepalive_ms > UINT64_MAX / UINT64_C(1000000) || options->ping_timeout_ms > UINT64_MAX / UINT64_C(1000000))
         return SOLARIS_EINVAL;
     if (!solaris_executor_is_owner(owner)) return SOLARIS_ETHREAD;
     solaris_scope_t *parent = options->dialer.parent_scope;
@@ -618,6 +669,8 @@ solaris_status_t solaris_http2_client_open(solaris_executor_t *owner, const sola
     if (s == NULL) return SOLARIS_ENOMEM;
     memset(s, 0, sizeof(*s)); s->options = *options; s->status = SOLARIS_ECANCELLED;
     if (s->options.max_streams == 0u) s->options.max_streams = 100u;
+    if (s->options.header_block == 0u) s->options.header_block = SOLARIS_HTTP2_HEADER_BLOCK;
+    if (s->options.ping_timeout_ms == 0u) s->options.ping_timeout_ms = 15000u;
     s->pump = (solaris_deferred_t){.run = pump, .context = s};
     solaris_status_t rc = solaris_scope_init(&s->scope, owner, cancelled, destroyed, s);
     if (rc != SOLARIS_OK) { solaris_memory_free(s); return rc; }

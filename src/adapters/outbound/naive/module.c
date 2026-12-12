@@ -82,8 +82,8 @@ static solaris_status_t compile(const solaris_config_view_t *view, const solaris
     naive_config_t *config = solaris_memory_allocate(budget, sizeof(*config));
     if (config == NULL) return SOLARIS_ENOMEM;
     memset(config, 0, sizeof(*config)); *out = config;
-    const solaris_tls_security_module_t *security;
-    solaris_status_t rc = solaris_proxy_tls_config_check_fields(view, fields, sizeof(fields) / sizeof(fields[0]), budget, sink, &security);
+    solaris_proxy_profile_t profile;
+    solaris_status_t rc = solaris_proxy_tls_config_check_fields(view, fields, sizeof(fields) / sizeof(fields[0]), budget, sink, &profile);
     const solaris_config_view_t *user_field = solaris_config_get(view, "username"), *pass_field = solaris_config_get(view, "password");
     char user[SOLARIS_NAIVE_CREDENTIAL_MAX + 1], pass[SOLARIS_NAIVE_CREDENTIAL_MAX + 1];
     rc = solaris_config_first(rc, solaris_config_string(view, "username", pass_field != NULL ? SOLARIS_CONFIG_REQUIRED : 0u,
@@ -96,7 +96,7 @@ static solaris_status_t compile(const solaris_config_view_t *view, const solaris
         "password cannot contain a control byte"));
     if (rc == SOLARIS_OK && user_field != NULL) solaris_naive_basic_auth(user, pass, config->auth);
     OPENSSL_cleanse(user, sizeof(user)); OPENSSL_cleanse(pass, sizeof(pass));
-    return solaris_config_first(rc, solaris_proxy_tls_config_compile(view, sink, SOLARIS_PROXY_TLS_ALWAYS, security, budget, &config->proxy));
+    return solaris_config_first(rc, solaris_proxy_tls_config_compile(view, sink, SOLARIS_PROXY_TLS_ALWAYS, &profile, budget, &config->proxy));
 }
 static uint32_t requirements(const void *config)
 { return solaris_proxy_config_requirements(&((const naive_config_t *)config)->proxy); }

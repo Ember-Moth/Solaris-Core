@@ -146,8 +146,10 @@ static solaris_status_t recovery_physical(void *context, solaris_executor_t *own
     recovery_wire_t *wire = solaris_memory_allocate(solaris_executor_budget(owner), sizeof(*wire));
     if (wire == NULL) return SOLARIS_ENOMEM;
     *wire = (recovery_wire_t){channel, *callbacks, callback_context};
-    solaris_status_t rc = solaris_carrier_open(&channel->physical_factory, owner, options, peer,
-        &wire_callbacks, wire, out);
+    /* A network stream is this channel's lowest observable carrier. */
+    solaris_status_t rc = channel->parameters.transport.network != NULL ?
+        solaris_proxy_transport_open(&channel->parameters.transport, owner, options, peer, &wire_callbacks, wire, out) :
+        solaris_carrier_open(&channel->physical_factory, owner, options, peer, &wire_callbacks, wire, out);
     if (rc != SOLARIS_OK) solaris_memory_free(wire);
     else solaris_scope_retain(&channel->scope);
     return rc;
@@ -230,9 +232,10 @@ static solaris_status_t recovery_carrier(void *context, solaris_executor_t *owne
 {
     recovering_xudp_t *channel = context;
     solaris_vless_datagram_parameters_t *p = &channel->parameters;
-    if (p->encryption == NULL)
-        return solaris_proxy_transport_open(&p->transport, owner, options, peer, callbacks, callback_context, out);
-    solaris_stream_factory_t factory = {.context = &p->transport, .open = solaris_proxy_transport_open};
+    solaris_stream_factory_t factory = p->transport.network != NULL ?
+        (solaris_stream_factory_t){.context = channel, .open = recovery_physical} :
+        (solaris_stream_factory_t){.context = &p->transport, .open = solaris_proxy_transport_open};
+    if (p->encryption == NULL) return factory.open(factory.context, owner, options, peer, callbacks, callback_context, out);
     observed_parameters_t observed = {channel, &solaris_vless_encryption_codec, p->encryption, 2};
     return solaris_filter_open(owner, &factory, options, peer, &channel->encryption_codec,
         &observed, callbacks, callback_context, out);

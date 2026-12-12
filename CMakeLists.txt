@@ -1220,6 +1220,48 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
             set_tests_properties(runtime_trojan_reality_contract PROPERTIES TIMEOUT 90 LABELS "interop;M5-02;reality;trojan")
         endif()
     endif()
+    if("xhttp" IN_LIST solaris_enabled_modules)
+        add_executable(solaris_xhttp_tests tests/contracts/transport/xhttp.c)
+        solaris_configure_target(solaris_xhttp_tests)
+        target_include_directories(solaris_xhttp_tests PRIVATE src)
+        target_link_libraries(solaris_xhttp_tests PRIVATE solaris_test_core)
+        add_test(NAME xhttp_request_contract COMMAND solaris_xhttp_tests)
+        set_tests_properties(xhttp_request_contract PROPERTIES TIMEOUT 30 LABELS "M5-02;xhttp")
+        if(SOLARIS_ENABLE_DIRECT AND SOLARIS_ENABLE_BLOCK AND "vless" IN_LIST solaris_enabled_modules AND
+           "trojan" IN_LIST solaris_enabled_modules)
+            add_executable(solaris_xhttp_config_tests tests/sdk/xhttp_config.c)
+            solaris_configure_target(solaris_xhttp_config_tests)
+            target_link_libraries(solaris_xhttp_config_tests PRIVATE Solaris::core)
+            if("reality" IN_LIST solaris_enabled_modules)
+                set(solaris_xhttp_config_args reality)
+            endif()
+            add_test(NAME xhttp_config_contract COMMAND solaris_xhttp_config_tests ${solaris_xhttp_config_args})
+            set_tests_properties(xhttp_config_contract PROPERTIES TIMEOUT 30 LABELS "cfg;M5-02;xhttp")
+        endif()
+        if(TARGET solaris_runtime_proxy_tests AND "proxy_inbound" IN_LIST solaris_enabled_modules AND
+           "vless" IN_LIST solaris_enabled_modules)
+            find_program(GO_EXECUTABLE go REQUIRED)
+            set(solaris_xhttp_peer "${PROJECT_BINARY_DIR}/reference-tools/xhttp-peer${CMAKE_EXECUTABLE_SUFFIX}")
+            add_custom_command(OUTPUT "${solaris_xhttp_peer}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${PROJECT_BINARY_DIR}/reference-tools"
+                COMMAND "${GO_EXECUTABLE}" build -mod=readonly -trimpath -o "${solaris_xhttp_peer}" .
+                WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/tests/support/transport/xhttp_peer"
+                DEPENDS tests/support/transport/xhttp_peer/go.mod tests/support/transport/xhttp_peer/main.go VERBATIM)
+            add_custom_target(solaris_xhttp_peer ALL DEPENDS "${solaris_xhttp_peer}")
+            add_test(NAME xhttp_wire_contract COMMAND "${Python3_EXECUTABLE}"
+                "${PROJECT_SOURCE_DIR}/tests/support/transport/xhttp_wire.py" "$<TARGET_FILE:solaris_runtime_proxy_tests>"
+                --peer "${solaris_xhttp_peer}")
+            set_tests_properties(xhttp_wire_contract PROPERTIES TIMEOUT 120 LABELS "M5-02;xhttp;wire")
+            if(DEFINED solaris_xray_peer AND DEFINED solaris_tls_profiles_peer AND
+               "reality" IN_LIST solaris_enabled_modules AND "trojan" IN_LIST solaris_enabled_modules)
+                add_test(NAME runtime_xhttp_contract COMMAND "${Python3_EXECUTABLE}"
+                    "${PROJECT_SOURCE_DIR}/tests/support/config/runtime_xhttp.py" "$<TARGET_FILE:solaris_runtime_proxy_tests>"
+                    --peer "${solaris_xray_peer}" --version "${solaris_xray_version}"
+                    --camouflage "${solaris_tls_profiles_peer}")
+                set_tests_properties(runtime_xhttp_contract PROPERTIES TIMEOUT 300 LABELS "interop;M5-02;xhttp")
+            endif()
+        endif()
+    endif()
     if(SOLARIS_ENABLE_BLOCK AND TARGET solaris_runtime_proxy_tests AND "proxy_inbound" IN_LIST solaris_enabled_modules AND
        "vless" IN_LIST solaris_enabled_modules AND "shadowsocks" IN_LIST solaris_enabled_modules AND
        "tls" IN_LIST solaris_enabled_modules AND "probe" IN_LIST solaris_enabled_modules)

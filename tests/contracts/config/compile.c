@@ -205,6 +205,9 @@ static void protocols(void) {
     expect_node_error("p = reject, 127.0.0.1, 80", "127", "Proxy[0]", SOLARIS_EINVAL);
     expect_node_error("p = socks5, x, 1, network=ws", "ws", "Proxy[0].network", SOLARIS_ENOTSUP);
     expect_node_error("p = direct, network=tcp", "tcp", "Proxy[0].network", SOLARIS_ENOTSUP);
+    /* A registered network stays for the outbound, which may not accept it. */
+    expect_node_error("p = socks5, x, 1, network=xhttp", SOLARIS_HAS_XHTTP ? "network" : "xhttp",
+                      SOLARIS_HAS_XHTTP ? "Proxy[0].unknown-field" : "Proxy[0].network", SOLARIS_ENOTSUP);
     expect_node_error("p = socks5, x, 2, udp-relay=1", "1", "Proxy[0].udp-relay", SOLARIS_EINVAL);
     {
         /* An invalid node still resolves as a reference: no cascading diagnostics. */
