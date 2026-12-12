@@ -436,9 +436,61 @@ static void fakeip_conflicts(cfg_context_t *c, cfg_node_t *map, const solaris_co
         }
     }
 }
+/* Gives an unwritten role the direct-egress entries of role from, in order
+ * (sharing the list when it has no proxied entry). Returns their count. */
+static size_t direct_entries(cfg_context_t *c, cfg_node_t *map, solaris_config_dns_t *dns, cfg_node_t **sources,
+                             size_t role, size_t from) {
+    const solaris_dns_upstream_t *list = dns->upstreams[from];
+    size_t total = dns->upstream_count[from], count = 0;
+    for (size_t i = 0; i < total; ++i)
+        count += !list[i].egress_id;
+    if (!count)
+        return 0;
+    solaris_dns_upstream_t *items = NULL;
+    if (count < total && !(items = cfg_alloc(&c->image->arena, count * sizeof(*items)))) {
+        cfg_fail(c, map, "DNS", SOLARIS_ENOMEM, "configuration memory budget exhausted");
+        return 0;
+    }
+    for (size_t i = 0, kept = 0; i < total; ++i)
+        if (!list[i].egress_id) {
+            if (items)
+                items[kept] = list[i];
+            sources[role * SOLARIS_DNS_MAX_UPSTREAMS + kept++] = sources[from * SOLARIS_DNS_MAX_UPSTREAMS + i];
+        }
+    dns->upstreams[role] = items ? items : list;
+    dns->upstream_count[role] = count;
+    return count;
+}
+/* Unwritten roles. Route lookups follow `upstream`. Direct-target,
+ * proxy-server and bootstrap lookups must work without a proxy: they follow
+ * `upstream` only while none of its entries egresses through a node or group.
+ * Otherwise they take the direct-egress entries of a written direct-upstream
+ * (proxy-server/bootstrap only), else those of `upstream`; with none the role
+ * stays empty and the runtime uses the host system resolver. */
+static void inherit(cfg_context_t *c, cfg_node_t *map, solaris_config_dns_t *dns, cfg_node_t **sources) {
+    const size_t query = SOLARIS_DNS_CLIENT_QUERY - 1, direct = SOLARIS_DNS_DIRECT_TARGET - 1;
+    int written[SOLARIS_DNS_ROLE_COUNT], proxied = 0;
+    for (size_t role = 0; role < SOLARIS_DNS_ROLE_COUNT; ++role)
+        written[role] = dns->upstream_count[role] != 0;
+    for (size_t i = 0; i < dns->upstream_count[query]; ++i)
+        proxied |= dns->upstreams[query][i].egress_id != 0;
+    for (size_t role = 0; role < SOLARIS_DNS_ROLE_COUNT; ++role) {
+        dns->upstream_set_id[role] = role + 1;
+        if (written[role] || role == query)
+            continue;
+        if (role == SOLARIS_DNS_ROUTE_TARGET - 1 || !proxied) {
+            dns->upstreams[role] = dns->upstreams[query];
+            dns->upstream_count[role] = dns->upstream_count[query];
+            memcpy(&sources[role * SOLARIS_DNS_MAX_UPSTREAMS], &sources[query * SOLARIS_DNS_MAX_UPSTREAMS],
+                   SOLARIS_DNS_MAX_UPSTREAMS * sizeof(*sources));
+        } else if (role == direct || !written[direct] || !direct_entries(c, map, dns, sources, role, direct))
+            (void)direct_entries(c, map, dns, sources, role, query);
+    }
+}
 /* Proxy-server and bootstrap lookups are the leaf level of the dependency
  * graph: any upstream they use must not egress through a node whose own server
- * name needs proxy-server lookups, including through inherited lists. */
+ * name needs proxy-server lookups. Inherited lists never egress through a
+ * proxy (see inherit), so only written lists can fail here. */
 static void cycles(cfg_context_t *c, const solaris_config_dns_t *dns, cfg_node_t *const *roles) {
     static const char *const names[SOLARIS_DNS_ROLE_COUNT] = {"route-upstream", "direct-upstream", "proxy-upstream",
                                                               "bootstrap-upstream", "upstream"};
@@ -448,8 +500,8 @@ static void cycles(cfg_context_t *c, const solaris_config_dns_t *dns, cfg_node_t
                 char path[256];
                 (void)snprintf(path, sizeof(path), "DNS.%s[%zu]", names[role], i);
                 cfg_fail(c, roles[role * SOLARIS_DNS_MAX_UPSTREAMS + i], path, SOLARIS_EINVAL,
-                         "DNS dependency cycle: proxy-server/bootstrap upstream egresses through a node whose server "
-                         "name needs proxy-server resolution");
+                         "DNS dependency cycle: this proxy-server/bootstrap upstream egresses through a node whose "
+                         "server name needs proxy-server resolution; use a direct or numeric-server egress");
             }
 }
 static void hosts(cfg_context_t *c, cfg_node_t *map, solaris_config_dns_t *dns) {
@@ -583,22 +635,10 @@ static void dns_compile(cfg_context_t *c, cfg_node_t *root) {
         if (dns->enabled && !dns->upstream_count[SOLARIS_DNS_CLIENT_QUERY - 1])
             cfg_fail(c, map, "DNS.upstream", SOLARIS_EINVAL,
                      "enabled DNS requires explicit numeric upstreams; no implicit public resolvers");
-        for (size_t role = 0; role < SOLARIS_DNS_ROLE_COUNT; ++role) {
-            /* Empty roles inherit the client-query upstreams (never that role onto itself). */
-            if (!dns->upstream_count[role] && role != SOLARIS_DNS_CLIENT_QUERY - 1) {
-                dns->upstreams[role] = dns->upstreams[SOLARIS_DNS_CLIENT_QUERY - 1];
-                dns->upstream_count[role] = dns->upstream_count[SOLARIS_DNS_CLIENT_QUERY - 1];
-                memcpy(&role_sources[role * SOLARIS_DNS_MAX_UPSTREAMS],
-                       &role_sources[(SOLARIS_DNS_CLIENT_QUERY - 1) * SOLARIS_DNS_MAX_UPSTREAMS],
-                       SOLARIS_DNS_MAX_UPSTREAMS * sizeof(*role_sources));
-            }
-            dns->upstream_set_id[role] = role + 1;
-        }
+        if (!c->errors)
+            inherit(c, map, dns, role_sources);
         if (!c->errors)
             cycles(c, dns, role_sources);
-        if (dns->upstream_count[SOLARIS_DNS_CLIENT_QUERY - 1] > 1)
-            cfg_diagnostic(c, map, "DNS.upstream", SOLARIS_DIAGNOSTIC_WARNING, SOLARIS_CONFIG_NORMALIZE, SOLARIS_OK,
-                           "DNS upstreams currently use ordered transport failover, not parallel racing");
     }
     if (policy_section && !c->errors)
         policies(c, policy_section, dns);

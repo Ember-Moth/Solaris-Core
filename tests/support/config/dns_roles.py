@@ -210,9 +210,47 @@ def test(binary, proxy):
              "cycle rejection passed" if proxy else ""))
 
 
+def proxied_upstream(binary):
+    """`upstream` only through a name-addressed node, other roles unwritten
+    except direct-upstream: proxy-server lookups of the node's own name take
+    the direct resolver instead of looping through the node they resolve."""
+    with ExitStack() as stack:
+        local = stack.enter_context(Resolver({"node.test", "direct.test"}))
+        egress = stack.enter_context(Resolver({"route.test"}, tcp=True))
+        origin = EchoPeer()
+        stack.callback(origin.socket.close)
+        server_port, forwarded = stack.enter_context(proxy_endpoint((egress.port,)))
+        profile = ("[General]\nconfig-version=1\n[Listener]\nsocks=socks5,127.0.0.1,7891\n"
+                   f"[Proxy]\nForward = socks5, node.test, {server_port}\n"
+                   "[DNS]\nenabled=true\nuse-system-hosts=false\nipv6=false\n"
+                   f"upstream=tcp://127.0.0.1:{egress.port}?egress=Forward\n"
+                   f"direct-upstream=127.0.0.1:{local.port}\n"
+                   "[Rule]\nDOMAIN,direct.test,DIRECT\nIP-CIDR,127.0.0.1/32,DIRECT\nFINAL,REJECT\n")
+        directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="solaris-dns-proxied-")))
+        path = directory / "proxied.conf"
+        path.write_text(profile)
+        host = Host(binary, path)
+        stack.callback(host.abort)
+        port = host.ready["listeners"][0]["port"]
+        # The IP rule resolves route.test through upstream: DNS over TCP via
+        # the node, whose server name the proxy-server role resolves locally.
+        for name in ("route.test", "direct.test"):
+            with socks_greet(port) as conn:
+                socks_request(conn, name, origin.port)
+                assert_echo(conn, name.encode())
+        host.finish()
+        origin.check()
+        assert local.names == ["node.test", "direct.test"], local.names
+        assert egress.names == ["route.test"], egress.names
+        assert forwarded == [("127.0.0.1", egress.port)], forwarded
+    print("Native DNS roles: proxied upstream with unwritten roles resolved the node's server name directly")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("host")
     parser.add_argument("--socks5-outbound", action="store_true")
     args = parser.parse_args()
     test(args.host, args.socks5_outbound)
+    if args.socks5_outbound:
+        proxied_upstream(args.host)
