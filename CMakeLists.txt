@@ -1339,7 +1339,9 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
     endif()
     # Proxy chains end to end: pinned sing-box hops and exits, a pinned Xray
     # VLESS exit, and the SDK driver with a counting host socket policy.
-    if("proxy_chain" IN_LIST solaris_enabled_modules AND TARGET solaris_runtime_proxy_tests AND
+    # Windows has no asynchronous socket policy yet (platform info reports
+    # ENOTSUP), so the driver cannot create its engine there.
+    if(NOT WIN32 AND "proxy_chain" IN_LIST solaris_enabled_modules AND TARGET solaris_runtime_proxy_tests AND
        DEFINED solaris_xray_peer AND DEFINED solaris_peer AND "proxy_inbound" IN_LIST solaris_enabled_modules AND
        SOLARIS_ENABLE_SOCKS5 AND "shadowsocks" IN_LIST solaris_enabled_modules AND
        "trojan" IN_LIST solaris_enabled_modules AND "vless" IN_LIST solaris_enabled_modules AND

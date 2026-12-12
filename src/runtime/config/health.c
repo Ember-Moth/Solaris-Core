@@ -16,7 +16,7 @@ struct solaris_health_runtime {
     solaris_health_probe_backend_t backend;
     uint64_t serial;
     size_t in_flight;
-    int timer_initialized, timer_closing;
+    int timer_initialized, timer_closing, closed;
 };
 typedef struct health_request {
     struct health_request *next;
@@ -175,7 +175,6 @@ static solaris_status_t plan_prepare(solaris_service_prepare_t phase, solaris_co
     solaris_status_t rc = ensure_health(manager);
     if (rc != SOLARIS_OK)
         return rc;
-    solaris_health_runtime_t *health = manager->health;
     solaris_budget_t *budget = manager->budget;
     solaris_health_plan_t *plan = solaris_memory_allocate(budget, sizeof(*plan));
     if (!plan)
@@ -214,12 +213,6 @@ static solaris_status_t plan_prepare(solaris_service_prepare_t phase, solaris_co
     rc = snapshot_create(budget, bundle->control->health_count, &bundle->health_snapshot);
     if (rc != SOLARIS_OK)
         return rc;
-    if (!health->timer_initialized) {
-        if (uv_timer_init(solaris_runtime_control_loop(manager->engine), &health->timer))
-            return SOLARIS_EIO;
-        health->timer.data = manager;
-        health->timer_initialized = 1;
-    }
     return SOLARIS_OK;
 }
 
@@ -584,11 +577,25 @@ static void dispatch(solaris_config_bundle_t *bundle, health_check_t *check, uin
     }
     check->due = plus_ms(now, RETRY_MS);
 }
+/* The control-loop timer exists only while a plan can be scheduled: created
+ * on first use and never again once the service closed. A candidate prepared
+ * during shutdown therefore cannot re-arm a handle that stop already closed. */
+static int ensure_timer(solaris_config_manager_t *manager)
+{
+    solaris_health_runtime_t *health = manager->health;
+    if (health->timer_initialized)
+        return !health->timer_closing;
+    if (health->closed || uv_timer_init(solaris_runtime_control_loop(manager->engine), &health->timer))
+        return 0;
+    health->timer.data = manager;
+    health->timer_initialized = 1;
+    return 1;
+}
 static void pump(solaris_config_manager_t *manager)
 {
     solaris_health_runtime_t *health = manager->health;
     solaris_config_bundle_t *bundle = health->active;
-    if (!bundle)
+    if (!bundle || !ensure_timer(manager))
         return;
     solaris_health_plan_t *plan = bundle->health;
     uv_timer_stop(&health->timer);
@@ -643,7 +650,8 @@ static void activate(solaris_config_manager_t *manager, solaris_config_bundle_t 
                                                                                       : SOLARIS_EAGAIN;
         while (old->health->requests)
             finish_request(old->health->requests, status);
-        uv_timer_stop(&health->timer);
+        if (health->timer_initialized && !health->timer_closing)
+            uv_timer_stop(&health->timer);
         for (size_t i = 0; i < old->health->count; ++i)
             cancel_job(old->health->checks[i].job);
         solaris_config_bundle_release(old);
@@ -668,6 +676,8 @@ static int health_stop(solaris_service_stop_t phase, solaris_config_manager_t *m
         manager->health = NULL;
         solaris_memory_free(health);
     } else {
+        if (phase == SOLARIS_SERVICE_CLOSE)
+            health->closed = 1;
         activate(manager, NULL);
         if (phase == SOLARIS_SERVICE_CLOSE && health->timer_initialized && !health->timer_closing) {
             health->timer_closing = 1;
