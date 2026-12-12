@@ -30,7 +30,7 @@ Solaris Conf v1 是当前字节/文件入口的原生格式。下面第 1–2 �
 | `[Rule]` | 有序规则行 | 基础 matcher 与唯一且末尾的 FINAL |
 | `[Listener]` | 命名入站模块实例 | http、socks5、mixed、dns、tun、tproxy；受构建裁剪约束 |
 | `[Authentication]` | 命名用户密码集合 | 可被 General 和支持认证的入站模块引用 |
-| `[DNS]` | 内部 DNS 服务配置 | 数值上游 URI、解析角色、出口、失败转移、hosts/cache；详见 1.7 |
+| `[DNS]` | 内部 DNS 服务配置 | 数值上游 URI、解析角色与继承、出口、多上游并发、hosts/cache；详见 1.7 |
 | `[DNS Policy]` | 有序域名策略 | 按域名/后缀选择有序上游列表；详见 1.7 |
 | `[Host]` | 数值地址集合或域名别名 | 双栈、多地址、别名与循环检测 |
 
@@ -371,7 +371,7 @@ enabled = true
 use-system-hosts = false
 upstream = udp://127.0.0.1:5353, tcp://[::1]:5353
 proxy-upstream = 127.0.0.2
-failover-rcodes = servfail, refused
+failover-rcodes = refused
 ipv6 = true
 ipv6-wait-ms = 100
 
@@ -386,7 +386,8 @@ alias.example = api.example
 
 `SOLARIS_ENABLE_DNS=OFF` 整体裁剪 DNS 服务、各上游传输、`dns` 监听、TUN DNS 劫持及 Fake-IP。此时 `[DNS]`、`[DNS Policy]`、`[Host]`、`dns-hijack` 和 Fake-IP checkpoint 导出返回 `SOLARIS_ENOTSUP`；不使用这些能力的配置（包括普通 TUN）仍可运行。宿主网络快照若要求 strict DNS 或提供系统 DNS 上游、hosts，也会返回 `SOLARIS_ENOTSUP`，不会静默回退。
 
-启用时必须显式设置 upstream，不内置公网 DNS，也不在该模式下回退系统查询。
+启用时必须显式设置 upstream，不内置公网 DNS。只有按下面的继承表留空的角色使用系统 resolver：宿主快照列出的系统 DNS 服务器，
+没有这些服务器且未要求 strict DNS 时为系统查询；strict DNS 下没有系统 DNS 服务器时 prepare 返回 ENOTSUP。
 `enabled=false` 且宿主未要求 strict DNS 时，运行时可以使用系统 resolver；strict DNS 要求宿主提供网络快照、保护回调与有效上游。
 启用 DNS 且保留 `use-system-hosts=true` 时，prepare 要求显式宿主网络快照；没有该快照可设置 `use-system-hosts=false`。
 DNS 服务跟随已提交的宿主网络快照：commit 不同 `network_revision` 时改用新快照的系统 DNS 服务器、hosts 与 socket 策略，清空缓存、关闭旧网络的上游连接，
@@ -397,16 +398,27 @@ DNS 服务跟随已提交的宿主网络快照：commit 不同 `network_revision
 | `enabled` / `ipv6` | false / false |
 | `use-hosts` / `use-system-hosts` | true / true；系统 hosts 来自宿主快照 |
 | `ipv6-wait-ms` | 100 毫秒，0–10000 |
-| `upstream` | 客户端查询的上游列表，也是各角色的缺省值。每份列表 1–16 个上游 URI |
-| `route-upstream` | 目的 IP 路由规则触发域名解析时使用的有序列表。省略时使用 upstream。Direct 可复用本次路由选中的数值地址 |
-| `direct-upstream` / `proxy-upstream` / `bootstrap-upstream` | 独立角色列表；缺省使用显式 upstream 集合，不添加其他服务器 |
-| `failover-rcodes` | 缺省为空：只有传输失败才尝试下一个上游。可列出 `servfail`、`refused`、`notimp`（不重复），收到这些 RCODE 时也尝试下一个上游 |
+| `upstream` | 客户端查询的上游列表，也是其他角色省略时的来源（见下方继承表）。每份列表 1–16 个上游 URI |
+| `route-upstream` | 目的 IP 路由规则触发域名解析时使用的列表。省略时使用 upstream。Direct 可复用本次路由选中的数值地址 |
+| `direct-upstream` / `proxy-upstream` / `bootstrap-upstream` | Direct 目的、代理服务器、bootstrap 角色的独立列表；省略时见下方继承表，不添加其他服务器 |
+| `failover-rcodes` | SERVFAIL 总是失败答复。可再列出 `refused`、`notimp`，使其也算失败答复（`servfail` 也可写，与缺省相同；不重复） |
 | `mode` | `normal`（缺省）或 `fake-ip`。fake-ip 要求 `enabled=true` 且至少声明一个地址池 |
 | `fake-ip-range` / `fake-ip6-range` | Fake-IP 的 IPv4（前缀 8–30）/ IPv6（前缀 64–126）CIDR，缺省不启用该地址族。分配范围为 CIDR 去掉首地址（IPv4 另去掉末地址），每族最多 2^32−1 个、两族合计最多 65536 个活动映射 |
 | `fake-ip-filter` | 不使用 Fake-IP 的名称列表，最多 1024 项：`名称` 只匹配该名称，`+.名称` 匹配该名称及其子域；规范化同 DNS Policy |
 | `fake-ip-ttl` | 合成答复的 TTL，秒，1–3600，缺省 1 |
 | `cache-algorithm` | 缺省或 lru |
 | `cache-size` | 缺省/0 使用现有 4096 项上限，也可显式 4096；其他值暂不支持 |
+
+**角色继承。** 写出的角色列表按原样使用。省略的角色按下表取得列表，其中“直连上游”指未写 `egress` 或 `egress=DIRECT` 的上游：
+
+| 省略的角色 | `upstream` 全部直连 | `upstream` 含经节点/组出口的上游 |
+| --- | --- | --- |
+| `route-upstream` | upstream | upstream |
+| `direct-upstream` | upstream | upstream 中的直连上游；没有则用系统 resolver |
+| `proxy-upstream`、`bootstrap-upstream` | upstream | 写出的 direct-upstream 中的直连上游；没有则取 upstream 中的直连上游；仍没有则用系统 resolver |
+
+代理服务器与 bootstrap 解析、以及 Direct 目的解析须在不经代理时可用，所以省略的这三个角色从不继承经代理出口的上游：
+把 upstream 改为经代理的 DoH/DoT 时，节点自身服务器名的解析不会再依赖该代理，不形成解析环；客户端查询与路由解析照常经代理。
 
 **上游 URI。** 写法为 `[scheme://]地址[:端口][?参数]`，列表在引号外的逗号处分隔。
 地址必须是数字 IPv4 或带方括号的 IPv6，不带 scope；主机名返回 ENOTSUP（上游主机名的 bootstrap 解析尚未实现），不经过 DNS 或系统查询。
@@ -422,8 +434,11 @@ DNS 服务跟随已提交的宿主网络快照：commit 不同 `network_revision
 省略 `egress` 时，DNS transport 使用宿主网络策略保护的物理 socket，不依赖内置 DIRECT 出站。
 显式填写 `egress=DIRECT` 也走物理 socket，但要求启用内置 DIRECT；填写 `[Proxy]` 节点或 `[Proxy Group]`/GLOBAL 组名时，DNS 连接经该出站建立。
 名称必须已定义，不能是 REJECT，不能含 `&`。经组出口时，按当前控制视图递归选到叶节点；FLOW 组以上游地址和端口为目的 key。
-多个上游按顺序尝试。传输失败（含连接、出口、协议校验错误）和 `failover-rcodes` 列出的 RCODE 进入下一个上游；NOERROR、NXDOMAIN 与 NODATA 是最终答复。
-全部失败时，若收到过 DNS 答复则返回最后一个，否则返回最后的传输错误。单个上游超时会耗尽同一请求的总期限（缺省 5 秒），不会再尝试后续上游。
+
+**多个上游。** 一份列表的全部上游同时查询，第一个答复胜出，其余查询随即取消（迟到的答复被丢弃）。NOERROR、NXDOMAIN 与 NODATA 都是答复；
+传输失败（含连接、出口、协议校验错误与超时）、SERVFAIL 和 `failover-rcodes` 列出的 RCODE 是失败，失败在还有上游未返回时不会胜出。
+全部失败时，若收到过失败答复则返回最后收到的一个，否则返回最后的传输错误。所有上游共用同一查询期限（缺省 5 秒）。
+取消、关闭、访问拒绝与网络代际变化是终止错误，任一上游遇到即结束整个查询。
 
 **Fake-IP。** 只有客户端查询角色（DNS 监听或 TUN 的 UDP/TCP DNS 劫持）的 IN A/AAAA 查询会得到合成地址；路由目的、Direct、代理服务器与 bootstrap 角色使用真实地址。设置 `use-hosts=false` 可仅对客户端 wire 查询忽略 `[Host]`，同时保留出站拨号时的 `[Host]` 地址解析。
 Host 命中、`fake-ip-filter` 命中及其他类型（含 HTTPS/SVCB）照常解析。查询地址族没有地址池时返回无答案的 NOERROR，不向上游补查真实地址；
@@ -447,7 +462,7 @@ reload（包括关闭 Fake-IP 或修改 filter/TTL）不删除、不改绑已有
 上游看到的 DNS ID 为 0，回交时恢复。`:authority` 为 `server-name`（非 443 端口时带端口）。只接受最终 200、无参数的 `application/dns-message`、与 content-length 一致且完整匹配的 DNS 答复，
 1xx 跳过（101 失败），3xx 视为失败且不跟随，拒绝 server push、trailer 与内容编码；`Age` 严格解析后从答复 TTL 中扣除（负答复的 SOA 先取 TTL 与 MINIMUM 的较小值）。
 GOAWAY 只在新连接上按原期限重试一次被证明未处理的流；RST_STREAM 与连接中断只结束受影响的查询。
-任何失败都不会降级为明文、HTTP/1.1 或改用其他地址，只按上面的失败转移进入下一个上游。TC 置位的答复视为传输错误。
+任何失败都不会降级为明文、HTTP/1.1 或改用其他地址，只算该上游失败，按上面的多上游规则处理。TC 置位的答复视为传输错误。
 同一池键（传输、上游端点、`server-name`、HTTPS 路径、trust 对象、出口及其实际叶节点、resolver/network revision）的查询复用连接，每条连接最多 16 个流水查询或并发流，空闲 30 秒关闭，建连与握手最长 5 秒且不超过等待查询的期限；
 任一键值变化后，新查询建立新连接，旧连接只为已经发出的旧查询排空，空闲后由服务关闭；网络代际变化与 engine 停止关闭全部连接。取消或超时的查询不打断同连接上的其他查询。
 每种 scheme 是一个独立的 DNS 传输模块（`udp`、`tcp`、`tls`、`https`，选项 `SOLARIS_ENABLE_DNS_UDP/TCP/DOT/DOH`，后两者在关闭 TLS 时随之关闭）。
@@ -461,10 +476,11 @@ DOMAIN 只匹配该名称；DOMAIN-SUFFIX 匹配该名称及其按 label 对齐�
 策略只作用于客户端查询、路由目的和 Direct 目的三个角色，匹配名称是 Host 别名改写后真正发往上游的查询名；未命中时使用该角色的列表。
 代理服务器与 bootstrap 角色始终只使用各自的列表，不受策略影响。缓存按命中的策略与上游列表分别保存，不在不同列表间复用答案。
 
-**出口与依赖环。** 节点自身的服务器域名用代理服务器角色（`proxy-upstream`，缺省继承 upstream）解析。链式节点（`underlying-proxy`）不解析自己的服务器名，判断时取其第一跳：只有第一跳（含经组可能选到的第一跳）的服务器地址是域名，经该节点的出口才依赖代理服务器角色。
-若某个上游的出口展开后包含以域名作为服务器地址的节点，它依赖代理服务器角色；编译时拒绝把这样的上游放进代理服务器或 bootstrap 角色的实际列表（含继承来的缺省列表），报 EINVAL 并指出上游位置。
+**出口与依赖环。** 节点自身的服务器域名用代理服务器角色（`proxy-upstream`，省略时见上方继承表）解析。链式节点（`underlying-proxy`）不解析自己的服务器名，判断时取其第一跳：只有第一跳（含经组可能选到的第一跳）的服务器地址是域名，经该节点的出口才依赖代理服务器角色。
+若某个上游的出口展开后包含以域名作为服务器地址的节点，它依赖代理服务器角色。继承得到的代理服务器与 bootstrap 列表只含直连上游，不会出现这种依赖；
+显式写出的 `proxy-upstream` 或 `bootstrap-upstream` 含这样的上游时编译报 EINVAL，指出该上游位置，并提示改用直连或数字服务器节点出口。
 于是依赖关系只能由客户端/路由/Direct 角色单向指向代理服务器角色，后者只能使用 DIRECT 或数字服务器节点作为出口，不存在静态环。
-运行时再按查询角色检查：代理服务器与 bootstrap 角色的查询若在出口选到域名服务器节点（例如组切换后的成员），该上游以 EDEADLOCK 失败并转到下一个，不发起递归解析；
+运行时再按查询角色检查：代理服务器与 bootstrap 角色的查询若在出口选到域名服务器节点（例如组切换后的成员），该上游以 EDEADLOCK 失败，其余上游照常，不发起递归解析；
 请求的绝对期限贯穿出口连接、节点建连及其内部解析，重试不延长期限。网络代际变化仍按终止错误结束请求，不当作普通失败继续选路。
 
 示例中的 `Resolver` 监听类型为 `dns`，在 IPv4 回环端口 1053 提供 UDP 和 TCP，并使用端口 5353 的独立上游。`[DNS]` 不声明监听；若不提供 DNS 监听，可省略 `[Listener]` 中的 `dns` 条目，内部解析仍可使用。使用监听 ID 在 prepare 时覆盖为端口 0，两个传输会绑定同一临时端口。prepared 与 active 的监听快照均报告真实端点。DNS 监听使用客户端查询角色的 `upstream`，并遵循 `use-hosts`。
