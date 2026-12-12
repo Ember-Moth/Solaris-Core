@@ -117,6 +117,13 @@ static void basics(void) {
           solaris_route_table_rule_target(table, 0) == groups[0].id &&
           solaris_route_table_rule_target(table, 1) == solaris_config_direct_target(c));
     CHECK(solaris_config_global_target(c) == groups[1].id);
+    /* GLOBAL: the groups, then the proxies, then DIRECT and REJECT; it starts
+     * on its first member. Private destinations bypass it by default. */
+    const solaris_config_node_t *builtins = solaris_config_nodes(c, NULL);
+    CHECK(groups[1].member_count == 4 && groups[1].selected_id == groups[0].id &&
+          groups[1].members[0] == groups[0].id && groups[1].member_groups[0] == 0 && groups[1].members[1] == stable &&
+          groups[1].members[2] == builtins[0].id && groups[1].members[3] == builtins[1].id);
+    CHECK(solaris_config_global_bypass(c));
     CHECK(!strcmp(user_node(c)->type, "socks5") && user_node(c)->requirements == SOLARIS_MODULE_REQUIRES_DATAGRAM);
     solaris_config_retain(c);
     solaris_config_release(c);

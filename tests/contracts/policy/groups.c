@@ -155,11 +155,47 @@ static void check_balancing(void)
     }
     solaris_config_release(image);
 }
+/* GLOBAL lists the configured groups, then the configured proxies, then the
+ * built-in DIRECT and REJECT, and starts on its first member. */
+static void check_global(void)
+{
+    if (!SOLARIS_HAS_GROUP_SELECT || !SOLARIS_HAS_DIRECT)
+        return;
+    solaris_config_t *image = compile("[General]\nconfig-version=1\nmode=global\n[Proxy]\nB=direct\nA=direct\n"
+                                      "[Proxy Group]\nOuter=select,Inner,A\nInner=select,B\n", SOLARIS_OK);
+    size_t count, node_count;
+    const solaris_config_group_t *groups = solaris_config_groups(image, &count);
+    const solaris_config_node_t *nodes = solaris_config_nodes(image, &node_count);
+    const size_t builtin = node_count - 2, *order = solaris_config_group_order(image);
+    CHECK(count == 3 && builtin >= 1 && !strcmp(nodes[builtin].name, "B") && !strcmp(nodes[builtin + 1].name, "A"));
+    const solaris_config_group_t *global = &groups[2];
+    CHECK(!strcmp(global->name, "GLOBAL") && global->id == solaris_config_global_target(image));
+    CHECK(global->member_count == 2 + node_count && global->selected_id == groups[0].id);
+    for (size_t i = 0; i < 2; ++i)
+        CHECK(global->members[i] == groups[i].id && global->member_groups[i] == i);
+    for (size_t i = 0; i < node_count; ++i) {
+        size_t node = i < 2 ? builtin + i : i - 2;
+        CHECK(global->members[2 + i] == nodes[node].id && global->member_groups[2 + i] == SIZE_MAX);
+    }
+    CHECK(order[0] == 1 && order[1] == 0 && order[2] == 2);
+    CHECK(solaris_config_global_bypass(image));
+    solaris_config_release(image);
+    /* The bypass switch, and no group may contain GLOBAL (it contains them). */
+    image = compile("[General]\nconfig-version=1\nmode=direct\nglobal-bypass-private=false\n", SOLARIS_OK);
+    CHECK(!solaris_config_global_bypass(image));
+    solaris_config_release(image);
+    image = compile("[General]\nconfig-version=1\nmode=direct\nglobal-bypass-private=true\n", SOLARIS_OK);
+    CHECK(solaris_config_global_bypass(image));
+    solaris_config_release(image);
+    compile("[General]\nconfig-version=1\nmode=direct\nglobal-bypass-private=1\n", SOLARIS_EINVAL);
+    compile(HEADER "P=select,DIRECT,GLOBAL\n", SOLARIS_EINVAL);
+}
 int main(void)
 {
     check_registry();
     check_health_choices();
     check_balancing();
-    puts("group modules: configuration, DAG, health choices and flow strategies passed");
+    check_global();
+    puts("group modules: configuration, DAG, health choices, flow strategies and GLOBAL membership passed");
     return 0;
 }

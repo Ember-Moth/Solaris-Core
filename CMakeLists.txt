@@ -643,6 +643,18 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
                                 "$<TARGET_FILE:solaris_config_host>")
                             set_tests_properties(config_dns_fakeip_contract PROPERTIES TIMEOUT 120
                                 LABELS "m3;M3-F01;M3-F02;M3-F03")
+                            if("socks5" IN_LIST solaris_enabled_modules AND "group_select" IN_LIST solaris_enabled_modules
+                               AND "probe" IN_LIST solaris_enabled_modules)
+                                # GLOBAL membership, global-mode bypass incl. Fake-IP, nested/chained probes.
+                                set(global_mode_args)
+                                if("proxy_chain" IN_LIST solaris_enabled_modules)
+                                    list(APPEND global_mode_args --chain)
+                                endif()
+                                add_test(NAME config_global_mode_contract COMMAND "${Python3_EXECUTABLE}"
+                                    "${PROJECT_SOURCE_DIR}/tests/support/config/global_mode.py"
+                                    "$<TARGET_FILE:solaris_config_host>" ${global_mode_args})
+                                set_tests_properties(config_global_mode_contract PROPERTIES TIMEOUT 120)
+                            endif()
                         endif()
                         if("dns_dot" IN_LIST solaris_enabled_modules AND "dns_tcp" IN_LIST solaris_enabled_modules AND
                            "socks5" IN_LIST solaris_enabled_modules)

@@ -406,6 +406,7 @@ static void groups_compile(cfg_context_t *c, cfg_node_t *groups, cfg_node_t *mod
             (solaris_config_group_t){.id = identity(name), .name = name, .module = module};
     }
     const solaris_group_module_t *manual = solaris_group_module_manual();
+    const size_t configured = image->snapshot.group_count;
     if (manual && image->snapshot.node_count) {
         uint64_t id = identity("GLOBAL");
         for (size_t i = 0; i < image->snapshot.node_count; ++i)
@@ -429,7 +430,7 @@ static void groups_compile(cfg_context_t *c, cfg_node_t *groups, cfg_node_t *mod
             (void)snprintf(path, sizeof(path), "Proxy Group[%zu]", i);
         else
             (void)snprintf(path, sizeof(path), "GLOBAL");
-        size_t length = map ? (members ? members->count : 0) : image->snapshot.node_count;
+        size_t length = map ? (members ? members->count : 0) : configured + image->snapshot.node_count;
         if (!length) {
             cfg_fail(c, map, path, SOLARIS_EINVAL, "group requires at least one member");
             continue;
@@ -444,7 +445,14 @@ static void groups_compile(cfg_context_t *c, cfg_node_t *groups, cfg_node_t *mod
         for (size_t j = 0; j < length; ++j) {
             edges[j] = SIZE_MAX;
             if (!map) {
-                ids[j] = image->nodes[j].id;
+                /* GLOBAL: the configured groups, then the configured proxies,
+                 * then the built-in DIRECT and REJECT, each in their order. */
+                size_t proxies = image->snapshot.node_count - c->builtin_nodes, n = j - configured;
+                if (j < configured)
+                    edges[j] = j;
+                ids[j] = j < configured  ? image->groups[j].id
+                         : n < proxies   ? image->nodes[c->builtin_nodes + n].id
+                                         : image->nodes[n - proxies].id;
                 continue;
             }
             char full[256];
@@ -453,6 +461,8 @@ static void groups_compile(cfg_context_t *c, cfg_node_t *groups, cfg_node_t *mod
             ids[j] = member->length && member->length <= 127 ? cfg_target(c, ref) : 0;
             if (!ids[j])
                 target_fail(c, member, full, "unknown or invalid group member");
+            else if (ids[j] == image->global_target)
+                cfg_fail(c, member, full, SOLARIS_EINVAL, "GLOBAL contains every group and cannot be a member");
             else {
                 for (size_t k = 0; k < j; ++k)
                     if (ids[k] == ids[j])
@@ -722,7 +732,7 @@ void cfg_image_compile(cfg_context_t *c, cfg_node_t *root) {
         cfg_fail(c, root, "General", SOLARIS_EINVAL, "[General] with config-version = 1 is required");
         return;
     }
-    const char *allowed[] = {"config-version", "mode", "authentication"};
+    const char *allowed[] = {"config-version", "mode", "authentication", "global-bypass-private"};
     fields_check(c, general, "General", allowed, sizeof(allowed) / sizeof(*allowed));
     cfg_node_t *version = get(general, "config-version");
     if (!version || strcmp(version->scalar, "1")) {
@@ -742,6 +752,7 @@ void cfg_image_compile(cfg_context_t *c, cfg_node_t *root) {
         else
             cfg_fail(c, get(general, "mode"), "General.mode", SOLARIS_EINVAL, "unsupported routing mode");
     }
+    c->image->global_bypass = bool_field(c, general, "global-bypass-private", "General", 1);
     solaris_status_t rc = solaris_builtin_registry_create(c->budget, &c->registry, NULL);
     if (rc != SOLARIS_OK) {
         cfg_fail(c, root, "Proxy", rc, "module registry could not be created");
@@ -768,6 +779,7 @@ void cfg_image_compile(cfg_context_t *c, cfg_node_t *root) {
         if (!config)
             return;
         node_add(c, identity(module->builtin), module->builtin, module->name, module->udp_default, config, 0, 0);
+        c->builtin_nodes++;
     }
     c->image->direct_target = cfg_target(c, "DIRECT");
     if (c->image->snapshot.mode == SOLARIS_MODE_DIRECT && !c->image->direct_target)
@@ -820,6 +832,7 @@ void cfg_image_compile(cfg_context_t *c, cfg_node_t *root) {
         fingerprint *= UINT64_C(1099511628211);
         fingerprint ^= c->image->listeners[i].listen.port;
     }
+    fingerprint ^= (uint64_t)c->image->global_bypass << 8;
     c->image->snapshot.fingerprint = fingerprint ^ c->image->snapshot.mode;
 }
 

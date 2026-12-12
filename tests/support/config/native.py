@@ -110,6 +110,19 @@ def main():
     for mode in ('direct', 'global'):
         actual = run(mode + '-ignores-rules', GENERAL + f'mode={mode}\n[Rule]\nFINAL,REJECT\n', ROUTE)
         assert actual['route'] == {'node': 'DIRECT', 'rule': -1, 'udp': True, 'dns_calls': 0}
+    # GLOBAL lists groups, then proxies, then DIRECT and REJECT, and starts on
+    # its first member; global mode keeps private destinations DIRECT unless
+    # [General] global-bypass-private=false.
+    profile = 'mode=global\n{switch}[Proxy]\np=direct\n[Proxy Group]\nG=select,p\n'
+    ordered = run('global-members', GENERAL + profile.format(switch=''), ROUTE)
+    assert ordered['groups'][-1] == {'name': 'GLOBAL', 'selected': 'G', 'members': ['G', 'p', 'DIRECT', 'REJECT']}
+    assert ordered['route'] == {'node': 'p', 'rule': -1, 'udp': True, 'dns_calls': 0}
+    private = ('tcp', '192.168.1.10', '443', '127.0.0.2', '45000', '-')
+    for name, switch, node in [('global-private-bypass', '', 'DIRECT'),
+                               ('global-private-no-bypass', 'global-bypass-private=false\n', 'p')]:
+        actual = run(name, GENERAL + profile.format(switch=switch), private)
+        assert actual['route'] == {'node': node, 'rule': -1, 'udp': True, 'dns_calls': 0}, (name, actual)
+    run('global-member-of-group', GENERAL + 'mode=direct\n[Proxy Group]\nG=select,GLOBAL\n', status=-1)
     for name, text, status in [
         ('missing-version', '[General]\nmode=direct\n', -1),
         ('unknown-version', '[General]\nconfig-version=2\nmode=direct\n', -1),

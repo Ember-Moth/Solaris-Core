@@ -250,6 +250,7 @@ solaris_status_t solaris_config_route(void *context, solaris_executor_t *owner,
     if (admission->binding) out->sniff = admission->binding->definition->info.sniff;
     out->direct_target = solaris_config_direct_target(image);
     out->global_target = solaris_config_global_target(image);
+    out->global_bypass = solaris_config_global_bypass(image);
     out->timeout_ms = 10000;
     out->metadata.config_revision = bundle->revision;
     out->metadata.selection_revision = admission->control->revision;

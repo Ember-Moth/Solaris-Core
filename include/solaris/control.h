@@ -112,8 +112,12 @@ typedef struct solaris_health_check_result {
 typedef void (*solaris_health_check_callback_t)(void *context, solaris_status_t status,
     const solaris_health_check_result_t *result, const solaris_error_t *error);
 
-/* Asynchronously refresh the scheduled checks of a node or of the leaves of a
- * group, reusing in-flight checks. Cancelling only removes this waiter;
+/* Asynchronously refresh the scheduled checks of a node or of one path per
+ * member of a group: a member node, or the leaf a member group currently
+ * routes to (every leaf below it when that path reaches a load-balance
+ * group); an automatic group checks them at its URL, a manual group reuses
+ * their configured checks. A member group's health is its current leaf's
+ * result. Reuses in-flight checks. Cancelling only removes this waiter;
  * periodic and shared checks continue. A target with no configured checks
  * completes with ENOTSUP. A probe failure counts in failed rather than failing
  * the operation. */

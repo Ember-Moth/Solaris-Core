@@ -81,8 +81,13 @@ static int checkpoint(void *context, solaris_runtime_point_t point)
 static void event(void *context, const solaris_event_t *result)
 {
     fixture_t *f = context; owner(f);
-    /* Reloads, port swaps and stop never look like a listener failure. */
-    CHECK(result->kind == SOLARIS_EVENT_OPERATION);
+    /* Reloads, port swaps and stop never look like a listener failure; a
+     * commit only reports the generated GLOBAL group's selection. */
+    CHECK(result->kind != SOLARIS_EVENT_LISTENER);
+    if (result->kind == SOLARIS_EVENT_SELECTION) {
+        CHECK(result->selection_reason == SOLARIS_SELECTION_CONFIG && result->group_id && result->selected_id);
+        return;
+    }
     if (result->operation == SOLARIS_OPERATION_START && f->block_start) {
         solaris_test_event_signal(&f->start_entered); solaris_test_event_wait(&f->start_release);
     }

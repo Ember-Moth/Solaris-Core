@@ -171,11 +171,15 @@ static solaris_status_t acquire(void *context, solaris_executor_t *owner, uint64
                                 const solaris_flow_metadata_t *flow, solaris_dial_plan_t *plan, uint32_t *caps) {
     (void)flow;
     route_context_t *c = context;
-    for (size_t i = 0; i < group_count; ++i)
-        if (groups[i].id == id) {
-            id = groups[i].selected_id;
-            break;
-        }
+    /* Follow selections down to the leaf: a selected member may be a group. */
+    for (int nested = 1; nested;) {
+        nested = 0;
+        for (size_t i = 0; i < group_count && !nested; ++i)
+            if (groups[i].id == id) {
+                id = groups[i].selected_id;
+                nested = 1;
+            }
+    }
     for (size_t i = 0; i < node_count; ++i)
         if (nodes[i].id == id) {
             c->leaf.owner = owner;
@@ -238,6 +242,7 @@ static void dump_route(solaris_config_t *config, solaris_mode_t mode, char **arg
                                           .mode = mode,
                                           .direct_target = solaris_config_direct_target(config),
                                           .global_target = solaris_config_global_target(config),
+                                          .global_bypass = solaris_config_global_bypass(config),
                                           .timeout_ms = 5000,
                                           .context = &c,
                                           .acquire = acquire,

@@ -11,8 +11,10 @@ extern "C" {
 
 typedef struct solaris_probe_options {
     /* Zero captures the current configuration when execution starts; a
-     * nonzero stale revision completes with EAGAIN. target_id is a leaf node
-     * or a flat group. */
+     * nonzero stale revision completes with EAGAIN. target_id is any node or
+     * policy group: a group is measured along the path it currently routes
+     * to (nested selections down to the leaf node, which result.node_id
+     * reports, through that node's underlying-proxy chain). */
     uint64_t config_revision;
     uint64_t target_id;
     uint64_t timeout_ms;

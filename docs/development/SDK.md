@@ -231,9 +231,10 @@ stop 清空 active、关闭全部业务资源并使未提交候选失效；重�
 | --- | --- |
 | `SOLARIS_EVENT_OPERATION` | 操作完成：`operation_id`、`operation`、`status`、`config_revision` |
 | `SOLARIS_EVENT_LISTENER` | active 配置的监听 socket 或包源自行关闭（socket 错误、设备 EOF/错误）：`listener_id`、`status`（失败原因）、`config_revision` |
-| `SOLARIS_EVENT_SELECTION` | 健康检查改变了策略组选择或 FLOW 组可用成员：`group_id`（多个组同时变化时为 0）、`config_revision`、新的 `selection_revision` |
+| `SOLARIS_EVENT_SELECTION` | 策略组选择，均带 `config_revision` 与 `selection_revision`。每次 commit/apply 成功后，每个有选择的组（load-balance 除外）各一次：`selection_reason` 为 `SOLARIS_SELECTION_CONFIG`，`group_id`、`selected_id` 为该组及其当前成员。之后健康检查改变选择或 FLOW 组可用成员时：`selection_reason` 为 `SOLARIS_SELECTION_HEALTH`，`group_id`（多个组同时变化时为 0）与该组的 `selected_id`（load-balance 或多个组时为 0） |
 
-运行时事件同样只在控制 owner 上调用宿主，从不在 I/O worker 上调用。生产者只登记状态：每个监听最多欠一次通知，选择变化合并为一个摘要，一个控制节点按当前 active 配置统一投递，因此反复失败的设备不会造成排队或刷屏。属于已被替换配置的事件随之丢弃。宿主发起的 stop、reload 或 set_mode/select 不产生这类事件；它们由自己的 OPERATION 事件报告。运行时事件不是操作，flush 不等待它们；结束该配置的 stop 的事件之后不会再投递。
+运行时事件同样只在控制 owner 上调用宿主，从不在 I/O worker 上调用。生产者只登记状态：每个监听最多欠一次通知，选择变化合并为一个摘要，一个控制节点按当前 active 配置统一投递，因此反复失败的设备不会造成排队或刷屏。属于已被替换配置的事件随之丢弃。
+宿主因此可以只靠事件得知每份配置的初始选择：commit/apply 后的一组 CONFIG 事件报告投递时的最新状态，与它同时欠下的健康变化并入其中，不再单独报告；它与该提交的 OPERATION 事件之间没有先后保证。宿主发起的 stop 与 set_mode/select 不产生运行时事件，由自己的 OPERATION 事件报告。运行时事件不是操作，flush 不等待它们；结束该配置的 stop 的事件之后不会再投递。
 
 同样的状态可以轮询：控制快照中每个监听的 `state` 为 ACTIVE 或 FAILED，`last_error` 是首次失败的状态。FAILED 保持到某次提交替换该监听（例如提供新的设备与 `device_revision`）。已失败的包源不能被原样复用：以同一设备重新 prepare 返回 EAGAIN。
 
@@ -249,6 +250,7 @@ stop 清空 active、关闭全部业务资源并使未提交候选失效；重�
 执行时配置已变化则返回 EAGAIN；错误的组/成员或模式返回 EINVAL。只有 MANUAL 组允许手动切换，其他组通过完成回调返回 ENOTSUP。
 成功结果提供 config/selection revision；模式或选择没有变化时保持 selection revision。手动选择不被健康探测覆盖。
 模式/选择变化不推进 config revision，因此不会使只因控制变更而准备的候选失效。没有 GLOBAL 的裁剪构建不能切到 global。
+GLOBAL 的成员依次为全部组、全部节点、DIRECT 与 REJECT，初始选择第一个成员；global 模式按配置的 `global-bypass-private`（缺省开启）让私有与特殊目的地直接走 DIRECT，Fake-IP 地址按恢复后的域名判断（见配置规范 1.3、1.5）。
 无 Rule 的 direct/global 配置不能切到 rule；提交候选时如需要保留的当前模式为 rule，候选也必须有显式 FINAL，否则返回 EINVAL 并保留旧配置。
 
 TCP 在接纳时固定控制视图，包含仍在协议握手或 DNS 阶段的连接；UDP 在首条有效包登记 association 时固定。
@@ -282,12 +284,13 @@ SOCKS5 UDP 控制 TCP 保留自身零业务字节记录，UDP association 单独
 
 ## 健康检查、单次测速与日志
 
-`solaris_engine_check_now` 提交非零配置 revision 和节点/组 ID，立即刷新匹配的已配置检查（节点按其已配置 URL；自动组按自己的 URL；手动组及其叶节点复用已存在的检查）。
+`solaris_engine_check_now` 提交非零配置 revision 和节点/组 ID，立即刷新匹配的已配置检查：节点按其已配置的 URL；组的每个直接成员一条路径，成员节点本身，成员组取它当前路由到的叶节点（路径经过 load-balance 时没有单一叶节点，刷新其下全部叶节点）；自动组按自己的 URL，手动组复用这些叶节点已存在的检查。自动组中成员组的健康结果就是其当前叶节点的结果，计数也按这些路径。
 已在途的相同检查由多个调用共享；取消只移除当前调用的等待，不取消共享检查。完成回调报告成功/失败探测数量，探测 FAIL 本身不算操作失败；无配置检查时异步返回 ENOTSUP。检查结果若改变了自动组的选择，宿主另收到 `SOLARIS_EVENT_SELECTION`。
 提交不同 `network_revision` 的宿主网络快照时，健康结果置为 UNKNOWN 并立即重探测，旧检查等待返回 ENETWORK_CHANGED。
 `network_revision` 不变则保留仍存在的探测键及其时延，旧配置的检查等待返回 EAGAIN；stop 取消等待和检查。裁掉健康服务后 `check_now` 返回 ENOTSUP。
 
 需要对任意节点/组和任意 URL 做独立测量时，初始化 `solaris_probe_options_t` 并调用 `solaris_engine_probe`；单次测速不写入策略组健康状态。
+目标可以是任意节点或策略组（包括 GLOBAL 与嵌套组）：组按它当前路由到的路径测量，逐层沿选择解析到叶节点（结果的 `node_id`），并经过该节点完整的 `underlying-proxy` 链；load-balance 以测速 URL 的目的选择成员。宿主要测一个组的全部成员时，对每个成员各发一次测速：成员组得到的就是其当前叶节点的结果。
 config_revision 为 0 时在操作开始捕获当前配置；非零时检查该 revision，过期返回 EAGAIN。
 URL 最多 2048 字节、PEM 最多 `SOLARIS_TRUST_PEM_MAX_BYTES`（4 MiB），接纳前复制，宿主可在调用返回后释放输入。
 HTTPS 按上文的 TLS 信任规则（系统库加 PEM，或 `trust_flags` 为 `SOLARIS_TRUST_PEM_ONLY` 时只用 PEM）验证证书链及目标身份；

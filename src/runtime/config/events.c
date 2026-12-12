@@ -59,8 +59,16 @@ void solaris_config_slot_failed(void *context, solaris_config_slot_t *slot, sola
     solaris_snapshot_ref_release(&active);
 }
 
+/* A commit owes the host every group's selection, so it can learn the state
+ * of a new configuration from events alone. A selection change still owed
+ * at that point is folded into these events, which carry the latest state. */
 void solaris_config_events_committed(solaris_config_bundle_t *bundle)
 {
+    solaris_config_manager_t *manager = bundle->manager;
+    uv_mutex_lock(&manager->mutex);
+    manager->selection_snapshot = 1;
+    schedule_locked(manager);
+    uv_mutex_unlock(&manager->mutex);
     for (size_t i = 0; i < bundle->binding_count; ++i) {
         solaris_config_binding_t *binding = &bundle->bindings[i];
         /* The owner only clears binding->slot while retiring, never while active. */
@@ -96,21 +104,24 @@ static void deliver(void *context)
     solaris_config_manager_t *manager = context;
     uv_mutex_lock(&manager->mutex);
     manager->event_pending = 0;
-    int selection = manager->selection_pending;
+    int selection = manager->selection_pending, snapshot = manager->selection_snapshot;
     uint64_t group = manager->selection_group;
     manager->selection_pending = 0;
+    manager->selection_snapshot = 0;
     manager->selection_group = 0;
     solaris_engine_t *engine = manager->engine;
     uv_mutex_unlock(&manager->mutex);
     if (!engine)
         return;
     solaris_snapshot_ref_t active = {0};
-    uint64_t selection_revision = 0;
+    solaris_control_view_t *control = NULL;
     uv_mutex_lock(&manager->policy_mutex);
     solaris_config_bundle_t *bundle =
         solaris_publication_acquire(manager->publication, &active) == SOLARIS_OK ? active.context : NULL;
-    if (bundle)
-        selection_revision = bundle->control->revision;
+    if (bundle) {
+        control = bundle->control;
+        solaris_control_view_retain(control);
+    }
     uv_mutex_unlock(&manager->policy_mutex);
     /* An event owed to a retired configuration is dropped with it. */
     if (bundle && manager->lifecycle == MANAGER_RUNNING) {
@@ -125,13 +136,25 @@ static void deliver(void *context)
                 .listener_id = binding->definition->id};
             solaris_runtime_emit(engine, &event);
         }
-        if (selection) {
-            const solaris_event_t event = {.kind = SOLARIS_EVENT_SELECTION,
-                                           .config_revision = bundle->revision,
-                                           .selection_revision = selection_revision,
-                                           .group_id = group};
+        size_t count;
+        const solaris_config_group_t *groups =
+            solaris_config_groups(solaris_config_module_set_image(bundle->set), &count);
+        solaris_event_t event = {.kind = SOLARIS_EVENT_SELECTION,
+                                 .config_revision = bundle->revision,
+                                 .selection_revision = control->revision,
+                                 .selection_reason = snapshot ? SOLARIS_SELECTION_CONFIG : SOLARIS_SELECTION_HEALTH};
+        for (size_t i = 0; i < count; ++i) {
+            /* After a commit every group with a selection, otherwise the one changed group. */
+            int owed = snapshot ? !(groups[i].module->needs & SOLARIS_GROUP_FLOW) : selection && groups[i].id == group;
+            if (!owed)
+                continue;
+            event.group_id = groups[i].id;
+            event.selected_id = control->groups[i].selected;
             solaris_runtime_emit(engine, &event);
         }
+        if (!snapshot && selection && !group)
+            solaris_runtime_emit(engine, &event);
     }
+    solaris_control_view_release(control);
     solaris_snapshot_ref_release(&active);
 }

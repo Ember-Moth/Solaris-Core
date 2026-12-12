@@ -41,6 +41,10 @@ struct scenario {
     solaris_status_t restore_status;
     unsigned restores, restore_cancels, restore_released;
     int hold_restore, restore_active, take_lease;
+    /* Restored name (default Restored.Example) and its normalized form; a
+     * private pool also makes 10.233.0.0/16 synthetic. */
+    const char *restored_name, *restored_host;
+    int private_pool, sniffed;
 };
 static uint32_t capabilities(void *context) { return ((node_t *)context)->caps; }
 static solaris_status_t stream_open(void *context, const solaris_address_t *target,
@@ -149,7 +153,7 @@ static void done(void *context, solaris_status_t status, solaris_route_result_t 
     scenario_t *s = context; CHECK(!s->in_start && solaris_executor_is_owner(s->owner));
     CHECK(++s->callbacks == 1 && status == s->expected && !s->releases && !s->dns_active);
     CHECK(result->metadata.config_revision == s->config_revision && result->metadata.selection_revision == s->selection_revision);
-    CHECK(solaris_address_equal(&result->metadata.destination, &s->options.metadata.destination));
+    if (!s->sniffed) CHECK(solaris_address_equal(&result->metadata.destination, &s->options.metadata.destination));
     if (status == SOLARIS_OK) {
         CHECK(result->plan.node_id == s->expected_node);
         CHECK(s->any_rule ? result->rule_index < solaris_route_table_rule_count(s->table) : result->rule_index == s->expected_rule);
@@ -157,7 +161,7 @@ static void done(void *context, solaris_status_t status, solaris_route_result_t 
         if (s->local) CHECK(result->metadata.resolved_valid && result->dial_target.family != SOLARIS_ADDRESS_DOMAIN &&
             result->dial_target.port == s->options.metadata.destination.port &&
             solaris_address_equal(&result->dial_target, &result->metadata.resolved));
-        else CHECK(solaris_address_equal(&result->dial_target, &s->options.metadata.destination));
+        else if (!s->sniffed) CHECK(solaris_address_equal(&result->dial_target, &s->options.metadata.destination));
         if (s->take) {
             solaris_dial_plan_t plan; CHECK(solaris_route_result_take_plan(result, &plan) == SOLARIS_OK && !result->plan.outbound);
             solaris_stream_t *stream; solaris_datagram_t *datagram;
@@ -229,8 +233,10 @@ static void scenario_cleanup(scenario_t *s)
 }
 static int synthetic(void *context, const solaris_address_t *address)
 {
-    (void)context;
-    return address->family == SOLARIS_ADDRESS_IPV4 && address->ip[0] == 198 && address->ip[1] == 18;
+    const scenario_t *s = context;
+    return address->family == SOLARIS_ADDRESS_IPV4 &&
+           ((address->ip[0] == 198 && address->ip[1] == 18) ||
+            (s->private_pool && address->ip[0] == 10 && address->ip[1] == 233));
 }
 static void restore_lease_release(void *context) { ((scenario_t *)context)->restore_released++; }
 static void restore_deliver(void *context)
@@ -239,7 +245,8 @@ static void restore_deliver(void *context)
     /* Deliberately succeed even after cancellation: the job must drop the lease. */
     solaris_route_lease_t lease = {0};
     if (s->restore_status == SOLARIS_OK) lease = (solaris_route_lease_t){s, restore_lease_release};
-    s->restore_callback(s->restore_user, s->restore_status, s->restore_status == SOLARIS_OK ? "Restored.Example" : NULL, lease);
+    const char *name = s->restored_name ? s->restored_name : "Restored.Example";
+    s->restore_callback(s->restore_user, s->restore_status, s->restore_status == SOLARIS_OK ? name : NULL, lease);
 }
 static solaris_status_t restore(void *context, solaris_executor_t *owner, const solaris_address_t *address,
     solaris_restore_fn callback, void *user, void **request)
@@ -261,7 +268,7 @@ static void restore_done(void *context, solaris_status_t status, solaris_route_r
     if (status == SOLARIS_OK) {
         CHECK(result->synthetic_valid && solaris_address_equal(&result->synthetic, &s->options.metadata.destination));
         CHECK(result->metadata.destination.family == SOLARIS_ADDRESS_DOMAIN &&
-              !strcmp(result->metadata.destination.host, "restored.example") &&
+              !strcmp(result->metadata.destination.host, s->restored_host ? s->restored_host : "restored.example") &&
               result->metadata.destination.port == s->options.metadata.destination.port);
         CHECK(solaris_address_equal(&result->dial_target, &result->metadata.destination));
         CHECK(result->plan.node_id == s->expected_node && result->lease.release && !s->restore_released);
@@ -543,6 +550,60 @@ static void restoration(fixture_t *f)
     CHECK(s.start_status == SOLARIS_EINVAL && !s.job);
     scenario_cleanup(&s);
 }
+/* Global mode keeps private and special destinations on DIRECT (node 1);
+ * everything else follows GLOBAL (node 3), and so does everything when the
+ * bypass is off or no DIRECT exists. */
+static void global_bypass(fixture_t *f)
+{
+    static const struct { const char *destination; int local; } cases[] = {
+        {"127.0.0.1", 1}, {"10.9.8.7", 1}, {"172.16.0.1", 1}, {"172.31.255.254", 1}, {"172.32.0.1", 0},
+        {"192.168.1.1", 1}, {"192.169.0.1", 0}, {"169.254.10.1", 1}, {"100.64.0.1", 1}, {"100.127.255.254", 1},
+        {"100.128.0.1", 0}, {"224.0.0.251", 1}, {"239.255.255.250", 1}, {"255.255.255.255", 1}, {"8.8.8.8", 0},
+        {"198.18.0.1", 0}, {"::1", 1}, {"fe80::1", 1}, {"febf::1", 1}, {"fec0::1", 0}, {"fc00::1", 1},
+        {"fdff::1", 1}, {"ff02::fb", 1}, {"::ffff:192.168.0.1", 1}, {"::ffff:8.8.8.8", 0}, {"2001:db8::1", 0},
+        {"localhost", 1}, {"LocalHost.", 1}, {"printer.local", 1}, {"Printer.Local.", 1}, {"local", 0},
+        {"notlocal", 0}, {"local.example", 0}, {"localhost.example", 0}, {"example.com", 0}};
+    for (unsigned enabled = 0; enabled < 2; ++enabled)
+        for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+            scenario_t s; initialize(&s, f, (unsigned)(i % 2)); s.options.mode = SOLARIS_MODE_GLOBAL;
+            s.options.global_bypass = (int)enabled; s.expected_rule = UINT64_MAX;
+            CHECK(solaris_address_parse(cases[i].destination, 443, &s.options.metadata.destination) == SOLARIS_OK);
+            s.expected_node = enabled && cases[i].local ? 1 : 3;
+            execute(&s); CHECK(!s.resolves && s.acquisitions == 1);
+        }
+    scenario_t s; initialize(&s, f, 0); s.options.mode = SOLARIS_MODE_GLOBAL; s.options.global_bypass = 1;
+    s.options.metadata.network = SOLARIS_NETWORK_UDP; s.expected_node = 1; s.expected_rule = UINT64_MAX;
+    CHECK(solaris_address_parse("192.168.1.1", 53, &s.options.metadata.destination) == SOLARIS_OK); execute(&s);
+    initialize(&s, f, 1); s.options.mode = SOLARIS_MODE_GLOBAL; s.options.global_bypass = 1;
+    s.options.direct_target = 0; s.expected_node = 3; s.expected_rule = UINT64_MAX;
+    CHECK(solaris_address_parse("127.0.0.1", 443, &s.options.metadata.destination) == SOLARIS_OK); execute(&s);
+    /* A sniffed name that only routes leaves the private endpoint dialled;
+     * one that overrides the destination is judged as that name. */
+    for (unsigned override = 0; override < 2; ++override) {
+        initialize(&s, f, override); s.options.mode = SOLARIS_MODE_GLOBAL; s.options.global_bypass = 1;
+        s.options.sniff_override_destination = (int)override; s.sniffed = 1; s.expected_rule = UINT64_MAX;
+        s.expected_node = override ? 3 : 1;
+        CHECK(solaris_address_parse("192.168.1.5", 443, &s.options.metadata.destination) == SOLARIS_OK);
+        CHECK(solaris_address_parse("example.com", 0, &s.options.metadata.sniffed) == SOLARIS_OK); execute(&s);
+    }
+    /* Fake-IP: the restored name decides, never the synthetic address, even
+     * from a pool inside a private range; an unmapped address fails closed. */
+    static const struct { const char *address, *name, *host; int pool; uint64_t node; } fakes[] = {
+        {"198.18.0.7", "Restored.Example", "restored.example", 0, 3},
+        {"10.233.0.7", "Restored.Example", "restored.example", 1, 3},
+        {"10.233.0.8", "NAS.local", "nas.local", 1, 1},
+        {"198.18.0.9", "localhost", "localhost", 0, 1}};
+    for (size_t i = 0; i < sizeof(fakes) / sizeof(*fakes); ++i) {
+        restore_scenario(&s, f, (unsigned)(i % 2), fakes[i].address);
+        s.options.mode = SOLARIS_MODE_GLOBAL; s.options.global_bypass = 1; s.private_pool = fakes[i].pool;
+        s.restored_name = fakes[i].name; s.restored_host = fakes[i].host; s.expected_node = fakes[i].node;
+        execute(&s); CHECK(s.restores == 1 && s.restore_released == 1 && !s.resolves && s.acquisitions == 1);
+    }
+    restore_scenario(&s, f, 1, "10.233.0.9");
+    s.options.mode = SOLARIS_MODE_GLOBAL; s.options.global_bypass = 1; s.private_pool = 1;
+    s.restore_status = SOLARIS_EACCESS; s.expected = SOLARIS_EACCESS;
+    execute(&s); CHECK(s.restores == 1 && !s.acquisitions);
+}
 static void revisions(fixture_t *f)
 {
 #if SOLARIS_HAS_RULE_CIDR
@@ -605,8 +666,9 @@ int main(void)
 {
     compile_rules(); fixture_t f; fixture_start(&f, 512);
     matching(&f); resolution(&f); terminal_resolution(&f); modes(&f); cancellations(&f); restoration(&f); revisions(&f);
+    global_bypass(&f);
     rejected_starts(&f);
     fixture_stop(&f); stopped(STOP_DNS); stopped(STOP_SETTLED); resource_limit();
-    puts("M2 route: 10 matchers, lazy DNS/no-resolve, same-plan UDP filtering, pinned revisions, deferred completion, cancellation after selection, Fake-IP restore/lease/fail-closed, stop and allocation rollback passed");
+    puts("M2 route: 10 matchers, lazy DNS/no-resolve, same-plan UDP filtering, pinned revisions, deferred completion, cancellation after selection, Fake-IP restore/lease/fail-closed, global-mode bypass, stop and allocation rollback passed");
     return 0;
 }

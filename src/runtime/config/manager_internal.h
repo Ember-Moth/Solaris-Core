@@ -197,7 +197,7 @@ struct solaris_config_manager {
     /* Runtime events (events.c), under mutex: one queued node coalesces every
      * listener failure and health selection change until it runs. */
     solaris_control_completion_t event_node;
-    int event_pending, selection_pending;
+    int event_pending, selection_pending, selection_snapshot;
     uint64_t selection_group; /* Zero after several groups changed. */
     solaris_manager_lifecycle_t lifecycle;
     uint64_t generation, auth_serial, selection_serial;

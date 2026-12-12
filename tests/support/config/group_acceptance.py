@@ -54,6 +54,16 @@ def groups(runtime):
     return {group['name']: group for group in runtime.command('G')['groups']}
 
 
+def collect_events(runtime, done):
+    seen = []
+
+    def collect():
+        seen.extend(runtime.command('E')['events'])
+        return done(seen)
+    wait_for(collect)
+    return seen
+
+
 def test(binary):
     runtime = Runtime(binary)
     health = HeadPeer()
@@ -82,6 +92,13 @@ def test(binary):
                 return state
 
         state = wait_for(healthy)
+        # The commit reported each group that has a selection (not Balance);
+        # health checks moving Auto and Backup off Offline came after it.
+        events = collect_events(runtime, lambda seen: any(e['reason'] == 3 for e in seen))
+        assert sorted(e['group'] for e in events if e['reason'] == 1) == \
+            sorted(state[name]['id'] for name in ('Auto', 'Backup', 'GLOBAL')), events
+        changed = {state[name]['id'] for name in ('Auto', 'Backup', 'Balance')} | {0}
+        assert all(e['revision'] == revision and (e['reason'] == 1 or e['group'] in changed) for e in events), events
         for name, kind, destination in [('Auto', 'url-test', auto), ('Backup', 'fallback', fallback)]:
             group = state[name]
             assert group['kind'] == kind and group['selected'] == nodes['DIRECT'], group

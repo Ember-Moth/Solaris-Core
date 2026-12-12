@@ -62,6 +62,9 @@ uint64_t solaris_config_direct_target(const solaris_config_t *config);
  * no node names an underlying proxy (one instance per node). */
 const struct solaris_config_chain *solaris_config_chain(const solaris_config_t *config);
 uint64_t solaris_config_global_target(const solaris_config_t *config);
+/* [General] global-bypass-private: in global mode, private and special
+ * destinations go to the direct target instead of GLOBAL. */
+int solaris_config_global_bypass(const solaris_config_t *config);
 const char *solaris_config_base_directory(const solaris_config_t *config);
 const char *solaris_config_source_name(const solaris_config_t *config);
 #endif

@@ -6,7 +6,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | 能力 | 当前状态 | 任务/验收 |
 | --- | --- | --- |
 | Solaris C 生命周期、操作事件、状态 info、flush/destroy | 已实现；macOS arm64 本机验证 | M0-03 / G-LIFE |
-| 运行时事件与监听状态 | `on_event` 按 `kind` 区分操作完成、监听/包源自行失败（LISTENER）和健康检查改变选择（SELECTION）；只在控制 owner 投递并按监听合并，控制快照报告监听 ACTIVE/FAILED 与失败状态。包源失败经公开 SDK（FD 设备对端关闭）、选择变化经健康服务契约验证；socket 监听失败路径无可控注入，仅代码覆盖 | `runtime_events_sdk_contract` / `group_health_contract` |
+| 运行时事件与监听状态 | `on_event` 按 `kind` 区分操作完成、监听/包源自行失败（LISTENER）和策略组选择（SELECTION：每次 commit/apply 后各组一次 CONFIG 快照，之后健康检查的 HEALTH 变化，均带当前 `selected_id`）；只在控制 owner 投递并按监听合并，控制快照报告监听 ACTIVE/FAILED 与失败状态。包源失败经公开 SDK（FD 设备对端关闭）、选择快照与变化经公开 SDK 和健康服务契约验证；socket 监听失败路径无可控注入，仅代码覆盖 | `runtime_events_sdk_contract` / `group_health_contract` / `runtime_control_contract` / `group_acceptance_contract` |
 | 一次调用应用配置 | `solaris_engine_apply_config` 以单一操作完成 prepare + commit，可取消；两步接口保留 | `runtime_events_sdk_contract` / 配置宿主样例 |
 | ABI 版本与函数表 | `SOLARIS_ABI_VERSION`/`solaris_abi_version` 精确匹配，公开头文件指纹强制递增；`solaris_get_api` 返回由导出清单生成的全部函数表，供 dlopen 宿主单次 dlsym 使用。macOS 共享库经 dlopen 逐项核对；Windows LoadLibrary 未验证 | `dlopen_sdk_contract` / `abi_version_contract` |
 | 构建内容与日志文本 | `solaris_build_get_module` 列出启用的可裁剪模块及各注册表的配置词；`solaris_log_level_string/event_string` 返回静态文本 | `runtime_events_sdk_contract` |
@@ -30,7 +30,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | SOCKS5 outbound 扩展试验 | 已实现 CONNECT/UDP ASSOCIATE、无认证或用户名密码、双栈/domain、控制连接生命周期、select/测速/观测；无 BIND、UDP 分片或 TLS 配置入口 | M1-08 / G-MODULE/G-INTEROP |
 | Solaris Conf `.conf` | 已接原生 lexer/AST、严格字段编译、C SDK、样例、配置发布与安装宿主；字节/文件入口唯一格式 | CFG-01–04 / 原生 G-CONFIG |
 | 旧 mihomo YAML 入口 | 已移除；历史参考工具独立归档，不在默认构建/CI/安装中 | [历史证据](../../tests/archive/yaml/README.md) |
-| 模块化索引路由与异步 route job | 已实现 5 成员规则模块契约（`rule_domain`/`rule_cidr`/`rule_port`/`rule_network`/`rule_set`，均可单独裁剪）、合并开放寻址域名表 + 目的/源前缀 trie + 剪枝 residual 列表、`RULE-SET` 宿主命名编译资源、rule/global/direct、一次惰性 DNS、UDP 能力过滤、固定 plan、取消/超时/stop；已接入 TCP/UDP 入站并经差分与端到端代理流量验证 | M2-02a–e / CFG-06 |
+| 模块化索引路由与异步 route job | 已实现 5 成员规则模块契约（`rule_domain`/`rule_cidr`/`rule_port`/`rule_network`/`rule_set`，均可单独裁剪）、合并开放寻址域名表 + 目的/源前缀 trie + 剪枝 residual 列表、`RULE-SET` 宿主命名编译资源、rule/global/direct（global 模式私有与特殊目的地缺省直连，Fake-IP 按恢复后的域名判断）、一次惰性 DNS、UDP 能力过滤、固定 plan、取消/超时/stop；已接入 TCP/UDP 入站并经差分与端到端代理流量验证 | M2-02a–e / CFG-06 |
 | 入站模块登记与裁剪 | `[Listener]` 类型名直接查找静态模块；`SOLARIS_ENABLE_PROXY_INBOUND` 裁剪 http/socks5/mixed，`SOLARIS_ENABLE_DNS_LISTENER` 独立裁剪 dns（保留内部 resolver）。旧快捷监听字段不接受；SDK 快照报告类型名而非枚举 | CFG-07 |
 | SOCKS5/HTTP/mixed 内部入站 | TCP、UDP ASSOCIATE、认证、多监听器、WebSocket Upgrade/CONNECT WS/WSS 和回环互通已实现；普通 HTTP 每连接单请求；已有 `.conf`/公开 SDK 激活与更新入口；[用法与限制](PROXY_INBOUND.md) | M2-04 内部路径已实现 / G-LIFE/G-UDP |
 | 配置与控制 SDK | 离线编译、prepare/commit、模式/节点选择、owned 节点组/连接快照、连接关闭、流量、可取消测速与有界日志已公开；取消、乱序完成与回调屏障已实现 | M2-05a–d 已接通 |
@@ -43,9 +43,9 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | 平台接入（系统 VPN 服务、语言绑定、打包） | 由宿主实现，不属于本项目交付；内核提供 C SDK 的 FD/packet I/O、socket 策略回调与 Apple utun FD 查找，真机验收由宿主进行 | M3-05（内核侧） |
 | Provider、Geo/进程/逻辑规则、持久化 | 尚未实现（`RULE-SET` 宿主命名资源已随 CFG-06 交付，不含自动下载/Geo `.dat`/逻辑组合） | M4 / G-CONFIG/G-RELOAD |
 | 代理链（`underlying-proxy`） | 可裁剪的 `proxy_chain` 模块：远程节点经节点或策略组拨号自己的服务器，任意深度至 8 个节点；编译时拒绝节点/组引用环、无意义的目标与不能承载所需 TCP/原生 UDP 的下层。服务器名交给上一跳、不在本地解析，宿主 socket 策略只作用于第一跳；每条路径一个出站实例，组选择在取 plan 时固定，连接记录给出实际经过的下层节点。固定 sing-box v1.12.12 与 Xray v26.10.31 经 `.conf` → SDK 验证 SS → VLESS（XUDP）、SOCKS5 → Trojan（Trojan UDP）、SOCKS5 → SS UoT、SS → AnyTLS UoT、SOCKS5 → SS 原生 UDP、SS → SOCKS5 原生 UDP、SOCKS5 → SS → Trojan 三跳、组下层切换、中间跳失败、测速与 url-test 健康经整条链、取消与重载；严格 DNS 下无本地查询、首跳外无受保护 socket | M6-02 / G-CONFIG/G-INTEROP；`config_chain_contract`、`chain_runtime_contract`、`runtime_chain_contract` |
-| 策略组与主动健康检查 | 原生 `select`、`url-test`、`fallback`、`load-balance` 独立模块；DAG 嵌套、时延滞回、故障切换、rendezvous hashing/源地址粘滞/每 worker 轮转；单一去重健康服务与公开 `check_now`、网络失效、健康/选择快照。已接纳 TCP/UDP plan 固定；不提供被动失败判定、TTL 粘滞表或选择持久化 | M4-02 / G-CONFIG/G-RELOAD/G-INTEROP |
+| 策略组与主动健康检查 | 原生 `select`、`url-test`、`fallback`、`load-balance` 独立模块；DAG 嵌套、时延滞回、故障切换、rendezvous hashing/源地址粘滞/每 worker 轮转；单一去重健康服务与公开 `check_now`（组的每个成员一条当前路径）、网络失效、健康/选择快照；`GLOBAL` 依次包含全部组、节点与 DIRECT/REJECT 并初选第一个成员（`config_global_mode_contract`）。已接纳 TCP/UDP plan 固定；不提供被动失败判定、TTL 粘滞表或选择持久化 | M4-02 / G-CONFIG/G-RELOAD/G-INTEROP |
 | 连接追踪与流量 | 接纳/握手/待路由/flow/association 记录、有界历史、公开按 ID/当前集合关闭并等待排空；USER/PROBE 逻辑分桶与独立物理 socket 汇总 | M1-07 / M2-05c / G-LIFE |
-| HTTP(S) 单次测速 | 公开节点/组目标的 HEAD 请求，完整响应头与写入完成才成功；复制输入、HTTPS 信任（系统库与宿主 PEM）与身份验证、整体 deadline、取消与完整回收 | M1-07 / M2-05d / G-INTEROP |
+| HTTP(S) 单次测速 | 公开节点/组目标的 HEAD 请求，完整响应头与写入完成才成功；组目标沿嵌套选择解析到当前叶节点并经过其代理链；复制输入、HTTPS 信任（系统库与宿主 PEM）与身份验证、整体 deadline、取消与完整回收 | M1-07 / M2-05d / G-INTEROP；`config_global_mode_contract` |
 | XHTTP / XMUX（`network=xhttp`） | 可裁剪的代理网络模块，对齐固定 Xray v26.10.31：packet-up/stream-up/stream-one（仅 HTTP/2，TLS 或 REALITY），XMUX 选择、轮换与保活，填充/混淆/会话与序号位置/上传数据位置/限流全部客户端字段。固定 Xray 经 `.conf` → SDK 验证 VLESS（plain、encryption、Vision+encryption 直通、XUDP）与 Trojan（含 UDP）在 TLS/REALITY 上的 17 组组合、各混淆位置、XMUX 连接计数、404/取消/关闭/重载；独立 Go net/http 对端验证 seq、间隔、批量、乱序完成与非 200 路径。Vision 无 encryption 与 Xray 一致不可用。无 HTTP/1.1、HTTP/3、downloadSettings 与入站 | M5-02 / G-INTEROP 子项 |
 | WS / HTTP Upgrade / gRPC（`network=ws`、`httpupgrade`、`grpc`） | 三个可分别裁剪的代理网络模块，对齐固定 Xray v26.10.31：WS 与 HTTP Upgrade 共用 Chrome 159 WebSocket 开场握手（ALPN 只提供 `http/1.1`），WS 为 RFC 6455 客户端帧（随机掩码、ping/close 应答，不实现压缩扩展），HTTP Upgrade 升级后为原始流；gRPC 为 gun（Hunk/MultiHunk）格式，HTTP/2 用 Chrome 159 模板并按实例复用连接。固定 Xray 经 `.conf` → SDK 验证 VLESS 与 Trojan 在三种网络上的 TCP/UDP（TLS、明文；gRPC 另含 REALITY 与 multiMode/自定义路径）、Vision+encryption 直通（ws、gRPC）、服务端心跳 ping、错误路径/服务拒绝；另有原始对端在线路上核对 ALPN 与握手字段顺序。Vision 无 encryption 与 Xray 一致不可用；ws/httpupgrade 不支持 REALITY（同 Xray），不发送早期数据（`ed`），不接受 heartbeatPeriod | M5-02 / G-INTEROP 子项 |
 | SS + ShadowTLS v3 | 已接入可裁剪的流插件；严格 TLS 1.3、宿主信任与证书身份校验。固定 sing-box v1.12.12 通过 `.conf` → SDK 验证 SS AEAD/2022 TCP、UoT v2、原生 UDP 旁路及失败无 SS 数据；无旧版本与非严格模式 | M5-02 / G-INTEROP 子项 |
