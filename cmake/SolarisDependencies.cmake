@@ -170,9 +170,10 @@ if("boringssl" IN_LIST SOLARIS_DEPENDENCIES)
         set(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT FALSE)
         set(CMAKE_POSITION_INDEPENDENT_CODE ON)
         set(BORINGSSL_PREFIX solaris_bssl)
-        # The Visual Studio generator cannot build BoringSSL's NASM sources.
-        # Keep the portable backend for MSVC; other targets retain assembly.
-        if(MSVC)
+        # The Visual Studio generator cannot build BoringSSL's NASM sources,
+        # so it keeps the portable backend. clang-cl with Ninja and NASM (the
+        # CI and release toolchain) and every other target retain assembly.
+        if(CMAKE_GENERATOR MATCHES "Visual Studio")
             set(OPENSSL_NO_ASM ON)
         endif()
         # BoringSSL always builds with -Werror. Optimized GCC builds flag its

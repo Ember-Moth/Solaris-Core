@@ -1,0 +1,43 @@
+name: Use LLVM
+description: >
+  Build with LLVM everywhere: clang on Linux, clang-cl with Ninja and NASM on
+  Windows (so BoringSSL keeps its x86_64 assembly). Apple and Android toolchains
+  are already LLVM and are left alone.
+runs:
+  using: composite
+  steps:
+    - name: Use clang on Linux
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        if ! command -v clang > /dev/null || ! command -v clang++ > /dev/null; then
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang
+        fi
+        echo "CC=clang" >> "$GITHUB_ENV"
+        echo "CXX=clang++" >> "$GITHUB_ENV"
+        clang --version | head -n 1
+    - name: Use clang-cl, Ninja and NASM on Windows
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        # clang-cl needs the MSVC headers, libraries, linker and SDK tools.
+        $before = $env:PATH -split ';'
+        $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
+          -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+        Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
+        foreach ($entry in ($env:PATH -split ';')) {
+          if ($entry -and $before -notcontains $entry) { Add-Content $env:GITHUB_PATH $entry }
+        }
+        foreach ($name in 'INCLUDE', 'LIB', 'LIBPATH', 'VSINSTALLDIR', 'VCINSTALLDIR', 'VCToolsInstallDir',
+                          'WindowsSdkDir', 'WindowsSDKVersion', 'UCRTVersion', 'UniversalCRTSdkDir') {
+          $value = [Environment]::GetEnvironmentVariable($name)
+          if ($value) { Add-Content $env:GITHUB_ENV "$name=$value" }
+        }
+        choco install nasm --no-progress -y | Out-Null
+        Add-Content $env:GITHUB_PATH 'C:\Program Files\NASM'
+        Add-Content $env:GITHUB_ENV 'CC=clang-cl'
+        Add-Content $env:GITHUB_ENV 'CXX=clang-cl'
+        Add-Content $env:GITHUB_ENV 'CMAKE_GENERATOR=Ninja'
+        clang-cl --version | Select-Object -First 1

@@ -29,7 +29,7 @@ Solaris Conf v1 与 M3 基础组件已合入 main。M3-01 当前验证安装宿�
 | Linux TPROXY | 接入 `[Listener]` 的可裁剪双栈 TCP/UDP 透明代理；复用 route job、UDP association、嗅探与 Fake-IP | 配置/控制消息/回复缓存契约；Linux root netns 测试 `SOLARIS_TEST_REAL_TPROXY=1`，参见 [Linux TPROXY](CONFIGURATION_AND_SDK.md#linux-tproxy) |
 | M4–M6 | 已实现 M4-02 策略组与主动健康检查；M5-01 Trojan、M5-04 NaiveProxy，M5-02 的严格 ShadowTLS v3、共享 TLS REALITY、XHTTP/XMUX、WS/HTTP Upgrade/gRPC 与固定 Chrome 159 出站 TLS 指纹；M6-03/04 的 TCP 批量写、加密流同轮提交及真实 TUN 测量与 lwIP 调整已上线。其余按需求排期 | 策略/资源管理、协议/平台、性能；不以补齐第三方功能清单为目标。逐项状态见第 2 节阶段表 |
 | 新 SDK/生命周期/安装消费验收 | macOS arm64 原生配置验收通过 | 本次共享 99 项、静态安装/配置 6 项、裁剪 47 项、相关 ASan/UBSan 21 项；更早记录保留在对应阶段 |
-| 远端 CI | `f359e71` 起 Ubuntu 共享/静态 SDK、三种裁剪与 parser fuzz 通过；Windows MSVC 与 Linux ASan/TSan 的剩余失败随后修复 | CFG-05/06 与 DNS 合入后首轮远端矩阵暴露的 GCC/MSVC 诊断、Release 断言参数与 TCP 关闭原因丢失均已修复，后续以 [Actions](https://github.com/Ember-Moth/Solaris-Core/actions) 最新运行为准；本机验证只用 clang 与 MinGW GCC，MSVC 只能由 CI 确认 |
+| 远端 CI | `f359e71` 起 Ubuntu 共享/静态 SDK、三种裁剪与 parser fuzz 通过；Windows MSVC 与 Linux ASan/TSan 的剩余失败随后修复 | CFG-05/06 与 DNS 合入后首轮远端矩阵暴露的 GCC/MSVC 诊断、Release 断言参数与 TCP 关闭原因丢失均已修复，后续以 [Actions](https://github.com/Ember-Moth/Solaris-Core/actions) 最新运行为准；CI 与发布构建统一使用 LLVM（Linux clang、Windows clang-cl + Ninja + NASM） |
 | 代理协议互通、设备与性能验收 | M1 及 M5 已声明组合的常规互通通过；性能有本机/Linux VM 测量记录（[性能复盘](PERFORMANCE_REVIEW.md)），未做多核、能耗或真机测量；平台接入与真机验收由宿主负责 | 长重复 Xray UDP 存在独立控制端也可复现的外部限制，不宣称生产稳定性 |
 
 本计划不承诺未经测量的工期和吞吐。各阶段按依赖与验收推进；普通开发不要求保留原接口兼容。

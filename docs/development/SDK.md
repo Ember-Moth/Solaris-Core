@@ -29,7 +29,7 @@ target_link_libraries(my_host PRIVATE Solaris::core)
 
 ### 发布包
 
-推送 `v*` 标签后，`.github/workflows/release.yml` 以 Release 配置构建动态库与静态库：Linux x86_64/arm64、macOS arm64、Windows x86_64，以及交叉编译的 Android `arm64-v8a`/`x86_64`（API 28，兼容 16 KiB 页）和 iOS 真机/模拟器 arm64（iOS 15）。每个包都用 `tests/consumer` 从安装目录构建一次，本机平台另外运行，交叉编译的只检查链接；再连同 `SHA256SUMS` 发布到同名 GitHub Release。包名为 `solaris-core-<版本>-<平台>-<shared|static>`，Windows 为 `.zip`，其余为 `.tar.gz`；内容即上面的安装前缀：`include/solaris`、`lib`（Windows 动态库在 `bin`）、`lib/cmake/Solaris` 与 `share/Solaris`（许可证与示例）。手动运行可指定已有标签补发。AAR、XCFramework 等平台打包仍归宿主（见[平台边界](CONFIGURATION_AND_SDK.md#7-平台边界)）。
+推送 `v*` 标签后，`.github/workflows/release.yml` 以 Release 配置构建动态库与静态库：Linux x86_64/arm64、macOS arm64、Windows x86_64，以及交叉编译的 Android `arm64-v8a`/`x86_64`（API 28，兼容 16 KiB 页）和 iOS 真机/模拟器 arm64（iOS 15）。全部用 LLVM 编译：Linux 为 clang，Windows 为 clang-cl + Ninja + NASM（BoringSSL 保留 x86_64 汇编），Apple 与 Android 本就是 LLVM 工具链；常规 CI 用同样的编译器（共用 `.github/actions/llvm`）。每个包都用 `tests/consumer` 从安装目录构建一次，本机平台另外运行，交叉编译的只检查链接；再连同 `SHA256SUMS` 发布到同名 GitHub Release。包名为 `solaris-core-<版本>-<平台>-<shared|static>`，Windows 为 `.zip`，其余为 `.tar.gz`；内容即上面的安装前缀：`include/solaris`、`lib`（Windows 动态库在 `bin`）、`lib/cmake/Solaris` 与 `share/Solaris`（许可证与示例）。手动运行可指定已有标签补发。AAR、XCFramework 等平台打包仍归宿主（见[平台边界](CONFIGURATION_AND_SDK.md#7-平台边界)）。
 
 ## 安装后的 C 配置宿主
 
