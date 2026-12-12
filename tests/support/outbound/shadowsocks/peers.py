@@ -2,6 +2,7 @@
 """Shadowsocks TCP/native UDP against a pinned independent implementation."""
 import argparse
 import base64
+import itertools
 import json
 import os
 import sys
@@ -21,6 +22,7 @@ METHODS = ["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305",
            "2022-blake3-aes-128-gcm:multi", "2022-blake3-aes-256-gcm:multi",
            "2022-blake3-aes-128-gcm:relay", "2022-blake3-aes-256-gcm:relay"]
 PAYLOAD = bytes((i * 17 + 29) & 255 for i in range(65541))
+UDP_CASES = [(0, "127.0.0.1"), (0, "localhost"), (4, "127.0.0.1"), (5, "127.0.0.1"), (1, "localhost"), (2, "127.0.0.1"), (3, "127.0.0.1")]
 
 
 def method_name(case):
@@ -56,23 +58,54 @@ def identity_credentials(method):
     return result
 
 
-def run_udp(args, ports, log):
+def run_udp(args, ports, case_ports, log, server_guards):
     stop = threading.Event()
     sockets, guards, observations, threads = [], [], [], []
     lock = threading.Lock()
 
     def echo(sock):
+        local = sock.getsockname()[:2]
         while not stop.is_set():
             try:
                 payload, source = sock.recvfrom(65536)
                 if payload and payload[0] <= 6:
                     with lock:
-                        observations.append((source, payload[0]))
+                        observations.append((local, source, payload[0]))
                 sock.sendto(payload, source)
             except socket.timeout:
                 pass
             except OSError:
                 break
+
+    def evidence(before):
+        """Where the failed case's datagrams went: echoes, reservations, peer."""
+        with lock:
+            seen = [(local, source[:2], index) for local, source, index in observations[before:]]
+        lines = [f"echo received (echo, from, index): {seen}"]
+        # Reservations are never read; a datagram here was sent to the wrong family.
+        for sock in [*guards, *server_guards]:
+            sock.setblocking(False)
+            try:
+                while True:
+                    data, source = sock.recvfrom(65536)
+                    lines.append(f"unread datagram at reservation {sock.getsockname()[:2]}: {len(data)} bytes from {source[:2]}")
+            except (BlockingIOError, InterruptedError):
+                pass
+            except OSError as error:
+                lines.append(f"reservation {sock.getsockname()[:2]}: {error}")
+        log.seek(0)
+        lines.append("peer: " + "".join(line for line in log if "serve TCP from" not in line))
+        return "\n".join(lines)
+
+    def run_case(label, command, before, **kwargs):
+        try:
+            result = run_child(command, capture_output=True, text=True, timeout=15, **kwargs)
+        except RuntimeError as error:
+            raise RuntimeError(f"{label}: {error}\n{evidence(before)}") from None
+        if result.returncode:
+            raise RuntimeError(f"{label}: {result.stderr}\n{evidence(before)}")
+        return result
+
     try:
         for family in (socket.AF_INET, socket.AF_INET, socket.AF_INET6):
             sock, guard = udp_pair(family)
@@ -89,42 +122,38 @@ def run_udp(args, ports, log):
                 print(result.stdout, end="")
                 if result.returncode:
                     raise RuntimeError(f"same-peer control failed: {result.stderr}")
+        echo_ports = [str(sock.getsockname()[1]) for sock in sockets]
         for transport in ("native", "uot"):
             for method, port in zip(METHODS, ports):
-                for mode, host in [(0, "127.0.0.1"), (0, "localhost"), (4, "127.0.0.1"), (5, "127.0.0.1"), (1, "localhost"), (2, "127.0.0.1"), (3, "127.0.0.1")]:
+                isolated = iter(case_ports[method]) if transport == "native" and method in case_ports else itertools.repeat(port)
+                for mode, host in UDP_CASES:
                     with lock:
                         before = len(observations)
-                    result = subprocess.run([args.udp_client, "ss", str(port), password(method, mode == 3), method_name(method),
-                        *(str(sock.getsockname()[1]) for sock in sockets), str(mode), host, transport], capture_output=True, text=True, timeout=15)
+                    result = run_case(f"UDP {transport} {method} mode {mode} {host}", [args.udp_client, "ss", str(next(isolated)),
+                        password(method, mode == 3), method_name(method), *echo_ports, str(mode), host, transport], before)
                     print(transport, method, mode, host, result.stdout.strip())
-                    if result.returncode:
-                        log.seek(0)
-                        raise RuntimeError(f"UDP {transport} {method}: {result.stderr}\npeer: {log.read()}")
                     if mode in (0, 4, 5):
                         # Ports can be reused after a previous case closes.
                         # Assert A/B/A reuse within this live pair of channels.
                         seen = {}
                         with lock:
-                            for source, index in observations[before:]:
+                            for _, source, index in observations[before:]:
                                 seen.setdefault(source, set()).add(index)
                         stable = sum({0, 1, 2, 4, 6}.issubset(packets) for packets in seen.values())
                         if stable != 2:
                             raise AssertionError(f"{transport}/{method}/{mode}/{host}: expected two stable mappings, got {stable}: {seen}")
                 for credentials, mode in identity_credentials(method):
-                    result = subprocess.run([args.udp_client, "ss", str(port), credentials, method_name(method),
-                        *(str(sock.getsockname()[1]) for sock in sockets), str(mode), "127.0.0.1", transport],
-                        capture_output=True, text=True, timeout=15)
-                    if result.returncode:
-                        log.seek(0)
-                        raise RuntimeError(f"identity UDP {transport} {method} mode {mode}: {result.stderr}\npeer: {log.read()}")
+                    with lock:
+                        before = len(observations)
+                    run_case(f"identity UDP {transport} {method} mode {mode}", [args.udp_client, "ss", str(port),
+                        credentials, method_name(method), *echo_ports, str(mode), "127.0.0.1", transport], before)
                 if args.association_client:
-                    result = run_child([args.association_client, "ss", str(port), password(method), method_name(method),
-                        *(str(sock.getsockname()[1]) for sock in sockets), "6", "localhost", transport],
-                        capture_output=True, text=True, timeout=15, env={**os.environ, "SOLARIS_TEST_TRACE": "1"})
+                    with lock:
+                        before = len(observations)
+                    result = run_case(f"association {transport} {method}", [args.association_client, "ss", str(next(isolated)),
+                        password(method), method_name(method), *echo_ports, "6", "localhost", transport], before,
+                        env={**os.environ, "SOLARIS_TEST_TRACE": "1"})
                     print(transport, method, "association", result.stdout.strip())
-                    if result.returncode:
-                        log.seek(0)
-                        raise RuntimeError(f"association {transport} {method}: {result.stderr}\npeer: {log.read()}")
     finally:
         stop.set()
         for sock in [*sockets, *guards]:
@@ -146,7 +175,7 @@ def main():
     if args.version.removeprefix("v") not in version:
         raise RuntimeError(f"wrong peer: {version}")
     stop = threading.Event()
-    listeners, threads, received, failures, ports = [], [], [], [], []
+    listeners, threads, received, failures, ports, server_guards = [], [], [], [], [], []
     peer = None
 
     def echo(conn):
@@ -197,9 +226,17 @@ def main():
                 tcp, udp, guard = tcp_udp_pair(socket.AF_INET)
                 reservations.extend((tcp, udp))
                 listeners.append(guard)
+                server_guards.append(guard)
                 return tcp.getsockname()[1]
             for _ in METHODS:
                 ports.append(reserve_port())
+            # Legacy AEAD UDP has no session ID. sing-box keys its UDP NAT by
+            # client address for minutes and silently drops a new client whose
+            # reused ephemeral port meets a stale session that began with another
+            # target family. Each native UDP case of these methods therefore gets
+            # an inbound that no other case has used.
+            case_ports = {method: [reserve_port() for _ in range(len(UDP_CASES) + 1)]
+                          for method in METHODS if not method.startswith("2022-")}
             inbounds = []
             for method, port in zip(METHODS, ports):
                 inbound = {"type": "shadowsocks", "tag": method, "listen": "127.0.0.1",
@@ -216,6 +253,8 @@ def main():
                         "destinations": [{"name": "terminal", "password": key(method, 0x32),
                                           "server": "127.0.0.1", "server_port": terminal}]})
                 inbounds.append(inbound)
+                for index, case_port in enumerate(case_ports.get(method, ())):
+                    inbounds.append({**inbound, "tag": f"{method}-udp-{index}", "listen_port": case_port})
             config = {"log": {"level": "warn"}, "inbounds": inbounds,
                       "outbounds": [{"type": "direct", "tag": "direct", "domain_strategy": "ipv4_only"}], "route": {"final": "direct"}}
             path = root / "config.json"
@@ -258,7 +297,7 @@ def main():
                 if failures or len(received) != len(METHODS) * 6 + 2 * sum(":" in method for method in METHODS):
                     raise AssertionError(f"echo integrity: {failures}; echoes={len(received)}")
                 if args.udp_client:
-                    run_udp(args, ports, log)
+                    run_udp(args, ports, case_ports, log, server_guards)
                 print(f"{version}: six Shadowsocks methods plus AES multi-user and two-layer relay, TCP dual-stack/domain/cancellation/credentials passed")
         finally:
             stop.set()

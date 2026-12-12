@@ -107,6 +107,37 @@ static void gate(void *context, solaris_status_t status)
 }
 static void fence(void *context, solaris_status_t status)
 { CHECK(status == SOLARIS_OK); solaris_test_event_signal(context); }
+/* Runs on the slot's owner, so counters are read without racing replies. */
+static void report(void *context, solaris_status_t status)
+{
+    slot_t *slot = context; fixture_t *f = slot->fixture; (void)status;
+    char seen[PACKETS + 1];
+    for (unsigned n = 0u; n < PACKETS; ++n) seen[n] = slot->seen[n] ? '1' : '0';
+    seen[PACKETS] = '\0';
+    fprintf(stderr, "association %llu: completions=%u replies=%u seen=%s\n",
+        (unsigned long long)slot->key.client_id, slot->completions, slot->replies, seen);
+    solaris_udp_snapshot_t udp;
+    if (solaris_udp_association_snapshot(f->dispatcher, &slot->key, &udp) == SOLARIS_OK)
+        fprintf(stderr, "  udp accepted=%llu sent=%llu failed=%llu received=%llu reply_dropped=%llu mappings=%zu lanes=%zu pending=%zu\n",
+            (unsigned long long)udp.accepted, (unsigned long long)udp.sent, (unsigned long long)udp.failed,
+            (unsigned long long)udp.received, (unsigned long long)udp.reply_dropped, udp.mappings, udp.active_lanes,
+            udp.pending_packets);
+    solaris_connection_snapshot_t connection;
+    if (solaris_tracker_snapshot(f->tracker, slot->connection_id, &connection) == SOLARIS_OK)
+        fprintf(stderr, "  connection channels=%zu written=%llu read=%llu\n", connection.active_channels,
+            (unsigned long long)connection.packets_written, (unsigned long long)connection.packets_read);
+    solaris_test_event_signal(&slot->entered);
+}
+/* A lost datagram must fail with the state of both associations, not hang. */
+static void await_event(fixture_t *f, solaris_test_event_t *event, unsigned waiting, const char *what)
+{
+    if (solaris_test_event_wait_for(event, 5000u)) return;
+    fprintf(stderr, "association %u: no %s within 5 s\n", waiting, what);
+    for (unsigned i = 0u; i < 2u; ++i)
+        if (solaris_executor_post(f->slots[i].owner, report, &f->slots[i]) == SOLARIS_OK)
+            (void)solaris_test_event_wait_for(&f->slots[i].entered, 1000u);
+    abort();
+}
 static void submit(slot_t *slot, unsigned first, unsigned count)
 {
     solaris_datagram_message_t messages[4]; solaris_buffer_t *buffers[4]; CHECK(count <= 4u);
@@ -306,8 +337,8 @@ int main(int argc, char **argv)
     CHECK(solaris_udp_dispatcher_set_workers(f.dispatcher, f.workers, 2u) == SOLARIS_OK);
     for (unsigned i = 0u; i < 2u; ++i) solaris_test_event_signal(&f.slots[i].gate);
     for (unsigned i = 0u; i < 2u; ++i) for (unsigned n = 0u; n < 3u; ++n) {
-        solaris_test_event_wait(&f.slots[i].sent);
-        if (!f.failure) solaris_test_event_wait(&f.slots[i].received);
+        await_event(&f, &f.slots[i].sent, i, "send completion");
+        if (!f.failure) await_event(&f, &f.slots[i].received, i, "reply");
     }
     solaris_module_config_release(f.config); f.config = NULL;
     if (f.failure) {
@@ -318,7 +349,7 @@ int main(int argc, char **argv)
     for (unsigned n = 3u; n < PACKETS; ++n) {
         for (unsigned i = 0u; i < 2u; ++i) submit(&f.slots[i], n, 1u);
         for (unsigned i = 0u; i < 2u; ++i) {
-            solaris_test_event_wait(&f.slots[i].sent); solaris_test_event_wait(&f.slots[i].received);
+            await_event(&f, &f.slots[i].sent, i, "send completion"); await_event(&f, &f.slots[i].received, i, "reply");
         }
     }
     for (unsigned i = 0u; i < 2u; ++i) {
