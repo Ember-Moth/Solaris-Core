@@ -294,6 +294,30 @@ macOS arm64，RelWithDebInfo `aa9e2bb`，1 worker，每格 5 次，64 KiB 往返
 - stream-up / stream-one 的吞吐为对照的 69–90%（1–8 流）与 66–70%（64 流），每 MiB 宿主 CPU 多 35–84%；p50 不高于对照的 1.1 倍，引擎峰值与 RSS 持平。
 - packet-up 每轮约 31.5 ms：缺省 `scMinPostsIntervalMs=30`（与 Xray 一致）使每次往返都等到下一次 POST 的间隔，吞吐约为流数 × 64 KiB / 30 ms，不是丢包或排队。单向大块上传的上限约为每流 1,000,000 B / 30 ms，本工具未测。
 - 额外 CPU 未采样分摊。HTTP/2 client 当前每次复制一段 nghttp2 输出、同时只有一笔写在途，尚未做第 5 节的同轮提交。
+
+### 7. WS / HTTP Upgrade / gRPC 基线（未优化）
+
+`relay.py` 增加 `vless-ws`、`vless-httpupgrade`、`vless-grpc`，与上节用例由同一个固定 Xray 进程服务（VLESS+TLS，服务端路径 `/bench` 或服务名 `bench`），同一轮测量带上 raw 对照与 stream-one 便于比较。
+
+```sh
+python3 tests/bench/relay.py "$H" --cases vless-xray-tls,vless-ws,vless-httpupgrade,vless-grpc,vless-xhttp-one \
+  --workers 1 --flows 1,8,64 --repeats 5 --xray build/reference-tools/main > networks.jsonl
+```
+
+macOS arm64，RelWithDebInfo（WS/HTTP Upgrade/gRPC 提交），1 worker，每格 5 次，64 KiB 往返回显的中位数；同机、非成对 A/B，绝对值与上节不同轮次不可直接比较。
+
+| 用例 | MiB/s（1 / 8 / 64 流） | CPU ms/MiB（1 / 8 / 64） | p50 µs（1 / 8 / 64） |
+| --- | ---: | ---: | ---: |
+| raw TLS（对照） | 433 / 780 / 696 | 1.25 / 1.25 / 1.40 | 60 / 274 / 2928 |
+| httpupgrade | 415 / 708 / 598 | 1.35 / 1.36 / 1.61 | 60 / 279 / 2958 |
+| ws | 344 / 565 / 431 | 1.53 / 1.73 / 2.21 | 60 / 310 / 2804 |
+| grpc | 330 / 502 / 504 | 2.12 / 1.91 / 1.95 | 73 / 287 / 2966 |
+| xhttp stream-one | 320 / 481 / 509 | 2.27 / 2.02 / 1.92 | 68 / 297 / 2966 |
+
+- httpupgrade 为对照的 86–96%：升级后只多一次 codec 复制。
+- ws 为 62–80%，每 MiB CPU 多 22–58%：每次写入复制并加掩码，接收逐帧复制。
+- grpc 为 64–76%，与同轮 stream-one 接近：两者走同一 HTTP/2 client，开销主要在 HTTP/2 与 gun 封装的复制。
+- p50 不高于对照的 1.22 倍。未做分摊采样或优化。
 ## TUN 真实链路测量
 
 **状态：真实 TUN 基线 160/160、独立原型 A/B + 采样/丢包 602/602 次成功；合并实现的真实 TUN A/B 201/201 次成功，全部验收门槛通过（见本节末尾）。** Linux aarch64 Lima VM（6 vCPU，Ubuntu、7.3.0-9、GCC 15.3），RelWithDebInfo，veth MTU 固定 1500。VM/宿主同时有其它构建和基准，范围反映共享环境波动。上面的 SDK 合成 peer 数字不是本节基线。

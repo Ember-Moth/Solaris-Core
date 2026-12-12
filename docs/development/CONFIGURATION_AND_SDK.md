@@ -64,7 +64,7 @@ HK = naive, hk.example.com, 443, username=user, password="pass", tls-server-name
 远程协议的前三个位置依次为协议、地址、端口；direct/reject 只有协议位置。地址是数值 IP 或域名，端口 1–65535。
 协议词之后、第一个 `参数=值` 之前不含引号外 `=` 的项是位置参数；协议是否接受地址与端口由该协议决定，多给或少给都在编译时报错。
 未知协议与本次构建裁掉的协议报同一条 ENOTSUP（unknown or disabled in this build）。其余均为不重复的 `参数=值`。公共参数 `udp-relay` 控制配置的实际 UDP 能力：direct/reject 缺省 true，其他协议缺省 false。
-远程协议可填 `network=tcp`，缺省或空字符串均使用 TCP；`network=xhttp` 由 VLESS、Trojan 接受（见下文 XHTTP），其他协议在该字段返回 ENOTSUP；未知或已裁剪的 carrier 返回不支持。direct/reject 只接受 udp-relay。
+远程协议可填 `network=tcp`，缺省或空字符串均使用 TCP；`network=xhttp`、`ws`、`httpupgrade`、`grpc` 由 VLESS、Trojan 接受（见下文 XHTTP 与 WS/HTTP Upgrade/gRPC），其他协议在该字段返回 ENOTSUP；未知或已裁剪的 carrier 返回不支持。direct/reject 只接受 udp-relay。
 内置 `DIRECT`、`REJECT` 以及自动生成的 `GLOBAL` 是保留名称，即使裁剪对应模块也不能重新定义；节点与组共用名称空间。
 关闭 `SOLARIS_ENABLE_DIRECT` 或 `SOLARIS_ENABLE_BLOCK` 只会移除对应的内置出站。未引用它的配置仍可编译、运行；
 `mode=direct` 以及规则（含 `FINAL`）、组成员或 DNS `egress` 对已裁剪出站的引用会在对应字段报 `SOLARIS_ENOTSUP`。
@@ -73,9 +73,9 @@ HK = naive, hk.example.com, 443, username=user, password="pass", tls-server-name
 | --- | --- |
 | socks5 | 可选 `username`、`password` 必须成对出现，各为 1–255 字节；无字段表示无认证 |
 | ss | 必填 `encrypt-method`、`password`；支持现有 AEAD/2022 密钥校验。`udp-over-tcp` 缺省 false；启用时必须显式 `udp-over-tcp-version=2`，无 v1 |
-| vless | 必填 `uuid`，32 位十六进制或标准带连字符格式。`tls` 缺省 false，`encryption` 缺省/`none` 为无协议加密。`flow` 缺省/空为基础 VLESS，可用 `xtls-rprx-vision` 或 `xtls-rprx-vision-udp443`，必须有 TLS 或 VLESS encryption。`tls-server-name` 只在 TLS 开启时接受；`packet-encoding` 缺省或 `xudp`；可用 `network=xhttp` |
+| vless | 必填 `uuid`，32 位十六进制或标准带连字符格式。`tls` 缺省 false，`encryption` 缺省/`none` 为无协议加密。`flow` 缺省/空为基础 VLESS，可用 `xtls-rprx-vision` 或 `xtls-rprx-vision-udp443`，必须有 TLS 或 VLESS encryption。`tls-server-name` 只在 TLS 开启时接受；`packet-encoding` 缺省或 `xudp`；可用 `network=xhttp/ws/httpupgrade/grpc` |
 | anytls | 必填 `password`，可选 `tls-server-name`，始终使用 TLS（不接受 `tls` 字段）。`idle-session-timeout-ms` 与 `idle-session-check-interval-ms` 各缺省 30000，范围 1–3600000 毫秒；小值按原值生效，0 拒绝。`min-idle-session` 缺省 0，范围 0–64；每节点会话上限固定为 64 |
-| trojan | 必填 `password`（1–1024 字节），始终使用 TLS（不接受 `tls` 字段）。可选 `tls-server-name`，缺省用节点地址校验证书。`udp-relay` 缺省 `false`，显式设为 `true` 才启用 Trojan UDP；可用 `network=xhttp` |
+| trojan | 必填 `password`（1–1024 字节），始终使用 TLS（不接受 `tls` 字段）。可选 `tls-server-name`，缺省用节点地址校验证书。`udp-relay` 缺省 `false`，显式设为 `true` 才启用 Trojan UDP；可用 `network=xhttp/ws/httpupgrade/grpc` |
 | naive | 可选 `username`、`password`，必须成对，分别 1–255 字节；不接受控制字符，用户名另禁止冒号；都省略时不发送 Basic 认证。始终使用 TLS（不接受 `tls` 字段），`tls-server-name` 缺省用节点地址；`udp-relay` 缺省 `false`，设为 `true` 时使用 UoT v2 |
 
 密码与 SS 密钥文本上限 1024 字节，VLESS encryption 文本上限 16383 字节。
@@ -153,6 +153,33 @@ packet-up 的写入先进入有界缓冲（容量为单个 POST 上限减 8 KiB�
 
 Vision 可配在 XHTTP 上。配合 VLESS encryption 时，padding 与跳过加密层的直通切换照常工作，内核 splice 不可用；没有 encryption 时与 Xray 一致不可用（Xray 出站拒绝 TCP，入站拒绝 TCP 与 XUDP Mux），
 TCP 与 UDP 打开都返回 ENOTSUP。VLESS encryption、XUDP 与 Trojan UDP 都可走 XHTTP。`SOLARIS_ENABLE_XHTTP=OFF`，或关闭 TLS、HTTP/2、共享 proxy transport 时裁掉，此时 `network=xhttp` 返回 ENOTSUP。
+
+**WS、HTTP Upgrade 与 gRPC（`network=ws` / `httpupgrade` / `grpc`）。** VLESS 与 Trojan 可把字节流换成 Xray 的这三种传输，字段与行为对齐固定的 Xray v26.10.31；三者各是独立模块，WS 与 HTTP Upgrade 共用 HTTP/1.1 Upgrade 握手。TLS 可选（VLESS `tls=true`，Trojan 始终 TLS），也可走明文。REALITY 只用于 gRPC：与 Xray 一致，ws/httpupgrade 配 REALITY 在 `network` 字段返回 ENOTSUP。
+
+```ini
+[Proxy]
+WS = vless, proxy.example.com, 443, uuid=00112233-4455-6677-8899-aabbccddeeff, tls=true, network=ws, ws-path=/ray, ws-host=cdn.example.com
+GRPC = trojan, proxy.example.com, 443, password="example-password", network=grpc, grpc-service-name=tun, udp-relay=true
+```
+
+| 字段（Xray 名） | 值与缺省 |
+| --- | --- |
+| `ws-host` / `httpupgrade-host`（host） | 缺省 TLS 时为 `tls-server-name`（再缺省节点地址），明文为节点地址；作为 `Host` 与 `Origin`，节点端口不是 443（TLS）/80（明文）且值里没有端口时按 Chrome 附加 `:端口`；IPv6 加方括号 |
+| `ws-path` / `httpupgrade-path`（path） | 缺省 `/`，不以 `/` 开头时补上；不接受控制字符与 `#`，查询须为可见 ASCII。按 Xray 去掉全部 `ed=` 查询参数（两端都去掉，路径仍匹配），但**不发送早期数据**。ws 按 Go `url.Parse`/`EscapedPath` 编码路径并保留查询；httpupgrade 与 Xray 一样把整个字符串作为路径转义（`?` 为 `%3F`） |
+| `ws-headers` / `httpupgrade-headers`（headers） | `名称: 值`，以 `\|` 分隔，名称不分大小写且不能重复。不接受 host（用 host 字段）、Connection、Upgrade、`Sec-WebSocket-*`、Content-Length、Transfer-Encoding、TE、Trailer、Keep-Alive。同名的 Chrome 模板字段（Pragma、Cache-Control、User-Agent、Origin、Accept-Encoding、Accept-Language）原位替换值，空值表示省略该字段；其他字段放在 Accept-Language 之后（Chrome 放 Cookie 的位置）。User-Agent 为 `chrome` 时同缺省，`firefox`、`safari`、`edge`、`curl`、`golang` 返回 ENOTSUP |
+| `grpc-service-name`（serviceName） | 缺省空串（路径 `//Tun`）；普通名称按 `url.PathEscape` 后为 `/<名称>/Tun`；以 `/` 开头为 Xray 自定义路径 `/a/b/流名`，`流名1\|流名2` 分别用于 Tun 与 TunMulti |
+| `grpc-multi-mode`（multiMode） | 缺省 `false`；`true` 时请求 TunMulti 路径（MultiHunk）。两种模式的接收都接受重复的字段 1 |
+| `grpc-authority`（authority） | 缺省同 Xray：TLS 时为 `tls-server-name`（数字地址时为 `地址:端口`），明文且节点为域名时为域名，REALITY 或其他情况为 `节点:端口` |
+| `grpc-user-agent`（user_agent） | 缺省或 `chrome` 为固定 Chrome 159 Windows UA；`firefox`、`safari`、`edge`、`curl`、`golang` 返回 ENOTSUP；其他值原样发送 |
+| `grpc-idle-timeout` / `grpc-health-check-timeout`（idle_timeout / health_check_timeout） | 秒，缺省 0（不发 PING）。任一非零即按 grpc-go 开启保活：连续该时长（不足 10 秒按 10 秒）未收到帧时发 PING，`health-check-timeout` 秒（0 为 20 秒）内无 ACK 关闭连接 |
+
+不接受 Xray 的 `heartbeatPeriod`、`acceptProxyProtocol`、`initial_windows_size`（会改变 Chrome SETTINGS）与 `permit_without_stream`；未选对应 network 时这些前缀字段按未知字段拒绝。
+
+握手与 Chrome 伪装：TLS ALPN 对 ws/httpupgrade 只提供 `http/1.1`（提供 `h2` 时服务端可能选中 HTTP/2，升级随之失败），请求字段顺序与取值固定为 Chrome 159 的 WebSocket 开场握手，见 [WebSocket 与 HTTP Upgrade 握手](TLS_BACKEND.md#websocket-与-http-upgrade-握手)。握手响应必须是 101；ws 还校验 `Sec-WebSocket-Accept`，响应接受压缩扩展或子协议时失败。gRPC 只走 HTTP/2，使用 Chrome 159 的 SETTINGS、窗口与伪字段顺序，但 gRPC 请求本身不是浏览器能发出的流量，见 [gRPC](TLS_BACKEND.md#grpc)。
+
+运行行为：ws/httpupgrade 每条流一条连接，握手完成（含 101）后才报告打开，受拨号超时约束。ws 每次写入一个带随机掩码的二进制帧；接收时按流交付数据帧（含分片的文本/二进制消息），自动回应 ping 与关闭帧，服务端帧带掩码、使用保留位或非法分片时关闭连接。WebSocket 没有半关闭，ws 的写方向关闭只在本地生效（与 Xray 客户端一致不发送关闭帧）；httpupgrade 升级后是原始字节流，写方向关闭照常传给载体。gRPC 每条流是共享 HTTP/2 连接上的一个 POST：每个 owner 的出站实例复用连接，单条最多 1024 个流，满或收到 GOAWAY 时新建连接，没有请求的连接 30 分钟后关闭；每次写入编为一个或多个 gRPC 消息（单个消息体最多 1 MiB，接收上限 4 MiB），不压缩；响应须为 200 与 `application/grpc`，trailers（或 trailers-only 响应）的 `grpc-status` 非 0 时关闭流。gRPC 响应头随服务端第一条消息到达（VLESS/Trojan 要等目标回包），因此打开不等待响应头，只受连接建立的拨号超时约束。
+
+Vision 规则同 XHTTP：配合 VLESS encryption 可用（无 splice），没有 encryption 时 TCP 与 UDP 打开都返回 ENOTSUP。VLESS encryption、XUDP 与 Trojan UDP 都可走这三种网络。`SOLARIS_ENABLE_WS`、`SOLARIS_ENABLE_HTTPUPGRADE`、`SOLARIS_ENABLE_GRPC` 分别裁剪对应模块（关闭 TLS 或共享 proxy transport 时三者都裁掉，关闭 HTTP/2 时裁掉 gRPC）；两个 HTTP/1.1 网络都关闭时共享握手模块不再构建。被裁剪的网络在 `network` 字段返回 ENOTSUP。
 
 **SS + ShadowTLS v3。** `shadow-tls-*` 字段启用此流插件；`plugin` / `plugin-opts` 不接受，也不启动外部进程。
 

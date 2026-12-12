@@ -65,6 +65,27 @@ UoT v2 使用该版本的 [`common/uot/router.go`](https://github.com/SagerNet/s
 
 因此，固定 sing-box 组合中，UoT 子流的旧式 `padding` 回复只按声明的有效载荷长度读取前 8 个帧，忽略第 3 字节的虚报长度。不猜测 HTTP/2 DATA 边界，不放松有效载荷截断的校验。TCP、所有上行写入以及显式 `padding-type-reply=1` 的回复仍用标准 variant 1。未修改的固定 sing-box 验证双向 UoT（IPv4、IPv6、域名及多目的，含 8 帧切换）；另有显式协商的受控回程测试。不把此旧式回程规则外推到未标明版本的其他 sing-box 服务端。未验证真实 NaiveProxy/Caddy，也不实现 TCP TLS 以外的 QUIC/HTTP/3。
 
+## WebSocket 与 HTTP Upgrade 握手
+
+`network=ws` 与 `network=httpupgrade` 共用一个 HTTP/1.1 Upgrade 客户端（`src/transport/upgrade/client.c`），请求固定为 Chromium **159.0.8154.59** 新建 WebSocket 连接的开场握手。依据如下（均为该标签的源码）：
+
+| 项目 | 线路值 | 依据 |
+| --- | --- | --- |
+| ALPN | 只提供 `http/1.1`，不提供 `h2`，因此也没有 ALPS；其余 ClientHello 同上节共享基线 | WebSocket 连接池固定 `AlpnMode::kHttp11Only`（[client_socket_pool.cc#L244-L256](https://github.com/chromium/chromium/blob/159.0.8154.59/net/socket/client_socket_pool.cc#L244-L256)），映射为 `alpn_protos = {http/1.1}`（[connect_job_params_factory.cc#L71-L74](https://github.com/chromium/chromium/blob/159.0.8154.59/net/socket/connect_job_params_factory.cc#L71-L74)）；新连接不走 HttpStreamPool，也不请求 HTTP/2（[http_stream_factory_job.cc#L843-L850](https://github.com/chromium/chromium/blob/159.0.8154.59/net/http/http_stream_factory_job.cc#L843-L850)、[#L1012-L1024](https://github.com/chromium/chromium/blob/159.0.8154.59/net/http/http_stream_factory_job.cc#L1012-L1024)） |
+| 请求行与前四个字段 | `GET <path> HTTP/1.1`、`Host`（非缺省端口时带端口）、`Connection: Upgrade`、`Pragma: no-cache`、`Cache-Control: no-cache` | `BuildRequestHeaders` 先写 Host 与 `Connection: keep-alive`，`LOAD_BYPASS_CACHE` 时写 Pragma/Cache-Control，再合并额外字段（[http_network_transaction.cc#L1486-L1536](https://github.com/chromium/chromium/blob/159.0.8154.59/net/http/http_network_transaction.cc#L1486-L1536)）；`SetHeader` 原位替换值，故 `Connection` 留在第二位、值为 `Upgrade`（[http_request_headers.cc#L191](https://github.com/chromium/chromium/blob/159.0.8154.59/net/http/http_request_headers.cc#L191)、[#L303-L307](https://github.com/chromium/chromium/blob/159.0.8154.59/net/http/http_request_headers.cc#L303-L307)）；WebSocket 请求的 load flags 为 `LOAD_DISABLE_CACHE \| LOAD_BYPASS_CACHE`（[websocket_stream.cc#L194](https://github.com/chromium/chromium/blob/159.0.8154.59/net/websockets/websocket_stream.cc#L194)） |
+| `User-Agent` | 与 XHTTP 相同的 Chrome 159 Windows 缩减 UA | Blink 传入执行上下文的 UA（[websocket_channel_impl.cc#L376-L377](https://github.com/chromium/chromium/blob/159.0.8154.59/third_party/blink/renderer/modules/websockets/websocket_channel_impl.cc#L376-L377)），浏览器进程把它作为第一个额外字段（[websocket_connector_impl.cc#L153-L156](https://github.com/chromium/chromium/blob/159.0.8154.59/content/browser/websockets/websocket_connector_impl.cc#L153-L156)、[services/network/websocket.cc#L800-L815](https://github.com/chromium/chromium/blob/159.0.8154.59/services/network/websocket.cc#L800-L815)） |
+| `Upgrade`、`Origin`、`Sec-WebSocket-Version` | `websocket`、`https://<Host>`（ws 明文为 `http://`，去掉缺省端口）、`13` | [websocket_stream.cc#L162-L175](https://github.com/chromium/chromium/blob/159.0.8154.59/net/websockets/websocket_stream.cc#L162-L175)、[websocket_handshake_constants.h](https://github.com/chromium/chromium/blob/159.0.8154.59/net/websockets/websocket_handshake_constants.h) |
+| `Accept-Encoding`、`Accept-Language` | TLS 为 `gzip, deflate, br, zstd`，明文为 `gzip, deflate`；`en-US,en;q=0.9` | `URLRequestHttpJob` 在 UA 之后追加（[url_request_http_job.cc#L493-L499](https://github.com/chromium/chromium/blob/159.0.8154.59/net/url_request/url_request_http_job.cc#L493-L499)、[#L763-L777](https://github.com/chromium/chromium/blob/159.0.8154.59/net/url_request/url_request_http_job.cc#L763-L777)）；br/zstd 只在加密 scheme 或 localhost 上提供（[http_request_headers.cc#L232-L275](https://github.com/chromium/chromium/blob/159.0.8154.59/net/http/http_request_headers.cc#L232-L275)） |
+| 末尾字段 | 用户额外字段（Cookie 所在位置）、`Sec-WebSocket-Key`（16 字节随机数的 base64）、`Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits` | 握手流最后写 Key，再按 Extensions、Protocol 顺序追加（[websocket_basic_handshake_stream.cc#L278-L281](https://github.com/chromium/chromium/blob/159.0.8154.59/net/websockets/websocket_basic_handshake_stream.cc#L278-L281)、[websocket_handshake_stream_base.cc#L46-L56](https://github.com/chromium/chromium/blob/159.0.8154.59/net/websockets/websocket_handshake_stream_base.cc#L46-L56)）；扩展串见 [websocket_handshake_stream_create_helper.cc#L42](https://github.com/chromium/chromium/blob/159.0.8154.59/net/websockets/websocket_handshake_stream_create_helper.cc#L42) |
+
+压缩扩展只为指纹而提供：101 响应带任何 `Sec-WebSocket-Extensions` 时连接失败（ENOTSUP），不实现 permessage-deflate。WS 像 Chrome 一样要求恰好一个 `Upgrade: websocket`、`Connection` 含 `upgrade` 且 `Sec-WebSocket-Accept` 正确；未提供子协议，响应带 `Sec-WebSocket-Protocol` 也失败。HTTP Upgrade 与 Xray `ConnRF` 一致只检查状态、Upgrade 与 Connection。客户端帧是每次写入一个 FIN 二进制帧，掩码每帧取自 engine 随机源。
+
+未能确认的部分：没有抓取真实 Chrome 的 WebSocket 握手（需要下载 Chrome for Testing），以上顺序来自源码阅读，并由 `runtime_ws_grpc_contract` 在线路上核对 Solaris 自身的输出。WebSocket 路径（`services/network/websocket.cc`、`net/websockets/`）中未见 `Sec-Fetch-*` 或 client hints 的添加，但未用抓包证实；`Accept-Language` 取决于浏览器语言设置，`br`/`zstd` 的开关缺省值未在源码中核对；`Origin` 在浏览器里是页面来源，Solaris 假定同源页面；Chrome 发送消息时的分片与 ping 行为不模拟。
+
+## gRPC
+
+`network=grpc` 走共享 HTTP/2 client 的 Chrome 159 模板（见上节 Naive），TLS ALPN 用缺省 `h2,http/1.1`，只接受 `h2` 或未选（REALITY）。请求字段按 grpc-go v1.84.0（固定 Xray 所用）[`createHeaderFields`](https://github.com/grpc/grpc-go/blob/v1.84.0/internal/transport/http2_client.go#L592-L598) 的顺序：`:method POST`、`:scheme`、`:path /<服务>/Tun`、`:authority`、`content-type: application/grpc`、`user-agent`、`te: trailers`，伪字段再按 Chrome 顺序排列。TLS 与 HTTP/2 帧像 Chrome，但浏览器不会发出 gRPC 请求（`te: trailers`、`application/grpc` 及其消息流），这一层没有可信的浏览器伪装；Xray 也注明不建议给 gRPC 设浏览器 UA。Xray 在自建的 TLS 连接上用不安全凭据驱动 grpc-go，线路内的 `:scheme` 为 `http`；Solaris 在 TLS/REALITY 上发送 `https`，该值只在加密层内可见，Xray 服务端不检查。
+
 ## 已实现的补丁
 
 | 顺序 | 文件 | 能力 |
@@ -180,6 +201,7 @@ REALITY 与严格 ShadowTLS v3 已接入[原生配置](CONFIGURATION_AND_SDK.md)
 - `tls_profiles_interop_contract`：固定独立 Go 服务端的 53 个场景；包括由真实流量密钥重新生成合法 AEAD 标签的错误 Finished/签名算法。
 - `reality_config_*_contract`、`runtime_vless_reality_contract`、`runtime_anytls_reality_contract`：从原生配置经 SDK 验证 TLS 安全模块、裁剪、TCP/双栈 UDP；Vision 在线路上比对双向内层 raw 记录，失败场景抓取线路数据以确认未发送代理载荷。
 - `tls_client_hello_contract`：从独立回环 TCP 监听器抓取 Solaris 首个 Hello，验证 GREASE、顺序、扩展集合、置换、ALPN/ALPS、JA4 及 REALITY 和 ShadowTLS 差异。
+- `proxy_network_contract`、`runtime_ws_grpc_contract`：WebSocket/HTTP Upgrade 握手逐字节（字段顺序、值、Accept 计算、响应校验），以及服务端优先 `h2` 的 TLS 对端证明 WS/HTTP Upgrade 只提供 `http/1.1`。
 - `tls_recipe_contract`、`crypto_symbols`、`brotli_private_symbols`、`installed_consumer`：补丁完整性、隔离和 SDK 消费。
 - parser fuzz 的 session 入口使用独立握手生成的 ticket，检查扩展后的 session 解析和序列化往返；运行方式见 [测试规范](TESTING.md)。
 
