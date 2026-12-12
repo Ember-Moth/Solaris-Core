@@ -35,10 +35,10 @@ struct stream_filter {
     size_t begin, end;
     filter_request_t *head, *tail, *submit;
     size_t wire_bytes;
-    solaris_buffer_t *preface;
+    solaris_buffer_t *preface, *control;
     solaris_io_snapshot_t stats;
     solaris_status_t close_status;
-    int accepted, connected, opened, preface_done, preface_terminal, preface_writing, reading, shutting;
+    int accepted, connected, opened, preface_done, preface_terminal, preface_writing, reading, shutting, controlling;
     int close_requested, writable_requested, shutdown_requested, carrier_eof, carrier_gone;
     int raw_requested, carrier_switching, write_error;
 };
@@ -81,7 +81,7 @@ static void destroyed(void *context)
     assert(filter->head == NULL && filter->carrier == NULL);
     if (filter->accepted) filter->callbacks.on_close(filter->context, &filter->stream, filter->close_status);
     if (filter->codec_state != NULL) filter->codec->destroy(filter->codec_state);
-    solaris_buffer_release(filter->preface);
+    solaris_buffer_release(filter->preface); solaris_buffer_release(filter->control);
     solaris_scope_t *parent = filter->parent_scope;
     solaris_memory_free(filter->receive); solaris_memory_free(filter);
     if (parent) solaris_scope_release(parent);
@@ -248,6 +248,32 @@ static void wire_shutdown(void *context, solaris_status_t status)
     }
     solaris_scope_release(&filter->scope);
 }
+static void control_written(void *context, solaris_status_t status)
+{
+    stream_filter_t *filter = context; filter->controlling = 0;
+    if (!filter->scope.cancelled) {
+        if (status != SOLARIS_OK) close_status(filter, status);
+        else schedule(filter);
+    }
+    solaris_scope_release(&filter->scope);
+}
+/* A control buffer goes out between whole records; an EAGAIN keeps it. */
+static void write_control(stream_filter_t *filter)
+{
+    if (filter->codec->control == NULL || filter->controlling || filter->shutting || filter->carrier_eof ||
+        filter->carrier == NULL) return;
+    if (filter->control == NULL) {
+        solaris_status_t rc = filter->codec->control(filter->codec_state, &filter->control);
+        if (rc != SOLARIS_OK) { close_status(filter, rc); return; }
+        if (filter->control == NULL) return;
+    }
+    solaris_slice_t slice = {filter->control, 0u, solaris_buffer_length(filter->control)};
+    solaris_status_t rc = solaris_stream_write(filter->carrier, &slice, control_written, filter);
+    if (rc == SOLARIS_EAGAIN) return;
+    if (rc != SOLARIS_OK) { close_status(filter, rc); return; }
+    filter->controlling = 1; solaris_scope_retain(&filter->scope);
+    solaris_buffer_release(filter->control); filter->control = NULL;
+}
 static void write_preface(stream_filter_t *filter)
 {
     solaris_slice_t slice = {filter->preface, 0u, solaris_buffer_length(filter->preface)};
@@ -268,6 +294,10 @@ static void submit_writes(stream_filter_t *filter)
                 solaris_status_t rc = filter->codec->raw->write(filter->codec_state);
                 if (rc != SOLARIS_OK) close_status(filter, rc);
                 else { filter->stats.raw_write = 1u; finish_request(filter, SOLARIS_OK); }
+            } else if (filter->codec->local_shutdown) {
+                /* Earlier records completed before this request reached head. */
+                finish_request(filter, SOLARIS_OK);
+                if (filter->stats.read_eof) close_status(filter, SOLARIS_OK);
             } else {
                 solaris_status_t rc = solaris_stream_shutdown_write(filter->carrier, wire_shutdown, filter);
                 if (rc == SOLARIS_OK) { filter->shutting = 1; solaris_scope_retain(&filter->scope); }
@@ -372,6 +402,7 @@ static void pump(void *context)
     }
     if (!filter->scope.cancelled && filter->carrier_gone && filter->stats.read_eof)
         close_status(filter, SOLARIS_OK);
+    if (!filter->scope.cancelled && filter->opened) write_control(filter);
     if (filter->scope.cancelled) {
         solaris_status_t status = filter->close_status == SOLARIS_OK ? SOLARIS_ECANCELLED : filter->close_status;
         if (!filter->opened) { filter->opened = 1; filter->callbacks.on_open(filter->context, &filter->stream, status); }

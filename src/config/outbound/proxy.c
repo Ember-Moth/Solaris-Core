@@ -207,7 +207,7 @@ solaris_status_t solaris_proxy_transport_open(void *context, solaris_executor_t 
     if (transport->network)
         return transport->network->open(transport->network_state, options, callbacks, callback_context, out);
     if (transport->tls || transport->security) {
-        solaris_tls_open_options_t tls_options = {0};
+        solaris_tls_open_options_t tls_options = {.alpn = transport->alpn, .alpn_length = transport->alpn_length};
         if (transport->security) {
             tls_options.auth = &transport->security->auth;
             tls_options.auth_config = transport->auth_config;

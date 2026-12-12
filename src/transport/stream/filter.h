@@ -42,6 +42,14 @@ typedef struct solaris_stream_codec_ops {
      * after the current encoded frame's write completion. Each request remains
      * set until applied; no next encode occurs before the write barrier ends. */
     const solaris_stream_codec_carrier_raw_t *carrier_raw;
+    /* Optional codec-originated wire bytes, e.g. a WebSocket pong or close
+     * reply. Polled after decode steps while open; one buffer is written at a
+     * time, ordered after records already handed to the carrier. NULL output
+     * means nothing is pending. Not used together with raw/carrier_raw. */
+    solaris_status_t (*control)(void *state, solaris_buffer_t **wire);
+    /* Nonzero for protocols without a half-close: shutdown completes after
+     * earlier writes and leaves the carrier's write side open. */
+    int local_shutdown;
 } solaris_stream_codec_ops_t;
 
 /* Open succeeds after the carrier and encoded preface are written and the
