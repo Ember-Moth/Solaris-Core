@@ -107,7 +107,7 @@ void solaris_config_release(solaris_config_t *c)
         solaris_memory_free(c);
     }
 }
-solaris_status_t solaris_config_get_snapshot(const solaris_config_t *c, solaris_config_snapshot_t *out)
+solaris_status_t solaris_config_get_info(const solaris_config_t *c, solaris_config_info_t *out)
 {
     if (!c || !out)
         return SOLARIS_EINVAL;

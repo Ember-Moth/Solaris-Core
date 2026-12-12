@@ -45,11 +45,11 @@ solaris_status_t solaris_engine_cancel(solaris_engine_t *engine, uint64_t operat
     return solaris_runtime_cancel(engine, operation_id, error);
 }
 
-solaris_status_t solaris_engine_get_snapshot(solaris_engine_t *engine,
-                                             solaris_engine_snapshot_t *snapshot,
-                                             solaris_error_t *error)
+solaris_status_t solaris_engine_get_info(solaris_engine_t *engine,
+                                         solaris_engine_info_t *out,
+                                         solaris_error_t *error)
 {
-    return solaris_runtime_snapshot(engine, snapshot, error);
+    return solaris_runtime_info(engine, out, error);
 }
 
 solaris_status_t solaris_engine_flush(solaris_engine_t *engine,

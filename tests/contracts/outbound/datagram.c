@@ -231,7 +231,7 @@ int main(int argc, char **argv)
         CHECK(test->opens == 1u && test->closes == 1u && test->timer == NULL && test->completed == test->sent);
         if (test->mode == 0) CHECK(test->received == PACKETS && test->writable == PACKETS);
         else CHECK(test->received == 0u);
-        solaris_connection_snapshot_t snapshot;
+        solaris_connection_record_t snapshot;
         CHECK(solaris_tracker_snapshot(tracker, test->connection_id, &snapshot) == SOLARIS_OK && snapshot.state == SOLARIS_CONNECTION_CLOSED);
         CHECK(snapshot.worker_id == i && snapshot.node_id == 7u && snapshot.active_channels == 0u && snapshot.pending_requests == 0u);
         if (test->mode == 0) CHECK(snapshot.packets_read == PACKETS && snapshot.packets_written == PACKETS &&

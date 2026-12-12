@@ -19,6 +19,7 @@ typedef struct sdk_probe {
     solaris_probe_options_t options;
     solaris_address_t destination;
     solaris_probe_result_t result;
+    solaris_status_t status;
     solaris_probe_callback_t callback;
     void *context, *pem;
     char url[2049];
@@ -70,7 +71,7 @@ static void probe_done(void *context, solaris_http_probe_t *handle, const solari
     sdk_probe_t *probe = context;
     (void)handle;
     probe->probe = NULL;
-    probe->result.status = result->status;
+    probe->status = result->status;
     probe->result.http_status = result->http_status;
     probe->result.node_id = result->node_id;
     probe->result.connection_id = result->connection_id;
@@ -103,13 +104,13 @@ static void start_on_owner(void *context, solaris_status_t status)
     if (status == SOLARIS_OK && solaris_executor_now_ns(probe->owner) >= probe->deadline_ns)
         status = SOLARIS_ETIMEDOUT;
     if (status != SOLARIS_OK) {
-        probe->result.status = status;
+        probe->status = status;
         owner_finished(probe);
         return;
     }
     status = solaris_scope_init(&probe->scope, probe->owner, owner_cancelled, owner_finished, probe);
     if (status != SOLARIS_OK) {
-        probe->result.status = status;
+        probe->status = status;
         owner_finished(probe);
         return;
     }
@@ -136,7 +137,7 @@ static void start_on_owner(void *context, solaris_status_t status)
     }
     if (status != SOLARIS_OK) {
         (void)solaris_dial_plan_release(&plan);
-        probe->result.status = status;
+        probe->status = status;
         solaris_scope_cancel(&probe->scope);
     }
 }
@@ -148,7 +149,7 @@ static void dispatch_owner(sdk_probe_t *probe)
     uv_mutex_unlock(&probe->mutex);
     solaris_status_t rc = cancelled ? SOLARIS_ECANCELLED : solaris_executor_post(probe->owner, start_on_owner, probe);
     if (rc != SOLARIS_OK) {
-        probe->result.status = rc;
+        probe->status = rc;
         owner_finished(probe);
     }
 }
@@ -172,7 +173,7 @@ static void prepared_trust(uv_work_t *work, int status)
     if (probe->setup_status == SOLARIS_OK)
         dispatch_owner(probe);
     else {
-        probe->result.status = probe->setup_status;
+        probe->status = probe->setup_status;
         owner_finished(probe);
     }
 }
@@ -247,14 +248,14 @@ static void finish_control(void *context)
     probe->admission = NULL;
     solaris_runtime_operation_t *operation = probe->operation;
     probe->operation = NULL;
-    solaris_runtime_operation_complete(operation, probe->result.status, 0);
+    solaris_runtime_operation_complete(operation, probe->status, 0);
 }
 static void complete(void *context, solaris_status_t status, uint64_t revision)
 {
     sdk_probe_t *probe = context;
     (void)revision; /* only checked by the assertion, absent under NDEBUG */
     assert(!revision);
-    probe->result.status = status;
+    probe->status = status;
     if (!probe->result.completed_ns) {
         uint64_t now = probe->owner ? solaris_executor_now_ns(probe->owner) : uv_hrtime();
         if (!probe->result.started_ns)
@@ -275,7 +276,10 @@ static void complete(void *context, solaris_status_t status, uint64_t revision)
                                        .component = "probe"};
         solaris_log_service_emit(probe->log, &record);
     }
-    probe->callback(probe->context, &probe->result);
+    solaris_error_t error;
+    (void)solaris_error_set(&error, status, 0, NULL);
+    if (probe->callback)
+        probe->callback(probe->context, status, &probe->result, status == SOLARIS_OK ? NULL : &error);
 }
 static void dispose(void *context)
 {

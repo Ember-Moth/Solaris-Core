@@ -63,10 +63,10 @@ typedef enum solaris_dns_runtime_state {
 struct solaris_prepared_config {
     atomic_size_t references, external;
     atomic_uint state;
-    atomic_uint_fast64_t applied_revision;
+    atomic_uint_fast64_t committed_revision;
     solaris_config_manager_t *manager;
     solaris_config_bundle_t *bundle; /* protected by manager mutex; external refs do not pin it */
-    solaris_prepared_config_snapshot_t info;
+    solaris_prepared_config_info_t info;
     solaris_config_listener_info_t listeners[];
 };
 
@@ -81,6 +81,9 @@ struct solaris_config_binding {
     int source_reused;                  /* shares the live instance of the base, never reopens it */
     uint32_t owner_index;
     uint64_t slot_id, auth_revision;
+    /* Any thread: first failure of the active socket or packet source, and
+     * whether a LISTENER event is still owed for it (events.c). */
+    atomic_int failure, event_pending;
 };
 
 struct solaris_config_owner {
@@ -190,6 +193,11 @@ struct solaris_config_manager {
     solaris_config_request_t *preparing, *switching;
     solaris_control_completion_t wake;
     int wake_pending, progressing;
+    /* Runtime events (events.c), under mutex: one queued node coalesces every
+     * listener failure and health selection change until it runs. */
+    solaris_control_completion_t event_node;
+    int event_pending, selection_pending;
+    uint64_t selection_group; /* Zero after several groups changed. */
     solaris_manager_lifecycle_t lifecycle;
     uint64_t generation, auth_serial, selection_serial;
     solaris_health_runtime_t *health;
@@ -252,8 +260,25 @@ solaris_status_t solaris_config_source_start(solaris_config_binding_t *binding, 
     solaris_error_t *error);
 void solaris_config_source_detach(solaris_config_binding_t *binding, solaris_scope_t *parent);
 void solaris_config_source_release(solaris_config_source_t *source);
+/* Thread-safe while referenced: the status of an instance that failed on its own, else OK. */
+solaris_status_t solaris_config_source_failure(solaris_config_source_t *source);
 void solaris_config_source_switch_owner(void *context);
 solaris_inbound_admission_t solaris_config_admission_view(solaris_config_admission_t *admission);
+
+/* Runtime events (events.c). Producers run on any thread and only mark state;
+ * delivery happens on the control owner against the active publication. */
+void solaris_config_events_init(solaris_config_manager_t *manager);
+int solaris_config_events_pending(solaris_config_manager_t *manager); /* manager mutex held */
+void solaris_config_binding_failed(solaris_config_manager_t *manager, solaris_config_binding_t *binding,
+                                   solaris_status_t status);
+void solaris_config_slot_failed(void *context, solaris_config_slot_t *slot, solaris_status_t status);
+/* Control owner, right after a commit published bundle: adopts failures of
+ * sockets or sources that died while it was only a candidate. */
+void solaris_config_events_committed(solaris_config_bundle_t *bundle);
+/* Control owner, after a health publication changed this group's selection. */
+void solaris_config_selection_changed(solaris_config_manager_t *manager, uint64_t group_id);
+/* Fills state/last_error of an active binding's listener record. */
+void solaris_config_binding_state(solaris_config_binding_t *binding, solaris_config_listener_info_t *info);
 
 /* Listener binding, overrides and slot dispatch (listeners.c) */
 solaris_status_t solaris_config_parse_overrides(solaris_config_request_t *request,

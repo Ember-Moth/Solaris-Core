@@ -16,7 +16,7 @@ solaris_status_t solaris_engine_probe(solaris_engine_t *engine, const solaris_pr
 {
     if (operation_id)
         *operation_id = 0;
-    if (!engine || !options || !options->url || !options->target_id || !callback || !operation_id ||
+    if (!engine || !options || !options->url || !options->target_id || !operation_id ||
         options->timeout_ms > UINT64_MAX / UINT64_C(1000000) || options->trust_length > 262144 ||
         (options->trust_length && !options->trust_pem))
         return solaris_error_set(error, SOLARIS_EINVAL, 0, "invalid probe inputs");

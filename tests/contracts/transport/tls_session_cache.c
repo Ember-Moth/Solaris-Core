@@ -140,8 +140,10 @@ static void prepared(void *context, solaris_status_t status, solaris_prepared_co
     CHECK(status == SOLARIS_OK && config);
     *(solaris_prepared_config_t **)context = config;
 }
-static void committed(void *context, solaris_status_t status, uint64_t revision, const solaris_error_t *error)
+static void committed(void *context, solaris_status_t status, const solaris_config_commit_result_t *result,
+                      const solaris_error_t *error)
 {
+    uint64_t revision = result ? result->config_revision : 0;
     (void)context;
     if (status != SOLARIS_OK) fprintf(stderr, "commit: %s\n", error->message);
     CHECK(status == SOLARIS_OK && revision);

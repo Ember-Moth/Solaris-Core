@@ -226,6 +226,7 @@ typedef struct tun_module {
     void *source;
     int (*active)(void *context);
     solaris_tun_capture_fn capture;
+    void (*closed)(void *context, solaris_status_t status);
 } tun_module_t;
 
 static int active(void *context)
@@ -250,8 +251,8 @@ static void closed(void *context, const solaris_tun_snapshot_t *snapshot, solari
 {
     tun_module_t *module = context;
     (void)snapshot;
-    (void)status;
     module->instance->state = NULL;
+    if (module->closed) module->closed(module->source, status);
     solaris_memory_free(module);
 }
 
@@ -276,7 +277,8 @@ static solaris_status_t create(const void *config, const solaris_inbound_service
     tun_module_t *module = solaris_memory_allocate(solaris_executor_budget(services->owner), sizeof(*module));
     if (!module) return SOLARIS_ENOMEM;
     *module = (tun_module_t){.instance = instance, .attachment = attachment, .source = services->context,
-                            .active = services->active, .capture = services->capture};
+                            .active = services->active, .capture = services->capture,
+                            .closed = services->closed};
     const tun_config_t *definition = config;
     solaris_tun_options_t options = definition->options;
     options.owner = services->owner;

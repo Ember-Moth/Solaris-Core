@@ -236,8 +236,8 @@ int main(void)
     CHECK(solaris_engine_stop(test.engine, &operation, NULL) == SOLARIS_OK);
     CHECK(solaris_engine_flush(test.engine, 5000, NULL) == SOLARIS_OK);
     CHECK(!test.tun);
-    solaris_engine_snapshot_t snapshot;
-    CHECK(solaris_engine_get_snapshot(test.engine, &snapshot, NULL) == SOLARIS_OK &&
+    solaris_engine_info_t snapshot;
+    CHECK(solaris_engine_get_info(test.engine, &snapshot, NULL) == SOLARIS_OK &&
           !snapshot.io_buffer_bytes);
     CHECK(solaris_engine_destroy(test.engine, NULL) == SOLARIS_OK);
     event(&test, 'Z', NULL, 0);

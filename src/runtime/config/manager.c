@@ -8,6 +8,7 @@ static void bundle_abort(solaris_config_bundle_t *bundle);
 static void owner_action(void *context);
 static void owner_prepare(void *context, solaris_status_t status);
 static void prepare_start_owners(solaris_config_request_t *request);
+static void apply_commit(solaris_config_request_t *request);
 
 static solaris_status_t services_prepare(solaris_service_prepare_t phase, solaris_config_request_t *request,
                                          solaris_config_bundle_t *bundle)
@@ -83,16 +84,16 @@ void solaris_prepared_config_release(solaris_prepared_config_t *prepared)
         solaris_config_manager_schedule(prepared->manager);
     prepared_drop(prepared);
 }
-solaris_status_t solaris_prepared_config_get_snapshot(const solaris_prepared_config_t *prepared,
-                                                      solaris_prepared_config_snapshot_t *out)
+solaris_status_t solaris_prepared_config_get_info(const solaris_prepared_config_t *prepared,
+                                                  solaris_prepared_config_info_t *out)
 {
     if (!prepared || !out)
         return SOLARIS_EINVAL;
     *out = prepared->info;
     out->state = atomic_load_explicit(&prepared->state, memory_order_acquire);
-    out->applied_revision = out->state == SOLARIS_PREPARED_COMMITTED
-                                ? atomic_load_explicit(&prepared->applied_revision, memory_order_acquire)
-                                : 0;
+    out->committed_revision = out->state == SOLARIS_PREPARED_COMMITTED
+                                  ? atomic_load_explicit(&prepared->committed_revision, memory_order_acquire)
+                                  : 0;
     return SOLARIS_OK;
 }
 void solaris_config_bundle_retain(void *context)
@@ -386,10 +387,21 @@ static void bundle_finish_prepare(solaris_config_bundle_t *bundle)
         status = solaris_config_validate_unique_slots(bundle, &request->error);
     if (status == SOLARIS_OK) {
         memcpy(bundle->prepared->listeners, bundle->infos, bundle->binding_count * sizeof(*bundle->infos));
-        status = solaris_runtime_operation_finish(request->operation, prepare_publish, request);
-        if (status == SOLARIS_OK) {
-            request->operation = NULL;
-            request->bundle = NULL;
+        if (request->kind == SOLARIS_OPERATION_CONFIG_APPLY) {
+            /* Not a result: the same operation continues into its commit. */
+            uint64_t unused;
+            status = solaris_runtime_operation_cancelled(request->operation) ? SOLARIS_ECANCELLED
+                                                                             : prepare_publish(request, &unused);
+            if (status == SOLARIS_OK) {
+                apply_commit(request);
+                return;
+            }
+        } else {
+            status = solaris_runtime_operation_finish(request->operation, prepare_publish, request);
+            if (status == SOLARIS_OK) {
+                request->operation = NULL;
+                request->bundle = NULL;
+            }
         }
     }
     if (status != SOLARIS_OK) {
@@ -568,13 +580,13 @@ static solaris_status_t prepared_create(solaris_config_bundle_t *bundle)
     atomic_init(&prepared->references, 1);
     atomic_init(&prepared->external, 0);
     atomic_init(&prepared->state, SOLARIS_PREPARED_COMMITTING);
-    atomic_init(&prepared->applied_revision, 0);
+    atomic_init(&prepared->committed_revision, 0);
     solaris_config_manager_retain(bundle->manager);
     prepared->manager = bundle->manager;
     prepared->bundle = bundle;
-    prepared->info = (solaris_prepared_config_snapshot_t){.base_revision = bundle->base_revision,
-                                                          .runtime_generation = bundle->runtime_generation,
-                                                          .listener_count = bundle->binding_count};
+    prepared->info = (solaris_prepared_config_info_t){.base_revision = bundle->base_revision,
+                                                      .runtime_generation = bundle->runtime_generation,
+                                                      .listener_count = bundle->binding_count};
     bundle->prepared = prepared;
     return SOLARIS_OK;
 }
@@ -618,8 +630,8 @@ static solaris_status_t prepare_start(void *context, solaris_engine_t *engine, s
     solaris_config_request_t *request = context;
     request->operation_id = solaris_runtime_operation_id(operation);
     solaris_config_manager_t *manager = request->manager;
-    solaris_engine_snapshot_t runtime;
-    (void)solaris_engine_get_snapshot(engine, &runtime, NULL);
+    solaris_engine_info_t runtime;
+    (void)solaris_engine_get_info(engine, &runtime, NULL);
     if (manager->lifecycle == MANAGER_DESTROYING ||
         (manager->lifecycle == MANAGER_STOPPING && runtime.generation == manager->generation))
         return SOLARIS_ECLOSED;
@@ -700,7 +712,7 @@ static solaris_status_t commit_publish(void *context, uint64_t *revision)
         bundle->request = NULL;
         if (old)
             old->state = BUNDLE_RETIRING;
-        atomic_store_explicit(&request->prepared->applied_revision, actual, memory_order_release);
+        atomic_store_explicit(&request->prepared->committed_revision, actual, memory_order_release);
         atomic_store_explicit(&request->prepared->state, SOLARIS_PREPARED_COMMITTED, memory_order_release);
         request->prepared->bundle = NULL;
         bundle->prepared = NULL;
@@ -718,6 +730,7 @@ static void commit_complete(solaris_config_request_t *request, solaris_status_t 
     solaris_snapshot_ref_release(&request->base);
     if (status == SOLARIS_OK) {
         services_commit(SOLARIS_SERVICE_ACTIVATE, request);
+        solaris_config_events_committed(request->bundle);
         request->operation = NULL;
         request->bundle = NULL;
         prepared_drop(request->prepared); /* release candidate's internal metadata ref */
@@ -799,12 +812,10 @@ static void commit_switch_done(void *context)
     commit_switch_continue(request);
 }
 
-static solaris_status_t commit_start(void *context, solaris_engine_t *engine, solaris_runtime_operation_t *operation)
+/* Claims request->prepared for this operation, or fails without touching it. */
+static solaris_status_t commit_begin(solaris_config_request_t *request, solaris_runtime_operation_t *operation)
 {
-    solaris_config_request_t *request = context;
-    request->operation_id = solaris_runtime_operation_id(operation);
     solaris_config_manager_t *manager = request->manager;
-    (void)engine;
     solaris_prepared_config_t *prepared = request->prepared;
     if (prepared->manager != manager ||
         atomic_load_explicit(&prepared->state, memory_order_acquire) != SOLARIS_PREPARED_READY || !prepared->bundle ||
@@ -830,6 +841,25 @@ static solaris_status_t commit_start(void *context, solaris_engine_t *engine, so
         commit_complete(request, status);
     }
     return SOLARIS_OK;
+}
+static solaris_status_t commit_start(void *context, solaris_engine_t *engine, solaris_runtime_operation_t *operation)
+{
+    solaris_config_request_t *request = context;
+    (void)engine;
+    request->operation_id = solaris_runtime_operation_id(operation);
+    return commit_begin(request, operation);
+}
+/* The prepare half of an apply succeeded: its candidate becomes the commit
+ * half's reference, exactly as if the host had passed it to commit. */
+static void apply_commit(solaris_config_request_t *request)
+{
+    solaris_runtime_operation_t *operation = request->operation;
+    request->prepared = request->output;
+    request->output = NULL;
+    request->bundle = NULL;
+    solaris_status_t status = commit_begin(request, operation);
+    if (status != SOLARIS_OK)
+        finish_request(request, status); /* dispose releases the unclaimed candidate */
 }
 static void request_cancel(void *context)
 {
@@ -859,13 +889,18 @@ static void request_complete(void *context, solaris_status_t status, uint64_t re
                                    .status = status,
                                    .component = "config"};
     solaris_log_service_emit(request->manager->log, &record);
+    const solaris_error_t *error = status == SOLARIS_OK ? NULL : &request->error;
     if (request->kind == SOLARIS_OPERATION_CONFIG_PREPARE) {
+        /* Without a callback the output stays here and dispose releases it. */
         solaris_prepared_config_t *output = status == SOLARIS_OK ? request->output : NULL;
-        if (output)
+        if (request->prepare_callback) {
             request->output = NULL;
-        request->prepare_callback(request->user, status, output, &request->error);
-    } else if (request->commit_callback)
-        request->commit_callback(request->user, status, revision, &request->error);
+            request->prepare_callback(request->user, status, output, error);
+        }
+    } else if (request->commit_callback) {
+        const solaris_config_commit_result_t result = {.config_revision = revision};
+        request->commit_callback(request->user, status, status == SOLARIS_OK ? &result : NULL, error);
+    }
 }
 static void request_dispose(void *context)
 {
@@ -929,7 +964,8 @@ static int manager_drained(void *context)
     solaris_config_manager_t *manager = context;
     solaris_config_manager_progress(manager);
     uv_mutex_lock(&manager->mutex);
-    int queued = manager->wake_pending || !services_stop(SOLARIS_SERVICE_DRAINED, manager);
+    int queued = manager->wake_pending || solaris_config_events_pending(manager) ||
+                 !services_stop(SOLARIS_SERVICE_DRAINED, manager);
     uv_mutex_unlock(&manager->mutex);
     return !manager->bundles && !manager->preparing && !queued &&
            solaris_config_slots_drained(manager->slots) && solaris_tracker_drained(manager->tracker) &&
@@ -943,6 +979,7 @@ static void manager_destroy(void *context)
     uv_mutex_lock(&manager->mutex);
     manager->engine = NULL;
     manager->wake_pending = 0;
+    manager->event_pending = 0;
     uv_mutex_unlock(&manager->mutex);
     solaris_publication_destroy(manager->publication);
     manager->publication = NULL;
@@ -991,10 +1028,11 @@ solaris_status_t solaris_config_manager_ensure(solaris_engine_t *engine, solaris
     manager->engine = engine;
     manager->budget = solaris_runtime_budget(engine);
     manager->wake = (solaris_control_completion_t){.run = manager_wake, .context = manager};
+    solaris_config_events_init(manager);
     solaris_status_t rc = solaris_publication_create(manager->budget, &manager->publication);
     if (rc == SOLARIS_OK)
         rc = solaris_config_slots_create(manager->budget, solaris_config_slot_accept, solaris_config_slot_packet,
-                                         manager, &manager->slots);
+                                         solaris_config_slot_failed, manager, &manager->slots);
     if (rc == SOLARIS_OK)
         rc = solaris_tracker_create(manager->budget, 4096, 256, &manager->tracker);
     if (rc == SOLARIS_OK)
@@ -1033,14 +1071,16 @@ void solaris_config_prepare_options_init(solaris_config_prepare_options_t *optio
     if (options)
         memset(options, 0, sizeof(*options));
 }
-solaris_status_t solaris_engine_prepare_config(solaris_engine_t *engine, solaris_config_t *image,
-                                               const solaris_config_prepare_options_t *options,
-                                               solaris_config_prepare_callback_t callback, void *context,
-                                               uint64_t *operation_id, solaris_error_t *error)
+/* Shared by prepare and apply; exactly one of the callbacks is used. */
+static solaris_status_t submit_prepare(solaris_engine_t *engine, solaris_config_t *image,
+                                       const solaris_config_prepare_options_t *options, solaris_operation_t kind,
+                                       solaris_config_prepare_callback_t prepare_callback,
+                                       solaris_config_commit_callback_t commit_callback, void *context,
+                                       uint64_t *operation_id, solaris_error_t *error)
 {
     if (operation_id)
         *operation_id = 0;
-    if (!engine || !image || !callback || !operation_id ||
+    if (!engine || !image || !operation_id ||
         (options && ((options->trust_length && !options->trust_pem) || options->trust_length > 262144 ||
                      (options->binding_count && !options->bindings) ||
                      (options->packet_source_count && !options->packet_sources) ||
@@ -1071,8 +1111,9 @@ solaris_status_t solaris_engine_prepare_config(solaris_engine_t *engine, solaris
         return solaris_error_set(error, SOLARIS_ENOMEM, 0, NULL);
     memset(request, 0, sizeof(*request));
     request->manager = manager;
-    request->kind = SOLARIS_OPERATION_CONFIG_PREPARE;
-    request->prepare_callback = callback;
+    request->kind = kind;
+    request->prepare_callback = prepare_callback;
+    request->commit_callback = commit_callback;
     request->user = context;
     request->image = image;
     solaris_config_retain(image);
@@ -1101,7 +1142,7 @@ solaris_status_t solaris_engine_prepare_config(solaris_engine_t *engine, solaris
         }
         memcpy(request->trust, options->trust_pem, request->trust_length);
     }
-    solaris_runtime_request_t operation = {.operation = SOLARIS_OPERATION_CONFIG_PREPARE,
+    solaris_runtime_request_t operation = {.operation = kind,
                                            .requires_running = 1,
                                            .context = request,
                                            .start = prepare_start,
@@ -1114,6 +1155,22 @@ solaris_status_t solaris_engine_prepare_config(solaris_engine_t *engine, solaris
 rejected:
     request_dispose(request);
     return solaris_error_set(error, rc, 0, "configuration prepare was not accepted");
+}
+solaris_status_t solaris_engine_prepare_config(solaris_engine_t *engine, solaris_config_t *image,
+                                               const solaris_config_prepare_options_t *options,
+                                               solaris_config_prepare_callback_t callback, void *context,
+                                               uint64_t *operation_id, solaris_error_t *error)
+{
+    return submit_prepare(engine, image, options, SOLARIS_OPERATION_CONFIG_PREPARE, callback, NULL, context,
+                          operation_id, error);
+}
+solaris_status_t solaris_engine_apply_config(solaris_engine_t *engine, solaris_config_t *image,
+                                             const solaris_config_prepare_options_t *options,
+                                             solaris_config_commit_callback_t callback, void *context,
+                                             uint64_t *operation_id, solaris_error_t *error)
+{
+    return submit_prepare(engine, image, options, SOLARIS_OPERATION_CONFIG_APPLY, NULL, callback, context,
+                          operation_id, error);
 }
 solaris_status_t solaris_engine_commit_config(solaris_engine_t *engine, solaris_prepared_config_t *prepared,
                                               solaris_config_commit_callback_t callback, void *context,
@@ -1131,12 +1188,12 @@ solaris_status_t solaris_engine_commit_config(solaris_engine_t *engine, solaris_
         return solaris_error_set(error, SOLARIS_ENOMEM, 0, NULL);
     memset(request, 0, sizeof(*request));
     request->manager = manager;
-    request->kind = SOLARIS_OPERATION_CONFIG_APPLY;
+    request->kind = SOLARIS_OPERATION_CONFIG_COMMIT;
     request->prepared = prepared;
     solaris_prepared_config_retain(prepared);
     request->commit_callback = callback;
     request->user = context;
-    solaris_runtime_request_t operation = {.operation = SOLARIS_OPERATION_CONFIG_APPLY,
+    solaris_runtime_request_t operation = {.operation = SOLARIS_OPERATION_CONFIG_COMMIT,
                                            .requires_running = 1,
                                            .context = request,
                                            .start = commit_start,
@@ -1147,43 +1204,6 @@ solaris_status_t solaris_engine_commit_config(solaris_engine_t *engine, solaris_
     if (rc != SOLARIS_OK)
         request_dispose(request);
     return rc;
-}
-solaris_status_t solaris_engine_get_config_snapshot(solaris_engine_t *engine, solaris_active_config_snapshot_t *out,
-                                                    solaris_error_t *error)
-{
-    if (!engine || !out)
-        return solaris_error_set(error, SOLARIS_EINVAL, 0, NULL);
-    memset(out, 0, sizeof(*out));
-    solaris_engine_snapshot_t runtime;
-    solaris_status_t rc = solaris_engine_get_snapshot(engine, &runtime, error);
-    if (rc != SOLARIS_OK)
-        return rc;
-    out->runtime_generation = runtime.generation;
-    solaris_config_manager_t *manager = solaris_config_manager_find(engine);
-    if (!manager)
-        return solaris_error_set(error, SOLARIS_OK, 0, NULL);
-    solaris_snapshot_ref_t active;
-    uv_mutex_lock(&manager->policy_mutex);
-    rc = solaris_publication_acquire(manager->publication, &active);
-    if (rc != SOLARIS_OK) {
-        uv_mutex_unlock(&manager->policy_mutex);
-        return solaris_error_set(error, rc, 0, NULL);
-    }
-    out->publication_revision = active.revision;
-    solaris_config_bundle_t *bundle = active.context;
-    if (bundle) {
-        solaris_config_snapshot_t compiled;
-        (void)solaris_config_get_snapshot(solaris_config_module_set_image(bundle->set), &compiled);
-        out->active_revision = active.revision;
-        out->runtime_generation = bundle->runtime_generation;
-        out->mode = bundle->control->mode;
-        out->listener_count = bundle->binding_count;
-        out->node_count = compiled.node_count;
-        out->group_count = compiled.group_count;
-    }
-    uv_mutex_unlock(&manager->policy_mutex);
-    solaris_snapshot_ref_release(&active);
-    return solaris_error_set(error, SOLARIS_OK, 0, NULL);
 }
 solaris_tracker_t *solaris_config_manager_tracker(solaris_config_manager_t *manager)
 {

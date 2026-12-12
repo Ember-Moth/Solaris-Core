@@ -266,7 +266,7 @@ int main(int argc, char **argv)
         if (test->mode == PROXY_WRITE_CANCEL) CHECK(test->writes == 1u);
         if (test->mode == PROXY_DENIED) CHECK(test->received == 0u && test->close_status != SOLARIS_OK);
         for (unsigned int round = 0u; round < test->rounds; ++round) {
-            solaris_connection_snapshot_t snapshot;
+            solaris_connection_record_t snapshot;
             CHECK(solaris_tracker_snapshot(tracker, test->connection_ids[round], &snapshot) == SOLARIS_OK);
             CHECK(snapshot.state == SOLARIS_CONNECTION_CLOSED && snapshot.worker_id == i && snapshot.node_id == 7u &&
                 snapshot.kind == SOLARIS_FLOW_STREAM && snapshot.active_channels == 0u && snapshot.pending_requests == 0u);

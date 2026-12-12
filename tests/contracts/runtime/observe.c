@@ -43,6 +43,7 @@ typedef struct gate {
 } gate_t;
 static void event(void *context, const solaris_event_t *result) {
   fixture_t *f = context;
+  CHECK(result->kind == SOLARIS_EVENT_OPERATION);
   if (result->operation == SOLARIS_OPERATION_START)
     f->control_owner = uv_thread_self();
   if (result->operation != SOLARIS_OPERATION_CLOSE_CONNECTIONS)
@@ -53,14 +54,16 @@ static void event(void *context, const solaris_event_t *result) {
   operation->generic = 1;
   f->typed_operation = NULL;
 }
-static void close_done(void *context, solaris_status_t status, uint64_t matched,
+static void close_done(void *context, solaris_status_t status,
+                       const solaris_connection_close_result_t *result,
                        const solaris_error_t *error) {
   operation_t *operation = context;
   fixture_t *f = operation->fixture;
   uv_thread_t current = uv_thread_self();
   CHECK(uv_thread_equal(&current, &f->control_owner));
   CHECK(!operation->typed && !operation->generic && !f->typed_operation &&
-        error && error->code == status);
+        result && (status == SOLARIS_OK ? !error : error && error->code == status));
+  uint64_t matched = result->matched;
   CHECK(solaris_engine_flush(f->engine, 0, NULL) == SOLARIS_EDEADLOCK);
   operation->status = status;
   operation->matched = matched;
@@ -224,10 +227,10 @@ int main(void) {
   solaris_test_event_wait(&second.closing);
   flow_init(&third, &f, 0);
   CHECK(!third.closes);
-  solaris_connection_list_t *owned;
+  solaris_connection_snapshot_t *owned;
   CHECK(solaris_engine_get_connections(f.engine, 1, &owned, NULL) ==
         SOLARIS_OK);
-  size_t retained = solaris_connection_list_count(owned);
+  size_t retained = solaris_connection_snapshot_count(owned);
   CHECK(retained == 3);
   flow_finish(&second);
   solaris_test_event_wait(&all.entered);
@@ -248,9 +251,9 @@ int main(void) {
   CHECK(last.status == SOLARIS_OK && last.matched == 1);
   operation_destroy(&last);
   CHECK(solaris_engine_destroy(f.engine, NULL) == SOLARIS_OK);
-  CHECK(solaris_connection_list_count(owned) == retained &&
-        solaris_connection_list_get(owned, 0, &info) == SOLARIS_OK);
-  solaris_connection_list_release(owned);
+  CHECK(solaris_connection_snapshot_count(owned) == retained &&
+        solaris_connection_snapshot_get_connection(owned, 0, &info) == SOLARIS_OK);
+  solaris_connection_snapshot_release(owned);
   flow_destroy(&first);
   flow_destroy(&second);
   flow_destroy(&third);

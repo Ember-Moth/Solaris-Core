@@ -54,8 +54,10 @@ set(solaris_dns_runtime "NULL")
 set(solaris_tun_backend_symbols)
 set(solaris_tun_backend_entries "")
 string(APPEND solaris_registry_declarations "#include \"contracts/inbound/tun_stack.h\"\n")
+string(APPEND solaris_registry_declarations "#include \"api/common/build.h\"\n")
 string(APPEND solaris_registry_declarations "#include \"api/observe/probe.h\"\n#include \"runtime/config/service.h\"\n#include \"runtime/config/control.h\"\n#include \"config/image/internal.h\"\n#include \"contracts/dns/module.h\"\n")
 set(solaris_registry_entries "")
+set(solaris_feature_entries "")
 set(solaris_module_defines "#ifndef SOLARIS_BUILTIN_MODULES_H\n#define SOLARIS_BUILTIN_MODULES_H\n")
 foreach(index RANGE 0 ${solaris_module_last})
     string(JSON name GET "${solaris_manifest}" modules ${index} name)
@@ -144,6 +146,10 @@ foreach(index RANGE 0 ${solaris_module_last})
     else()
         string(APPEND solaris_module_defines "#define SOLARIS_HAS_${upper_name} 0\n")
         continue()
+    endif()
+    string(JSON build_option ERROR_VARIABLE no_option GET "${solaris_manifest}" modules ${index} option)
+    if(NOT no_option)
+        string(APPEND solaris_feature_entries "    \"${name}\",\n")
     endif()
     solaris_json_array(sources modules ${index} sources)
     solaris_json_array(dependencies modules ${index} dependencies)
@@ -416,6 +422,32 @@ const solaris_tun_backend_t *solaris_tun_backend_find(uint32_t kind)
     for (size_t i = 0; tun_backends[i]; ++i)
         if (tun_backends[i]->kind == kind)
             return tun_backends[i];
+    return NULL;
+}
+]=])
+file(APPEND "${PROJECT_BINARY_DIR}/generated/solaris_builtin_modules.c"
+    "\nstatic const char *const features[] = {\n${solaris_feature_entries}    NULL\n};\n")
+file(APPEND "${PROJECT_BINARY_DIR}/generated/solaris_builtin_modules.c" [=[
+
+/* Build contents in a fixed kind order; every registry array ends with NULL. */
+const char *solaris_builtin_module_at(size_t index, uint32_t *kind)
+{
+#define SOLARIS_BUILD_KIND(id, array, field)  \
+    for (size_t i = 0; array[i]; ++i, --index) \
+        if (!index) {                          \
+            if (kind)                          \
+                *kind = id;                    \
+            return array[i] field;             \
+        }
+    SOLARIS_BUILD_KIND(SOLARIS_MODULE_FEATURE, features, )
+    SOLARIS_BUILD_KIND(SOLARIS_MODULE_OUTBOUND, modules, ->name)
+    SOLARIS_BUILD_KIND(SOLARIS_MODULE_LISTENER, inbound_modules, ->name)
+    SOLARIS_BUILD_KIND(SOLARIS_MODULE_NETWORK, proxy_networks, ->name)
+    SOLARIS_BUILD_KIND(SOLARIS_MODULE_GROUP, group_modules, ->name)
+    SOLARIS_BUILD_KIND(SOLARIS_MODULE_RULE, rule_modules, ->name)
+    SOLARIS_BUILD_KIND(SOLARIS_MODULE_DNS_TRANSPORT, dns_transports, ->scheme)
+    SOLARIS_BUILD_KIND(SOLARIS_MODULE_PLUGIN, stream_plugins, ->name)
+#undef SOLARIS_BUILD_KIND
     return NULL;
 }
 ]=])

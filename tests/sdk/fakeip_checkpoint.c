@@ -1,4 +1,5 @@
 #include <solaris/config.h>
+#include <solaris/control.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,12 +55,14 @@ static void prepared(void *context, solaris_status_t status, solaris_prepared_co
 {
     fixture_t *f = context;
     CHECK(!f->prepared && (image != NULL) == (status == SOLARIS_OK));
-    f->status = status; f->prepared = image; f->error = *error;
+    f->status = status; f->prepared = image; f->error = error ? *error : (solaris_error_t){0};
 }
-static void committed(void *context, solaris_status_t status, uint64_t revision, const solaris_error_t *error)
+static void committed(void *context, solaris_status_t status, const solaris_config_commit_result_t *result,
+                      const solaris_error_t *error)
 {
+    uint64_t revision = result ? result->config_revision : 0;
     fixture_t *f = context;
-    CHECK(status == SOLARIS_OK && revision && error->code == SOLARIS_OK);
+    CHECK(status == SOLARIS_OK && revision && !error);
     f->revision = revision;
 }
 static void prepare(fixture_t *f, const char *range, uint32_t flags, const solaris_fakeip_checkpoint_input_t *input,
@@ -98,7 +101,10 @@ static void prepare(fixture_t *f, const char *range, uint32_t flags, const solar
     if (publish) {
         CHECK(solaris_engine_commit_config(f->engine, f->prepared, committed, f, &op, NULL) == SOLARIS_OK);
         flush(f);
-        CHECK(solaris_engine_get_bound_listener(f->engine, f->revision, 0, &listener, NULL) == SOLARIS_OK);
+        solaris_control_snapshot_t *active = NULL;
+        CHECK(solaris_engine_get_control_snapshot(f->engine, &active, NULL) == SOLARIS_OK);
+        CHECK(solaris_control_snapshot_get_listener(active, 0, &listener) == SOLARIS_OK);
+        solaris_control_snapshot_release(active);
         f->port = listener.port;
     }
     solaris_prepared_config_release(f->prepared); f->prepared = NULL;
@@ -108,7 +114,7 @@ static void exported(void *context, solaris_status_t status, solaris_fakeip_chec
                      const solaris_error_t *error)
 {
     fixture_t *f = context;
-    CHECK(!f->output && (output != NULL) == (status == SOLARIS_OK) && error->code == status);
+    CHECK(!f->output && (output != NULL) == (status == SOLARIS_OK) && (status == SOLARIS_OK ? !error : error->code == status));
     f->status = status; f->output = output;
 }
 static void export_start(fixture_t *f, uint64_t seal)

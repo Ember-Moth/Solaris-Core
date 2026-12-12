@@ -27,8 +27,7 @@ solaris_status_t solaris_engine_get_control_snapshot(solaris_engine_t *engine, s
     }
     uv_mutex_unlock(&manager->policy_mutex);
     if (rc == SOLARIS_OK)
-        rc = solaris_control_snapshot_copy(solaris_config_module_set_image(bundle->set), control, health,
-                                           bundle->revision, bundle->runtime_generation, out);
+        rc = solaris_control_snapshot_copy(bundle, control, health, out);
     solaris_control_view_release(control);
     solaris_health_snapshot_release(health);
     solaris_snapshot_ref_release(&active);
@@ -193,7 +192,8 @@ static void control_complete(void *context, solaris_status_t status, uint64_t re
                                    .component = "control"};
     solaris_log_service_emit(request->manager->log, &record);
     if (request->callback)
-        request->callback(request->context, status, &request->result, &request->error);
+        request->callback(request->context, status, status == SOLARIS_OK ? &request->result : NULL,
+                          status == SOLARIS_OK ? NULL : &request->error);
 }
 static void control_dispose(void *context)
 {

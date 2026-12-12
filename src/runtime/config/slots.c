@@ -2,6 +2,7 @@
 #include "transport/socket/socket.h"
 #include "transport/socket/tcp.h"
 #include <assert.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <uv.h>
 
@@ -12,6 +13,7 @@ struct solaris_config_slots
     solaris_config_slot_t *head;
     solaris_config_slot_accept_fn accept;
     solaris_config_slot_packet_fn packet;
+    solaris_config_slot_failed_fn failed;
     void *context;
     uint64_t serial;
     size_t count;
@@ -30,6 +32,7 @@ struct solaris_config_slot
     uint64_t id;
     size_t references;
     int closing, bound_ready, abandoned;
+    atomic_int failure; /* Set once by the owner when a socket failed on its own. */
 };
 static int key_valid(const solaris_config_slot_key_t *key)
 {
@@ -86,12 +89,23 @@ static void slot_done(void *context)
     if (parent)
         solaris_scope_release(parent);
 }
+/* A socket closing while its slot is still open failed on its own. */
+static void socket_closed(solaris_config_slot_t *slot, solaris_status_t status)
+{
+    if (status == SOLARIS_OK)
+        status = SOLARIS_EIO;
+    if (!slot->scope.cancelled && status != SOLARIS_ECANCELLED) {
+        atomic_store(&slot->failure, (int)status);
+        if (slot->registry->failed)
+            slot->registry->failed(slot->registry->context, slot, status);
+    }
+    solaris_scope_cancel(&slot->scope);
+}
 static void listener_closed(void *context, solaris_status_t status)
 {
     solaris_config_slot_t *slot = context;
-    (void)status;
     slot->listener = NULL;
-    solaris_scope_cancel(&slot->scope);
+    socket_closed(slot, status);
 }
 static void packet_received(void *context, solaris_datagram_t *datagram, const solaris_address_t *peer,
                             const solaris_buffer_t *packet)
@@ -111,16 +125,15 @@ static void custom_closed(void *context)
 {
     solaris_config_slot_t *slot = context;
     slot->packet_listener.state = NULL;
-    solaris_scope_cancel(&slot->scope);
+    socket_closed(slot, SOLARIS_EIO);
 }
 
 static void datagram_closed(void *context, solaris_datagram_t *datagram, solaris_status_t status)
 {
     solaris_config_slot_t *slot = context;
     (void)datagram;
-    (void)status;
     slot->datagram = NULL;
-    solaris_scope_cancel(&slot->scope);
+    socket_closed(slot, status);
 }
 
 solaris_status_t solaris_config_slot_send(solaris_config_slot_t *slot, const solaris_address_t *peer,
@@ -141,7 +154,8 @@ static solaris_status_t accepted(void *context, const solaris_address_t *peer, c
                                   callbacks, stream_context);
 }
 solaris_status_t solaris_config_slots_create(solaris_budget_t *budget, solaris_config_slot_accept_fn accept,
-                                             solaris_config_slot_packet_fn packet, void *context, solaris_config_slots_t **out)
+                                             solaris_config_slot_packet_fn packet, solaris_config_slot_failed_fn failed,
+                                             void *context, solaris_config_slots_t **out)
 {
     if (!out)
         return SOLARIS_EINVAL;
@@ -160,6 +174,7 @@ solaris_status_t solaris_config_slots_create(solaris_budget_t *budget, solaris_c
     slots->budget = budget;
     slots->accept = accept;
     slots->packet = packet;
+    slots->failed = failed;
     slots->context = context;
     *out = slots;
     return SOLARIS_OK;
@@ -235,6 +250,7 @@ static solaris_status_t acquire_once(solaris_config_slots_t *slots, solaris_exec
     if (!slot)
         return SOLARIS_ENOMEM;
     memset(slot, 0, sizeof(*slot));
+    atomic_init(&slot->failure, SOLARIS_OK);
     slot->registry = slots;
     slot->key = *key;
     solaris_status_t status = solaris_scope_init(&slot->scope, owner, slot_cancel, slot_done, slot);
@@ -346,6 +362,10 @@ void solaris_config_slot_release(solaris_config_slot_t *slot, solaris_scope_t *p
 uint64_t solaris_config_slot_id(const solaris_config_slot_t *slot)
 {
     return slot ? slot->id : 0;
+}
+solaris_status_t solaris_config_slot_failure(solaris_config_slot_t *slot)
+{
+    return slot ? (solaris_status_t)atomic_load(&slot->failure) : SOLARIS_OK;
 }
 int solaris_config_slots_drained(solaris_config_slots_t *slots)
 {

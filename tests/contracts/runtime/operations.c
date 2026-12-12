@@ -69,6 +69,7 @@ static void event(void *context, const solaris_event_t *result)
 {
     fixture_t *f = context;
     owner(f);
+    CHECK(result->kind == SOLARIS_EVENT_OPERATION);
     job_t *j = f->typed_job;
     if (result->operation > SOLARIS_OPERATION_STOP) {
         CHECK(j && atomic_load(&j->typed) == 1 && atomic_load(&j->disposals) == 0);
@@ -221,10 +222,10 @@ static void running(fixture_t *f)
     CHECK(solaris_engine_start(f->engine, &id, NULL) == SOLARIS_OK);
     CHECK(solaris_engine_flush(f->engine, 5000, NULL) == SOLARIS_OK);
 }
-static solaris_engine_snapshot_t snapshot(fixture_t *f)
+static solaris_engine_info_t snapshot(fixture_t *f)
 {
-    solaris_engine_snapshot_t s;
-    CHECK(solaris_engine_get_snapshot(f->engine, &s, NULL) == SOLARIS_OK);
+    solaris_engine_info_t s;
+    CHECK(solaris_engine_get_info(f->engine, &s, NULL) == SOLARIS_OK);
     return s;
 }
 static void wait_completed(fixture_t *f, uint64_t count)

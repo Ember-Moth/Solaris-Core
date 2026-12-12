@@ -121,7 +121,7 @@ int main(int argc, char **argv)
     }
     solaris_tracker_totals_t users, probes; CHECK(solaris_tracker_totals(tracker, SOLARIS_FLOW_USER, &users) == SOLARIS_OK && users.created == 0u);
     CHECK(solaris_tracker_totals(tracker, SOLARIS_FLOW_PROBE, &probes) == SOLARIS_OK && probes.created == 6u && probes.closed == 6u && probes.active == 0u);
-    solaris_connection_snapshot_t entries[16]; size_t needed;
+    solaris_connection_record_t entries[16]; size_t needed;
     CHECK(solaris_tracker_list(tracker, 1, entries, 16u, &needed) == SOLARIS_OK && needed == 6u);
     unsigned int first = 0u, second = 0u;
     for (size_t i = 0u; i < needed; ++i) {

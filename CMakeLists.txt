@@ -719,6 +719,15 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
                 "${PROJECT_SOURCE_DIR}/tests/support/inbound/tun/sdk_fd.py" "$<TARGET_FILE:solaris_tun_sdk_tests>")
             set_tests_properties(tun_sdk_fd_contract PROPERTIES TIMEOUT 30 LABELS "m3;M3-C01;M3-T03")
         endif()
+        if(UNIX AND "tun_lwip" IN_LIST solaris_enabled_modules)
+            # One-call apply, runtime LISTENER events, listener state, build contents and log text.
+            find_package(Threads REQUIRED)
+            add_executable(solaris_runtime_events_sdk_tests tests/sdk/runtime_events.c)
+            solaris_configure_target(solaris_runtime_events_sdk_tests)
+            target_link_libraries(solaris_runtime_events_sdk_tests PRIVATE Solaris::core Threads::Threads)
+            add_test(NAME runtime_events_sdk_contract COMMAND solaris_runtime_events_sdk_tests)
+            set_tests_properties(runtime_events_sdk_contract PROPERTIES TIMEOUT 30)
+        endif()
         if("tun_lwip" IN_LIST solaris_enabled_modules AND "tun_system" IN_LIST solaris_enabled_modules)
             add_test(NAME tun_linux_real_contract COMMAND "${Python3_EXECUTABLE}"
                 "${PROJECT_SOURCE_DIR}/tests/support/inbound/tun/linux_real.py" "$<TARGET_FILE:solaris_tun_sdk_tests>"

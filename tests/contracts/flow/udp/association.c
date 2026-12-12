@@ -150,8 +150,8 @@ static void fixture_stop(fixture_t *fixture)
     CHECK(solaris_engine_stop(fixture->engine, &operation, NULL) == SOLARIS_OK);
     CHECK(solaris_engine_flush(fixture->engine, 5000u, NULL) == SOLARIS_OK);
     CHECK(solaris_udp_dispatcher_destroy(fixture->dispatcher) == SOLARIS_OK);
-    solaris_engine_snapshot_t snapshot;
-    CHECK(solaris_engine_get_snapshot(fixture->engine, &snapshot, NULL) == SOLARIS_OK && snapshot.io_buffer_bytes == 0u);
+    solaris_engine_info_t snapshot;
+    CHECK(solaris_engine_get_info(fixture->engine, &snapshot, NULL) == SOLARIS_OK && snapshot.io_buffer_bytes == 0u);
     CHECK(solaris_engine_destroy(fixture->engine, NULL) == SOLARIS_OK);
     for (size_t i = 0; i < 3u; ++i) {
         CHECK(atomic_load(&fixture->slots[i].references) == 1u);

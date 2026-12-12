@@ -292,8 +292,8 @@ int main(int argc, char **argv) {
            SOLARIS_HAS_SHADOWSOCKS ? "true" : "false", SOLARIS_HAS_VLESS ? "true" : "false",
            SOLARIS_HAS_ANYTLS ? "true" : "false");
     if (status == SOLARIS_OK) {
-        solaris_config_snapshot_t snapshot;
-        CHECK(solaris_config_get_snapshot(config, &snapshot) == SOLARIS_OK);
+        solaris_config_info_t snapshot;
+        CHECK(solaris_config_get_info(config, &snapshot) == SOLARIS_OK);
         nodes = solaris_config_nodes(config, &node_count);
         groups = solaris_config_groups(config, &group_count);
         fputs(",\"mode\":", stdout);

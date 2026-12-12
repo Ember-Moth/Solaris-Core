@@ -148,8 +148,8 @@ static void dns_trimmed(void)
 }
 static void policy_lifetime(void)
 {
-    solaris_platform_capabilities_t capabilities; memset(&capabilities, 0xa5, sizeof(capabilities));
-    CHECK(solaris_platform_get_capabilities(&capabilities) == SOLARIS_OK);
+    solaris_platform_info_t capabilities; memset(&capabilities, 0xa5, sizeof(capabilities));
+    CHECK(solaris_platform_get_info(&capabilities) == SOLARIS_OK);
     CHECK(capabilities.dns_server_limit == (SOLARIS_HAS_DNS_SERVICE ? 16u : 0u) &&
           capabilities.system_host_limit == (SOLARIS_HAS_DNS_SERVICE ? 4096u : 0u) &&
           capabilities.addresses_per_host_limit == (SOLARIS_HAS_DNS_SERVICE ? 16u : 0u) &&
@@ -232,7 +232,7 @@ int main(void)
     CHECK(solaris_network_snapshot_get_host(NULL, 0u, &host) == SOLARIS_EINVAL);
     CHECK(solaris_network_snapshot_get_host_address(NULL, 0u, 0u, &endpoint) == SOLARIS_EINVAL);
     CHECK(solaris_network_snapshot_get_info(NULL, NULL) == SOLARIS_EINVAL);
-    CHECK(solaris_platform_get_capabilities(NULL) == SOLARIS_EINVAL);
+    CHECK(solaris_platform_get_info(NULL) == SOLARIS_EINVAL);
     CHECK(solaris_platform_find_utun(NULL) == SOLARIS_EINVAL);
 #ifndef __APPLE__
     solaris_utun_info_t utun;

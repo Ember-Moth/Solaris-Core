@@ -422,7 +422,7 @@ static void check_ruleset(eval_t *e)
         CHECK(solaris_config_compile_bytes(conf_buf, strlen(conf_buf), &co, &img, &diag, NULL) == SOLARIS_OK && img);
         solaris_diagnostics_release(diag);
         uint64_t fp1 = 0;
-        { solaris_config_snapshot_t s; CHECK(solaris_config_get_snapshot(img, &s) == SOLARIS_OK); fp1 = s.fingerprint; }
+        { solaris_config_info_t s; CHECK(solaris_config_get_info(img, &s) == SOLARIS_OK); fp1 = s.fingerprint; }
         /* Poison caller buffers after compile: image must remain independent and valid! */
         memset(res_buf, 'X', sizeof(res_buf) - 1);
         const solaris_route_table_t *rt = solaris_config_route_table(img);
@@ -434,7 +434,7 @@ static void check_ruleset(eval_t *e)
         solaris_config_resource_t cr2 = {.name = "combo", .data = res_v2, .length = strlen(res_v2)};
         co.resources = &cr2;
         CHECK(solaris_config_compile_bytes(conf_buf, strlen(conf_buf), &co, &img, &diag, NULL) == SOLARIS_OK && img);
-        { solaris_config_snapshot_t s; CHECK(solaris_config_get_snapshot(img, &s) == SOLARIS_OK); CHECK(s.fingerprint != fp1); }
+        { solaris_config_info_t s; CHECK(solaris_config_get_info(img, &s) == SOLARIS_OK); CHECK(s.fingerprint != fp1); }
         solaris_diagnostics_release(diag); solaris_config_release(img);
 
         /* Exhaustive allocation failure injection across RULE-SET compile. */

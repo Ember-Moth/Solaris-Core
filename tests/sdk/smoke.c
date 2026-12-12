@@ -10,16 +10,19 @@ static void event_cb(void *context, const solaris_event_t *event)
 {
     (void)context;
     completed++;
-    if (event->operation_id != completed || event->status != SOLARIS_OK) {
+    if (event->kind != SOLARIS_EVENT_OPERATION || event->operation_id != completed || event->status != SOLARIS_OK) {
         invalid_event = 1;
     }
 }
 
 #if !SOLARIS_HAS_PROBE || !SOLARIS_HAS_TLS
-static void unexpected_probe(void *context, const solaris_probe_result_t *result)
+static void unexpected_probe(void *context, solaris_status_t status, const solaris_probe_result_t *result,
+                             const solaris_error_t *error)
 {
     (void)context;
+    (void)status;
     (void)result;
+    (void)error;
     invalid_event = 1;
 }
 #endif
@@ -61,7 +64,7 @@ int main(void)
     solaris_error_t error;
     memset(&error, 0, sizeof(error));
     solaris_host_t host = {.on_event = event_cb};
-    solaris_engine_snapshot_t snapshot;
+    solaris_engine_info_t snapshot;
     uint64_t id = 0;
     step("version");
     check(strlen(solaris_version_string()) != 0u, NULL);
@@ -69,7 +72,7 @@ int main(void)
     check(solaris_engine_create(NULL, &host, &engine, &error) == SOLARIS_OK, &error);
     if (failed) return 1;
     step("snapshot idle");
-    check(solaris_engine_get_snapshot(engine, &snapshot, &error) == SOLARIS_OK &&
+    check(solaris_engine_get_info(engine, &snapshot, &error) == SOLARIS_OK &&
           snapshot.state == SOLARIS_ENGINE_IDLE && snapshot.io_workers == 1u, &error);
     if (!failed) {
         step("start");
@@ -81,7 +84,7 @@ int main(void)
     }
     if (!failed) {
         step("snapshot running");
-        check(solaris_engine_get_snapshot(engine, &snapshot, &error) == SOLARIS_OK &&
+        check(solaris_engine_get_info(engine, &snapshot, &error) == SOLARIS_OK &&
               snapshot.state == SOLARIS_ENGINE_RUNNING, &error);
     }
     if (!failed) {
@@ -94,7 +97,7 @@ int main(void)
     }
     if (!failed) {
         step("snapshot stopped");
-        check(solaris_engine_get_snapshot(engine, &snapshot, &error) == SOLARIS_OK &&
+        check(solaris_engine_get_info(engine, &snapshot, &error) == SOLARIS_OK &&
               snapshot.state == SOLARIS_ENGINE_STOPPED && snapshot.pending_operations == 0u &&
               completed == 2u && !invalid_event, &error);
     }

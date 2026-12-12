@@ -130,8 +130,8 @@ static void test_workers_and_shutdown_scope(void)
     CHECK(solaris_engine_flush(test.engine, 5000u, NULL) == SOLARIS_OK);
     CHECK(solaris_executor_generation(test.first) == 2u);
     CHECK(solaris_runtime_executor(test.engine, 42u) == test.first);
-    solaris_engine_snapshot_t snapshot;
-    CHECK(solaris_engine_get_snapshot(test.engine, &snapshot, NULL) == SOLARIS_OK);
+    solaris_engine_info_t snapshot;
+    CHECK(solaris_engine_get_info(test.engine, &snapshot, NULL) == SOLARIS_OK);
     CHECK(snapshot.io_workers == 2u && snapshot.generation == 2u && snapshot.io_buffer_bytes == 0u);
     CHECK(solaris_engine_destroy(test.engine, NULL) == SOLARIS_OK);
     solaris_test_event_destroy(&test.entered); solaris_test_event_destroy(&test.release);

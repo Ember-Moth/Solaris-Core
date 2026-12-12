@@ -27,7 +27,20 @@ typedef struct fixture {
     solaris_status_t status;
     solaris_health_check_result_t check;
     solaris_test_event_t done;
+    /* SELECTION runtime events; the last one is published before the count. */
+    solaris_event_t selection;
+    atomic_uint selections;
 } fixture_t;
+static void on_event(void *context, const solaris_event_t *event)
+{
+    fixture_t *f = context;
+    CHECK(event->kind != SOLARIS_EVENT_LISTENER);
+    if (event->kind != SOLARIS_EVENT_SELECTION)
+        return;
+    CHECK(!event->operation_id && !event->listener_id && event->status == SOLARIS_OK);
+    f->selection = *event;
+    atomic_fetch_add(&f->selections, 1);
+}
 static uint64_t now_ns(void *context) { return atomic_load(&((fixture_t *)context)->clock); }
 static void finish_fake(solaris_http_probe_t *probe, solaris_status_t status, uint64_t duration)
 {
@@ -77,18 +90,22 @@ static void prepared(void *context, solaris_status_t status, solaris_prepared_co
     CHECK(status == SOLARIS_OK && config);
     f->prepared = config;
 }
-static void committed(void *context, solaris_status_t status, uint64_t revision, const solaris_error_t *error)
+static void committed(void *context, solaris_status_t status, const solaris_config_commit_result_t *result,
+                      const solaris_error_t *error)
 {
+    uint64_t revision = result ? result->config_revision : 0;
     (void)error;
     fixture_t *f = context;
     CHECK(status == SOLARIS_OK && revision);
     f->revision = revision;
 }
-static void checked(void *context, solaris_status_t status, const solaris_health_check_result_t *result)
+static void checked(void *context, solaris_status_t status, const solaris_health_check_result_t *result,
+                    const solaris_error_t *error)
 {
     fixture_t *f = context;
     f->status = status;
     CHECK((result != NULL) == (status == SOLARIS_OK));
+    CHECK(status == SOLARIS_OK ? !error : error && error->code == status);
     if (result)
         f->check = *result;
     solaris_test_event_signal(&f->done);
@@ -216,6 +233,7 @@ static void start_fixture(fixture_t *f, size_t leaf_count)
     for (size_t i = 0; i < f->leaf_count; ++i)
         atomic_init(&f->starts[i], 0);
     atomic_init(&f->cancels, 0);
+    atomic_init(&f->selections, 0);
     atomic_init(&f->clock, UINT64_C(1000000));
     solaris_runtime_services_t services;
     solaris_runtime_services_init(&services);
@@ -224,7 +242,7 @@ static void start_fixture(fixture_t *f, size_t leaf_count)
     solaris_engine_options_t options;
     solaris_engine_options_init(&options);
     options.io_workers = 2;
-    solaris_host_t host = {.network = make_network(7, 42)};
+    solaris_host_t host = {.context = f, .on_event = on_event, .network = make_network(7, 42)};
     CHECK(solaris_runtime_create(&options, &host, &services, &f->engine, NULL) == SOLARIS_OK);
     solaris_network_snapshot_release(host.network);
     solaris_config_manager_t *manager;
@@ -336,9 +354,15 @@ int main(void)
     solaris_test_event_wait(&f.done);
     CHECK(f.status == SOLARIS_ENOTSUP);
 
+    CHECK(!atomic_load(&f.selections));
     respond(&f, 0, SOLARIS_EIO, 0);
     uint64_t failed_revision = wait_state(&f, "Auto", 0, SOLARIS_HEALTH_FAIL);
     CHECK(failed_revision == initial_revision + 1);
+    /* Auto, Backup and Rotate changed in one publication: one coalesced
+     * SELECTION event without a single group ID. */
+    wait_count(&f.selections, 1);
+    CHECK(f.selection.config_revision == f.revision && f.selection.selection_revision == failed_revision &&
+          f.selection.group_id == 0 && f.selection.state == SOLARIS_ENGINE_RUNNING);
     respond(&f, 1, SOLARIS_OK, UINT64_C(40000000));
     CHECK(wait_state(&f, "Rotate", 1, SOLARIS_HEALTH_PASS) == failed_revision);
     solaris_group_member_info_t nested[2];
@@ -373,6 +397,9 @@ int main(void)
     CHECK(solaris_engine_select(f.engine, f.revision, manual, f.leaves[1], controlled, &f, &operation, NULL) == SOLARIS_OK);
     solaris_test_event_wait(&f.done);
     CHECK(f.status == SOLARIS_OK);
+    flush(&f);
+    /* Latency-only updates and the host's own select raise no SELECTION event. */
+    CHECK(atomic_load(&f.selections) == 1);
     uint64_t manual_revision;
     solaris_group_info_t backup = group(&f, "Backup", NULL, &manual_revision);
     CHECK(backup.selected_id == manual && backup.reason_revision == manual_revision && manual_revision == failed_revision + 1);

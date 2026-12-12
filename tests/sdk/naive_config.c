@@ -21,8 +21,8 @@ static void check(const char *text, solaris_status_t expected, const char *path,
         CHECK(diag.status == expected && diag.line == 5u && diag.column > 0u && strcmp(diag.path, path) == 0);
         CHECK(strstr(diag.message, "naive-loopback") == NULL);
     } else {
-        solaris_config_snapshot_t snapshot = {0};
-        CHECK(solaris_config_get_snapshot(image, &snapshot) == SOLARIS_OK);
+        solaris_config_info_t snapshot = {0};
+        CHECK(solaris_config_get_info(image, &snapshot) == SOLARIS_OK);
         int found = 0;
         for (size_t i = 0; i < snapshot.node_count; ++i) {
             solaris_config_node_info_t node = {0};

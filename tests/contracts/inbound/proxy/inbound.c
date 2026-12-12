@@ -286,8 +286,8 @@ int main(int argc, char **argv)
     atomic_store(&f.fail_after, -1);
     CHECK(solaris_engine_stop(f.engine, &op, NULL) == SOLARIS_OK);
     CHECK(solaris_engine_flush(f.engine, 5000, NULL) == SOLARIS_OK && !f.inbound && !f.spare);
-    solaris_engine_snapshot_t snapshot;
-    CHECK(solaris_engine_get_snapshot(f.engine, &snapshot, NULL) == SOLARIS_OK && !snapshot.io_buffer_bytes);
+    solaris_engine_info_t snapshot;
+    CHECK(solaris_engine_get_info(f.engine, &snapshot, NULL) == SOLARIS_OK && !snapshot.io_buffer_bytes);
     CHECK(solaris_engine_destroy(f.engine, NULL) == SOLARIS_OK);
     event(&f, 'Z', NULL, 0);
     solaris_test_event_destroy(&f.ready);

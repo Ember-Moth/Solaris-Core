@@ -33,8 +33,10 @@ static void prepared(void *context, solaris_status_t status, solaris_prepared_co
     c->prepared = result;
     atomic_store_explicit(&c->done, 1, memory_order_release);
 }
-static void committed(void *context, solaris_status_t status, uint64_t revision, const solaris_error_t *error)
+static void committed(void *context, solaris_status_t status, const solaris_config_commit_result_t *result,
+                      const solaris_error_t *error)
 {
+    uint64_t revision = result ? result->config_revision : 0;
     completion_t *c = context;
     (void)error;
     c->status = status;
@@ -51,29 +53,33 @@ typedef struct control_completion
 typedef struct probe_completion
 {
     solaris_probe_result_t result;
+    solaris_status_t status;
     atomic_int done;
 } probe_completion_t;
 static void controlled(void *context, solaris_status_t status, const solaris_control_result_t *result,
                        const solaris_error_t *error)
 {
     control_completion_t *c = context;
-    (void)error;
+    CHECK((status == SOLARIS_OK) == (result != NULL) && (status == SOLARIS_OK) == (error == NULL));
     c->status = status;
-    c->result = *result;
+    c->result = result ? *result : (solaris_control_result_t){0};
     atomic_store_explicit(&c->done, 1, memory_order_release);
 }
-static void connections_closed(void *context, solaris_status_t status, uint64_t matched,
-                               const solaris_error_t *error)
+static void connections_closed(void *context, solaris_status_t status,
+                               const solaris_connection_close_result_t *result, const solaris_error_t *error)
 {
     control_completion_t *c = context;
-    (void)error;
+    CHECK(result && (status == SOLARIS_OK) == (error == NULL));
     c->status = status;
-    c->matched = matched;
+    c->matched = result->matched;
     atomic_store_explicit(&c->done, 1, memory_order_release);
 }
-static void probed(void *context, const solaris_probe_result_t *result)
+static void probed(void *context, solaris_status_t status, const solaris_probe_result_t *result,
+                   const solaris_error_t *error)
 {
     probe_completion_t *c = context;
+    CHECK(result && (status == SOLARIS_OK) == (error == NULL));
+    c->status = status;
     c->result = *result;
     atomic_store_explicit(&c->done, 1, memory_order_release);
 }
@@ -170,7 +176,7 @@ int main(void)
     probe_completion_t probe = {0};
     atomic_init(&probe.done, 0);
     solaris_control_snapshot_t *held_control = NULL;
-    solaris_connection_list_t *held_connections = NULL;
+    solaris_connection_snapshot_t *held_connections = NULL;
     solaris_log_snapshot_t *held_logs = NULL;
     CHECK(solaris_engine_start(engine, &id, NULL) == SOLARIS_OK);
     CHECK(solaris_engine_flush(engine, 10000, NULL) == SOLARIS_OK);
@@ -218,8 +224,8 @@ int main(void)
             atomic_init(&completion.done, 0);
             if (status == SOLARIS_OK)
             {
-                solaris_config_snapshot_t snapshot;
-                CHECK(solaris_config_get_snapshot(image, &snapshot) == SOLARIS_OK);
+                solaris_config_info_t snapshot;
+                CHECK(solaris_config_get_info(image, &snapshot) == SOLARIS_OK);
                 solaris_config_bind_override_t *bindings =
                     calloc(snapshot.listener_count + 1, sizeof(*bindings));
                 CHECK(bindings);
@@ -270,10 +276,10 @@ int main(void)
                 quote(first_diag.path);
             }
             printf(",\"listeners\":[");
-            solaris_prepared_config_snapshot_t snapshot = {0};
+            solaris_prepared_config_info_t snapshot = {0};
             if (handles[slot])
             {
-                CHECK(solaris_prepared_config_get_snapshot(handles[slot], &snapshot) == SOLARIS_OK);
+                CHECK(solaris_prepared_config_get_info(handles[slot], &snapshot) == SOLARIS_OK);
                 for (size_t i = 0; i < snapshot.listener_count; ++i)
                 {
                     solaris_config_listener_info_t info;
@@ -312,22 +318,27 @@ int main(void)
         }
         else if (header[0] == 'Q')
         {
-            solaris_active_config_snapshot_t snapshot;
-            status = solaris_engine_get_config_snapshot(engine, &snapshot, NULL);
-            printf("{\"status\":%d,\"revision\":%llu,\"publication\":%llu,"
-                   "\"listeners\":[",
-                   status, (unsigned long long)snapshot.active_revision,
-                   (unsigned long long)snapshot.publication_revision);
+            /* No active configuration reads as revision zero with no listeners. */
+            solaris_control_snapshot_t *active = NULL;
+            solaris_control_info_t snapshot = {0};
+            status = solaris_engine_get_control_snapshot(engine, &active, NULL);
+            if (status == SOLARIS_ECLOSED)
+                status = SOLARIS_OK;
+            else if (status == SOLARIS_OK)
+                CHECK(solaris_control_snapshot_get_info(active, &snapshot) == SOLARIS_OK);
+            printf("{\"status\":%d,\"revision\":%llu,\"listeners\":[", status,
+                   (unsigned long long)snapshot.config_revision);
             for (size_t i = 0; status == SOLARIS_OK && i < snapshot.listener_count; ++i)
             {
                 solaris_config_listener_info_t info;
-                CHECK(solaris_engine_get_bound_listener(engine, snapshot.active_revision, i, &info, NULL) ==
-                      SOLARIS_OK);
+                CHECK(solaris_control_snapshot_get_listener(active, i, &info) == SOLARIS_OK);
+                CHECK(info.state == SOLARIS_LISTENER_ACTIVE && info.last_error == SOLARIS_OK);
                 if (i)
                     putchar(',');
                 listener(&info);
             }
             printf("]}\n");
+            solaris_control_snapshot_release(active);
         }
         else if (header[0] == 'M' || header[0] == 'X')
         {
@@ -421,15 +432,15 @@ int main(void)
         }
         else if (header[0] == 'L')
         {
-            solaris_connection_list_release(held_connections);
+            solaris_connection_snapshot_release(held_connections);
             held_connections = NULL;
             status = solaris_engine_get_connections(engine, length && payload[0], &held_connections, NULL);
             printf("{\"status\":%d,\"connections\":[", status);
-            size_t count = solaris_connection_list_count(held_connections);
+            size_t count = solaris_connection_snapshot_count(held_connections);
             for (size_t i = 0; i < count; ++i)
             {
                 solaris_connection_info_t info;
-                CHECK(solaris_connection_list_get(held_connections, i, &info) == SOLARIS_OK);
+                CHECK(solaris_connection_snapshot_get_connection(held_connections, i, &info) == SOLARIS_OK);
                 if (i)
                     putchar(',');
                 connection(&info);
@@ -529,7 +540,7 @@ int main(void)
             printf("{\"status\":%d,\"http\":%u,\"revision\":%llu,\"selection\":%llu,\"node\":%llu,"
                    "\"connection\":%llu,"
                    "\"duration\":%llu,\"read\":%llu,\"written\":%llu}\n",
-                   p->status, p->http_status, (unsigned long long)p->config_revision,
+                   probe.status, p->http_status, (unsigned long long)p->config_revision,
                    (unsigned long long)p->selection_revision, (unsigned long long)p->node_id,
                    (unsigned long long)p->connection_id, (unsigned long long)p->duration_ns,
                    (unsigned long long)p->bytes_read, (unsigned long long)p->bytes_written);
@@ -638,10 +649,10 @@ int main(void)
                 solaris_control_info_t info;
                 CHECK(solaris_control_snapshot_get_info(held_control, &info) == SOLARIS_OK);
             }
-            if (held_connections && solaris_connection_list_count(held_connections))
+            if (held_connections && solaris_connection_snapshot_count(held_connections))
             {
                 solaris_connection_info_t info;
-                CHECK(solaris_connection_list_get(held_connections, 0, &info) == SOLARIS_OK);
+                CHECK(solaris_connection_snapshot_get_connection(held_connections, 0, &info) == SOLARIS_OK);
             }
             if (held_logs)
             {
@@ -651,8 +662,8 @@ int main(void)
             for (unsigned i = 0; i < 16; ++i)
                 if (handles[i])
                 {
-                    solaris_prepared_config_snapshot_t snapshot;
-                    CHECK(solaris_prepared_config_get_snapshot(handles[i], &snapshot) == SOLARIS_OK);
+                    solaris_prepared_config_info_t snapshot;
+                    CHECK(solaris_prepared_config_get_info(handles[i], &snapshot) == SOLARIS_OK);
                     CHECK(snapshot.state == SOLARIS_PREPARED_COMMITTED ||
                           snapshot.state == SOLARIS_PREPARED_CLOSED);
                     solaris_prepared_config_release(handles[i]);
@@ -673,7 +684,7 @@ int main(void)
     for (unsigned i = 0; i < 16; ++i)
         solaris_prepared_config_release(handles[i]);
     solaris_control_snapshot_release(held_control);
-    solaris_connection_list_release(held_connections);
+    solaris_connection_snapshot_release(held_connections);
     solaris_log_snapshot_release(held_logs);
     for (size_t i = 0; i < host_res_count; ++i)
     {

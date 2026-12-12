@@ -1,4 +1,5 @@
 #include <solaris/config.h>
+#include <solaris/control.h>
 #include <solaris/observe.h>
 #include <limits.h>
 #include <stdio.h>
@@ -46,16 +47,29 @@ static void event(uint8_t kind, const void *payload, size_t length)
     CHECK(fflush(stdout) == 0);
 }
 
+/* The active record of the only listener; ECLOSED when nothing is active. */
+static solaris_status_t active_listener(solaris_engine_t *engine, uint64_t *revision,
+                                        solaris_config_listener_info_t *out)
+{
+    solaris_control_snapshot_t *snapshot = NULL;
+    solaris_control_info_t info;
+    solaris_status_t rc = solaris_engine_get_control_snapshot(engine, &snapshot, NULL);
+    if (rc == SOLARIS_OK) rc = solaris_control_snapshot_get_info(snapshot, &info);
+    if (rc == SOLARIS_OK && revision) *revision = info.config_revision;
+    if (rc == SOLARIS_OK && out) rc = solaris_control_snapshot_get_listener(snapshot, 0, out);
+    solaris_control_snapshot_release(snapshot);
+    return rc;
+}
+
 static solaris_status_t emit(void *context, const uint8_t *packet, size_t length)
 {
     fixture_t *f = context;
     if (!f->checked_reentry) {
         /* The host can call input from the owner, but not recursively while
          * output is being emitted. The first packet precedes any reload. */
-        solaris_active_config_snapshot_t active;
         solaris_config_listener_info_t listener;
-        CHECK(solaris_engine_get_config_snapshot(f->engine, &active, NULL) == SOLARIS_OK);
-        CHECK(solaris_engine_get_bound_listener(f->engine, active.active_revision, 0, &listener, NULL) == SOLARIS_OK);
+        CHECK(active_listener(f->engine, NULL, &listener) == SOLARIS_OK);
+        CHECK(listener.state == SOLARIS_LISTENER_ACTIVE);
         solaris_packet_view_t views[2] = {{packet, length}, {packet, length}};
         size_t accepted = 2;
         CHECK(solaris_engine_input_packets(f->engine, listener.id, listener.source_generation, views, 2, &accepted) ==
@@ -74,7 +88,7 @@ static void prepared(void *context, solaris_status_t status, solaris_prepared_co
     fixture_t *f = context;
     f->prepared = out;
     f->status = status;
-    f->error = *error;
+    f->error = error ? *error : (solaris_error_t){0};
     /* An API that can wait on an I/O worker cannot run on a control callback. */
     uint8_t byte = 0;
     solaris_packet_view_t view = {&byte, 1};
@@ -85,14 +99,14 @@ static void prepared(void *context, solaris_status_t status, solaris_prepared_co
 
 static void query_routes(fixture_t *f)
 {
-    solaris_connection_list_t *list = NULL;
+    solaris_connection_snapshot_t *list = NULL;
     CHECK(solaris_engine_get_connections(f->engine, 0, &list, NULL) == SOLARIS_OK);
     unsigned streams = 0, associations = 0;
     unsigned remote_streams = 0, remote_associations = 0;
-    size_t count = solaris_connection_list_count(list);
+    size_t count = solaris_connection_snapshot_count(list);
     for (size_t i = 0; i < count; ++i) {
         solaris_connection_info_t info;
-        CHECK(solaris_connection_list_get(list, i, &info) == SOLARIS_OK);
+        CHECK(solaris_connection_snapshot_get_connection(list, i, &info) == SOLARIS_OK);
         if (info.inbound_id != f->id || strcmp(info.logical_target.host, "echo.test") != 0) continue;
         CHECK(info.rule_index == 0 && info.config_revision == 1);
         if (info.kind == SOLARIS_FLOW_STREAM) {
@@ -103,7 +117,7 @@ static void query_routes(fixture_t *f)
             if (info.worker_id != f->stack_worker) ++remote_associations;
         }
     }
-    solaris_connection_list_release(list);
+    solaris_connection_snapshot_release(list);
     uint8_t counts[16];
     put32(counts, streams); put32(counts + 4, associations);
     put32(counts + 8, remote_streams); put32(counts + 12, remote_associations);
@@ -112,13 +126,13 @@ static void query_routes(fixture_t *f)
 
 static void query_metadata(fixture_t *f, uint32_t port)
 {
-    solaris_connection_list_t *list = NULL;
+    solaris_connection_snapshot_t *list = NULL;
     CHECK(solaris_engine_get_connections(f->engine, 0, &list, NULL) == SOLARIS_OK);
     uint8_t wire[8 + 4 * 256] = {0};
     int found = 0;
-    for (size_t i = 0; i < solaris_connection_list_count(list); ++i) {
+    for (size_t i = 0; i < solaris_connection_snapshot_count(list); ++i) {
         solaris_connection_info_t info;
-        CHECK(solaris_connection_list_get(list, i, &info) == SOLARIS_OK);
+        CHECK(solaris_connection_snapshot_get_connection(list, i, &info) == SOLARIS_OK);
         if (info.inbound_id != f->id || info.source.port != port) continue;
         CHECK(!found);
         found = 1;
@@ -128,31 +142,33 @@ static void query_metadata(fixture_t *f, uint32_t port)
         memcpy(wire + 8 + 512, info.sniffed_target.host, 256);
         memcpy(wire + 8 + 768, info.dial_target.host, 256);
     }
-    solaris_connection_list_release(list);
+    solaris_connection_snapshot_release(list);
     event('M', wire, found ? sizeof(wire) : 0);
 }
 
 static void query_rejection(fixture_t *f, uint32_t port)
 {
-    solaris_connection_list_t *list = NULL;
+    solaris_connection_snapshot_t *list = NULL;
     CHECK(solaris_engine_get_connections(f->engine, 1, &list, NULL) == SOLARIS_OK);
     uint8_t rejected = 0;
-    for (size_t i = 0; i < solaris_connection_list_count(list); ++i) {
+    for (size_t i = 0; i < solaris_connection_snapshot_count(list); ++i) {
         solaris_connection_info_t info;
-        CHECK(solaris_connection_list_get(list, i, &info) == SOLARIS_OK);
+        CHECK(solaris_connection_snapshot_get_connection(list, i, &info) == SOLARIS_OK);
         if (info.inbound_id != f->id || info.source.port != port || info.state != SOLARIS_CONNECTION_CLOSED) continue;
         CHECK(info.status == SOLARIS_EACCESS && info.node_id == 0);
         rejected = 1;
     }
-    solaris_connection_list_release(list);
+    solaris_connection_snapshot_release(list);
     event('X', &rejected, 1);
 }
 
-static void committed(void *context, solaris_status_t status, uint64_t revision, const solaris_error_t *error)
+static void committed(void *context, solaris_status_t status, const solaris_config_commit_result_t *result,
+                      const solaris_error_t *error)
 {
+    uint64_t revision = result ? result->config_revision : 0;
     fixture_t *f = context;
     f->status = status;
-    f->error = *error;
+    f->error = error ? *error : (solaris_error_t){0};
     if (status == SOLARIS_OK) f->revision = revision;
 }
 
@@ -218,7 +234,8 @@ static solaris_status_t commit(fixture_t *f, solaris_prepared_config_t *candidat
     if (rc != SOLARIS_OK) { f->error = submit_error; return rc; }
     CHECK(solaris_engine_flush(f->engine, 5000, NULL) == SOLARIS_OK);
     if (f->status != SOLARIS_OK) return f->status;
-    CHECK(solaris_engine_get_bound_listener(f->engine, f->revision, 0, &bound, NULL) == SOLARIS_OK);
+    uint64_t active = 0;
+    CHECK(active_listener(f->engine, &active, &bound) == SOLARIS_OK && active == f->revision);
     CHECK(bound.source_generation == plan.source_generation && bound.source_interrupted == plan.source_interrupted);
     f->generation = bound.source_generation;
     f->stack_worker = bound.worker_id;
@@ -331,8 +348,7 @@ int main(int argc, char **argv)
             prefix_event(accepted);
             CHECK(solaris_engine_flush(f.engine, 5000, NULL) == SOLARIS_OK);
             CHECK(f.status == SOLARIS_OK || f.status == SOLARIS_ECANCELLED || f.status == SOLARIS_ECLOSED);
-            solaris_active_config_snapshot_t active;
-            CHECK(solaris_engine_get_config_snapshot(f.engine, &active, NULL) == SOLARIS_OK && !active.active_revision);
+            CHECK(active_listener(f.engine, NULL, NULL) == SOLARIS_ECLOSED);
             rc = SOLARIS_OK;
         } else {
             CHECK(header[0] == 'N' || header[0] == 'B' || header[0] == 'S');

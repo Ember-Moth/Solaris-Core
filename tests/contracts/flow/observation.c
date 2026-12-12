@@ -259,7 +259,7 @@ static void history_next(void *context)
 {
     environment_t *env = context;
     if (env->history_count == 2) {
-        solaris_connection_snapshot_t snapshot;
+        solaris_connection_record_t snapshot;
         CHECK(solaris_tracker_snapshot(env->tracker, env->history_first, &snapshot) == SOLARIS_ECLOSED);
         solaris_test_event_signal(&env->complete);
         return;
@@ -349,7 +349,7 @@ static void reader(void *context)
 {
     environment_t *env = context;
     while (!atomic_load_explicit(&env->stop_reader, memory_order_acquire)) {
-        solaris_connection_snapshot_t entries[2];
+        solaris_connection_record_t entries[2];
         size_t count;
         CHECK(solaris_tracker_list(env->tracker, 1, entries, 2u, &count) == SOLARIS_OK && count <= 2u);
         for (size_t i = 0u; i < count; ++i)
@@ -425,7 +425,7 @@ static void run(int mode)
     if (mode == ADMIN || mode == CLOSE_ALL || mode == STOP)
         CHECK(env.close_status == SOLARIS_ECANCELLED && totals.write_failures == 1u && totals.bytes_written == 0u);
     if (totals.created != 0u) {
-        solaris_connection_snapshot_t snapshot;
+        solaris_connection_record_t snapshot;
         CHECK(solaris_tracker_snapshot(env.tracker, env.id, &snapshot) == SOLARIS_OK);
         CHECK(snapshot.state == SOLARIS_CONNECTION_CLOSED && snapshot.node_id == 17u &&
               snapshot.selection_revision == 9u && snapshot.generation == 7u && snapshot.worker_id == 3u);

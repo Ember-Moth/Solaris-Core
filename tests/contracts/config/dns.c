@@ -95,8 +95,8 @@ static void listener_contract(void) {
                                      DIRECT "[DNS]\nenabled=true\nupstream=127.0.0.1:5354\n"};
     for (size_t i = 0; i < sizeof(disabled) / sizeof(*disabled); ++i) {
         solaris_config_t *image = valid(disabled[i]);
-        solaris_config_snapshot_t snapshot;
-        CHECK(solaris_config_get_snapshot(image, &snapshot) == SOLARIS_OK && !snapshot.listener_count);
+        solaris_config_info_t snapshot;
+        CHECK(solaris_config_get_info(image, &snapshot) == SOLARIS_OK && !snapshot.listener_count);
         solaris_config_release(image);
     }
 
@@ -111,8 +111,8 @@ static void listener_contract(void) {
     for (size_t i = 0; i < sizeof(inputs) / sizeof(*inputs); ++i) {
         solaris_config_t *image = valid(inputs[i]);
         solaris_config_listener_info_t info;
-        solaris_config_snapshot_t snapshot;
-        CHECK(solaris_config_get_snapshot(image, &snapshot) == SOLARIS_OK && snapshot.listener_count == 1);
+        solaris_config_info_t snapshot;
+        CHECK(solaris_config_get_info(image, &snapshot) == SOLARIS_OK && snapshot.listener_count == 1);
         CHECK(solaris_config_get_listener(image, 0, &info) == SOLARIS_OK && !strcmp(info.type, "dns"));
         CHECK(info.id && !strcmp(info.name, "resolver") && !strcmp(info.address, addresses[i]) && info.port == 5353);
         CHECK(!strcmp(info.configured_address, addresses[i]) && info.configured_port == info.port);
@@ -142,8 +142,8 @@ static void listener_contract(void) {
     invalid(DNS_LISTEN "127.0.0.1,5353,authentication=missing", SOLARIS_ENOTSUP);
     solaris_config_t *roles = valid(DNS_UPSTREAM "direct-upstream=127.0.0.1:5353\n"
                                                 "[Listener]\nresolver=dns,127.0.0.1,5353\nv6=dns,::1,5353\n");
-    solaris_config_snapshot_t snapshot;
-    CHECK(solaris_config_get_snapshot(roles, &snapshot) == SOLARIS_OK && snapshot.listener_count == 2);
+    solaris_config_info_t snapshot;
+    CHECK(solaris_config_get_info(roles, &snapshot) == SOLARIS_OK && snapshot.listener_count == 2);
     solaris_config_release(roles);
 #if SOLARIS_HAS_PROXY_INBOUND
     invalid(DNS_LISTEN "127.0.0.1,5353\nresolver=socks5,127.0.0.1,5354", SOLARIS_EINVAL);

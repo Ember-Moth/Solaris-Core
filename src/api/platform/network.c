@@ -16,7 +16,7 @@ struct solaris_network_snapshot {
     int policy_retained;
 };
 
-solaris_status_t solaris_platform_get_capabilities(solaris_platform_capabilities_t *out)
+solaris_status_t solaris_platform_get_info(solaris_platform_info_t *out)
 {
     if (!out) return SOLARIS_EINVAL;
     memset(out, 0, sizeof(*out));
@@ -109,7 +109,7 @@ solaris_status_t solaris_network_snapshot_create(const solaris_network_options_t
     if (has_policy && (!policy->start || !policy->cancel || ((policy->retain == NULL) != (policy->release == NULL)) ||
         (policy->context && !policy->retain)))
         return solaris_error_set(error, SOLARIS_EINVAL, 0, "socket policy requires complete lifetime and cancellation hooks");
-    solaris_platform_capabilities_t capabilities; (void)solaris_platform_get_capabilities(&capabilities);
+    solaris_platform_info_t capabilities; (void)solaris_platform_get_info(&capabilities);
     if (has_policy && capabilities.async_socket_policy_status != SOLARIS_OK)
         return solaris_error_set(error, SOLARIS_ENOTSUP, 0, "asynchronous socket policy is unavailable on this platform");
     size_t address_count = 0;

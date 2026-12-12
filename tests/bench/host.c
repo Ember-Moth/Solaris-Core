@@ -47,8 +47,10 @@ static void prepared(void *context, solaris_status_t status, solaris_prepared_co
     if (error) completion->error = *error;
 }
 
-static void committed(void *context, solaris_status_t status, uint64_t revision, const solaris_error_t *error)
+static void committed(void *context, solaris_status_t status, const solaris_config_commit_result_t *result,
+                      const solaris_error_t *error)
 {
+    uint64_t revision = result ? result->config_revision : 0;
     struct completion *completion = context;
     completion->status = status;
     completion->revision = revision;
@@ -63,7 +65,7 @@ static uint64_t micros(struct timeval t)
 static void measure(solaris_engine_t *engine, uint64_t packet_posts, uint64_t packets)
 {
     solaris_error_t error = {0};
-    solaris_engine_snapshot_t snapshot;
+    solaris_engine_info_t snapshot;
     struct rusage usage;
     uint64_t counts[6] = {0};
     typedef void (*counter_fn)(uint64_t *);
@@ -75,7 +77,7 @@ static void measure(solaris_engine_t *engine, uint64_t packet_posts, uint64_t pa
         counter(counts);
     }
     CHECK(getrusage(RUSAGE_SELF, &usage) == 0);
-    OK(solaris_engine_get_snapshot(engine, &snapshot, &error));
+    OK(solaris_engine_get_info(engine, &snapshot, &error));
     uint64_t rss = (uint64_t)usage.ru_maxrss;
 #ifndef __APPLE__
     rss *= 1024;
@@ -118,8 +120,8 @@ int main(int argc, char **argv)
 
     solaris_config_t *image = NULL;
     OK(solaris_config_compile_file(argv[2], NULL, &image, NULL, &error));
-    solaris_config_snapshot_t snapshot;
-    OK(solaris_config_get_snapshot(image, &snapshot));
+    solaris_config_info_t snapshot;
+    OK(solaris_config_get_info(image, &snapshot));
     solaris_config_bind_override_t binds[4];
     solaris_config_packet_source_t device = {.kind = SOLARIS_PACKET_SOURCE_IO, .emit = emit};
     const char *fd_text = getenv("SOLARIS_BENCH_TUN_FD");
@@ -165,15 +167,18 @@ int main(int argc, char **argv)
     error = completion.error;
     OK(completion.status);
     uint64_t generation = 0;
+    solaris_control_snapshot_t *active = NULL;
+    OK(solaris_engine_get_control_snapshot(engine, &active, &error));
     for (size_t i = 0; i < snapshot.listener_count; ++i) {
         solaris_config_listener_info_t info;
-        OK(solaris_engine_get_bound_listener(engine, completion.revision, i, &info, &error));
+        OK(solaris_control_snapshot_get_listener(active, i, &info));
         if (device.listener_id && i == tun_index) generation = info.source_generation;
         char text[64];
         int n = snprintf(text, sizeof(text), "%u,%u", (unsigned)info.port, (unsigned)info.worker_id);
         CHECK(n > 0 && (size_t)n < sizeof(text));
         frame('L', text, (size_t)n);
     }
+    solaris_control_snapshot_release(active);
     frame('R', NULL, 0);
 
     uint64_t packet_posts = 0, packets = 0;

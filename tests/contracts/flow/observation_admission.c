@@ -122,7 +122,7 @@ int main(void)
     flow_init(&flows[2], tracker, owners[0]);
     post(&flows[0], admit);
     post(&flows[1], admit);
-    solaris_connection_snapshot_t *captured;
+    solaris_connection_record_t *captured;
     size_t count;
     CHECK(solaris_tracker_capture(tracker, 0, &captured, &count) == SOLARIS_OK && count == 2);
     CHECK(captured[0].state == SOLARIS_CONNECTION_OPENING && !captured[0].node_id && !captured[0].target.family &&

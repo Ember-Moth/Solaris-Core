@@ -8,7 +8,7 @@
 
 typedef struct solaris_tracker solaris_tracker_t;
 typedef struct solaris_observed_plan solaris_tracked_flow_t;
-typedef struct solaris_connection_snapshot {
+typedef struct solaris_connection_record {
     uint64_t id, node_id, selection_revision, generation, config_revision, inbound_id, rule_index;
     uint32_t worker_id, kind, purpose, state, domain_source;
     solaris_address_t source, original_target, target, sniffed_target, dial_target, last_destination, last_peer;
@@ -17,7 +17,7 @@ typedef struct solaris_connection_snapshot {
     uint64_t accepted_writes, write_failures, rejections;
     size_t pending_bytes, pending_requests, active_channels;
     solaris_status_t status;
-} solaris_connection_snapshot_t;
+} solaris_connection_record_t;
 typedef struct solaris_tracker_totals {
     uint64_t created, opened, closed, active, open_failures;
     uint64_t bytes_read, bytes_written, packets_read, packets_written;
@@ -39,10 +39,10 @@ typedef struct solaris_observe_options {
  * and callbacks to drain and returns EBUSY until then. */
 solaris_status_t solaris_tracker_create(solaris_budget_t *budget, size_t active_limit, size_t history_limit,
                                         solaris_tracker_t **out);
-solaris_status_t solaris_tracker_snapshot(solaris_tracker_t *tracker, uint64_t id, solaris_connection_snapshot_t *out);
+solaris_status_t solaris_tracker_snapshot(solaris_tracker_t *tracker, uint64_t id, solaris_connection_record_t *out);
 /* Copies the available ordered prefix; count always reports the total needed. */
 solaris_status_t solaris_tracker_list(solaris_tracker_t *tracker, int include_closed,
-                                      solaris_connection_snapshot_t *out, size_t capacity, size_t *count);
+                                      solaris_connection_record_t *out, size_t capacity, size_t *count);
 solaris_status_t solaris_tracker_totals(solaris_tracker_t *tracker, uint32_t purpose, solaris_tracker_totals_t *out);
 solaris_status_t solaris_tracker_close_connection(solaris_tracker_t *tracker, uint64_t id);
 solaris_status_t solaris_tracker_close_all(solaris_tracker_t *tracker);
@@ -52,10 +52,10 @@ int solaris_tracker_drained(solaris_tracker_t *tracker);
 /* Owned default-allocator copy; remains independent of tracker lifetime.
  * Free the returned array with solaris_tracker_capture_free. */
 solaris_status_t solaris_tracker_capture(solaris_tracker_t *tracker, int include_closed,
-                                         solaris_connection_snapshot_t **out, size_t *count);
-void solaris_tracker_capture_free(solaris_connection_snapshot_t *snapshot);
+                                         solaris_connection_record_t **out, size_t *count);
+void solaris_tracker_capture_free(solaris_connection_record_t *snapshot);
 solaris_status_t solaris_tracker_snapshot_key(solaris_tracker_t *tracker, const solaris_connection_id_t *key,
-                                              solaris_connection_snapshot_t *out);
+                                              solaris_connection_record_t *out);
 /* Captures active IDs under one lock without closing future admission. NULL
  * key means all; existing ID with a mismatched generation is EAGAIN, missing
  * or closed-history IDs are ECLOSED. After accepted close, callback runs once

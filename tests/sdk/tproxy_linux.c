@@ -46,12 +46,14 @@ static void prepared(void *context, solaris_status_t status, solaris_prepared_co
     *out = (result_t){.prepared = config, .status = status, .error = *error};
 }
 
-static void committed(void *context, solaris_status_t status, uint64_t revision, const solaris_error_t *error)
+static void committed(void *context, solaris_status_t status, const solaris_config_commit_result_t *result,
+                      const solaris_error_t *error)
 {
+    uint64_t revision = result ? result->config_revision : 0;
     result_t *out = context;
     (void)revision;
     out->status = status;
-    out->error = *error;
+    out->error = error ? *error : (solaris_error_t){0};
 }
 
 static void check(solaris_status_t status, const solaris_error_t *error, const char *step)

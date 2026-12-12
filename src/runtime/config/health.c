@@ -413,6 +413,15 @@ static solaris_status_t publish_health(solaris_config_bundle_t *bundle)
         uv_mutex_unlock(&manager->policy_mutex);
         solaris_snapshot_ref_release(&active);
     }
+    if (rc == SOLARIS_OK && old) {
+        /* Control owner: the published view is stable here. Groups changed by
+         * this publication carry its revision as their reason revision. */
+        const solaris_control_view_t *view = bundle->control;
+        const solaris_config_group_t *groups = solaris_config_groups(solaris_config_module_set_image(bundle->set), NULL);
+        for (size_t i = 0; i < view->count; ++i)
+            if (view->groups[i].reason == SOLARIS_SELECTION_HEALTH && view->groups[i].reason_revision == view->revision)
+                solaris_config_selection_changed(manager, groups[i].id);
+    }
     solaris_control_view_release(next);
     solaris_control_view_release(old);
     solaris_health_snapshot_release(health);
@@ -758,8 +767,11 @@ static void check_complete(void *context, solaris_status_t status, uint64_t revi
 {
     health_request_t *request = context;
     (void)revision;
+    solaris_error_t error;
+    (void)solaris_error_set(&error, status, 0, NULL);
     if (request->callback)
-        request->callback(request->context, status, status == SOLARIS_OK ? &request->result : NULL);
+        request->callback(request->context, status, status == SOLARIS_OK ? &request->result : NULL,
+                          status == SOLARIS_OK ? NULL : &error);
 }
 static void check_dispose(void *context)
 {

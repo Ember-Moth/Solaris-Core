@@ -26,6 +26,7 @@ struct solaris_config_source {
     solaris_inbound_instance_t instance;
     size_t users;
     int initialized;
+    atomic_int failure; /* Set once by the owner when the instance failed on its own. */
 };
 
 static void dispose_input(solaris_config_source_input_t *input)
@@ -161,6 +162,7 @@ solaris_status_t solaris_config_source_plan(solaris_config_binding_t *binding, s
     if (!source) return SOLARIS_ENOMEM;
     memset(source, 0, sizeof(*source));
     atomic_init(&source->references, 1);
+    atomic_init(&source->failure, SOLARIS_OK);
     source->image = request->image;
     solaris_config_retain(source->image);
     source->manager = request->manager;
@@ -172,6 +174,11 @@ solaris_status_t solaris_config_source_plan(solaris_config_binding_t *binding, s
     binding->source = source;
     *effective = generation;
     return SOLARIS_OK;
+}
+
+solaris_status_t solaris_config_source_failure(solaris_config_source_t *source)
+{
+    return source ? (solaris_status_t)atomic_load(&source->failure) : SOLARIS_OK;
 }
 
 static solaris_config_binding_t *find_binding(solaris_config_bundle_t *bundle, uint64_t listener_id)
@@ -207,6 +214,26 @@ static solaris_status_t capture(void *context, solaris_inbound_admission_t *out)
     admission->binding = binding;
     *out = solaris_config_admission_view(admission);
     return SOLARIS_OK;
+}
+
+/* The instance closed. Unless the config layer asked for it (scope cancelled),
+ * the device failed: mark the active binding that still uses this source. */
+static void source_closed(void *context, solaris_status_t status)
+{
+    solaris_config_source_t *source = context;
+    solaris_snapshot_ref_t active;
+    if (source->scope.cancelled || status == SOLARIS_ECANCELLED)
+        return;
+    if (status == SOLARIS_OK)
+        status = SOLARIS_EIO;
+    /* Before the lookup: a commit racing this failure reads it at activation. */
+    atomic_store(&source->failure, (int)status);
+    if (solaris_publication_acquire(source->manager->publication, &active) != SOLARIS_OK)
+        return;
+    solaris_config_binding_t *binding = find_binding(active.context, source->definition->id);
+    if (binding && binding->source == source)
+        solaris_config_binding_failed(source->manager, binding, status);
+    solaris_snapshot_ref_release(&active);
 }
 
 static void source_cancel(void *context)
@@ -257,7 +284,8 @@ static solaris_status_t source_open(solaris_config_source_t *source, solaris_sco
             .tracker = source->manager->tracker, .traffic = source->manager->traffic, .context = source,
             .route = solaris_config_route, .attachment = &source->input.attachment,
             .workers = workers, .worker_count = worker_count,
-            .source_generation = source->generation, .active = active, .capture = capture
+            .source_generation = source->generation, .active = active, .capture = capture,
+            .closed = source_closed
         };
         rc = source->definition->module->create(source->definition->config, &services, &source->instance, error);
         if (rc != SOLARIS_OK) {

@@ -103,9 +103,9 @@ static void expect_node_error(const char *record, const char *at, const char *pa
 }
 static void basics(void) {
     solaris_config_t *c = valid(sample);
-    solaris_config_snapshot_t s;
+    solaris_config_info_t s;
     solaris_config_node_info_t node;
-    CHECK(solaris_config_get_snapshot(c, &s) == SOLARIS_OK && s.mode == SOLARIS_MODE_GLOBAL && s.node_count == 3 &&
+    CHECK(solaris_config_get_info(c, &s) == SOLARIS_OK && s.mode == SOLARIS_MODE_GLOBAL && s.node_count == 3 &&
           s.group_count == 2 && s.rule_count == 3 && !s.listener_count);
     CHECK(solaris_config_get_node(c, 2, &node) == SOLARIS_OK && !strcmp(node.name, "proxy") && node.udp_enabled);
     uint64_t stable = node.id;
@@ -404,8 +404,8 @@ static void worker(void *context) {
     solaris_config_t *shared = context;
     for (unsigned i = 0; i < 24; ++i) {
         solaris_config_retain(shared);
-        solaris_config_snapshot_t s;
-        CHECK(solaris_config_get_snapshot(shared, &s) == SOLARIS_OK && s.node_count == 3);
+        solaris_config_info_t s;
+        CHECK(solaris_config_get_info(shared, &s) == SOLARIS_OK && s.node_count == 3);
         solaris_config_t *local = valid(sample);
         solaris_config_release(local);
         solaris_config_release(shared);
