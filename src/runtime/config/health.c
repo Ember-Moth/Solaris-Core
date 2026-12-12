@@ -641,7 +641,8 @@ static void activate(solaris_config_manager_t *manager, solaris_config_bundle_t 
     if (!health)
         return;
     solaris_config_bundle_t *old = health->active;
-    health->active = bundle && bundle->health ? bundle : NULL;
+    /* A commit that reaches ACTIVATE after stop's CLOSE leaves health idle. */
+    health->active = !health->closed && bundle && bundle->health ? bundle : NULL;
     if (health->active)
         solaris_config_bundle_retain(bundle);
     if (old) {

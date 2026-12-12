@@ -6,6 +6,10 @@
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE 1
 #endif
+#if defined(_WIN32) && !defined(WIN32_LEAN_AND_MEAN)
+#define WIN32_LEAN_AND_MEAN /* libuv's windows.h would pull in wincrypt.h, whose
+                             * X509_NAME/PKCS7_* macros break BoringSSL headers */
+#endif
 #include "support/runtime/event.h"
 #include "support/runtime/files.h"
 #include "transport/tls/roots.h"

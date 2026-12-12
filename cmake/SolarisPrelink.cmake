@@ -38,7 +38,16 @@ function(solaris_prelink_install target)
             message(FATAL_ERROR "A static Solaris package holds one architecture; "
                 "build one per architecture and combine them with lipo or an XCFramework")
         endif()
-        set(format "EXPORTS \"${PROJECT_BINARY_DIR}/generated/solaris.exports\" ARCH ${arch}")
+        # The compiler driver passes ld -platform_version for this SDK and
+        # deployment target; ld-prime refuses -r without it.
+        set(driver "\"${CMAKE_C_COMPILER}\" -arch ${arch}")
+        if(_CMAKE_OSX_SYSROOT_PATH)
+            string(APPEND driver " -isysroot \"${_CMAKE_OSX_SYSROOT_PATH}\"")
+        endif()
+        if(CMAKE_OSX_DEPLOYMENT_TARGET AND CMAKE_C_OSX_DEPLOYMENT_TARGET_FLAG)
+            string(APPEND driver " \"${CMAKE_C_OSX_DEPLOYMENT_TARGET_FLAG}${CMAKE_OSX_DEPLOYMENT_TARGET}\"")
+        endif()
+        set(format "EXPORTS \"${PROJECT_BINARY_DIR}/generated/solaris.exports\" DRIVER ${driver}")
     else()
         if(NOT CMAKE_OBJCOPY)
             message(FATAL_ERROR "Prelinking the static package needs objcopy")
@@ -64,22 +73,22 @@ solaris_prelink(
 endfunction()
 
 # Install time: the first archive is linked whole, the others only for what it
-# references, as in the shared library. Apple gives ARCH, ELF gives OBJCOPY.
+# references, as in the shared library. Apple gives DRIVER, ELF gives OBJCOPY.
 function(solaris_prelink)
-    cmake_parse_arguments(PARSE_ARGV 0 arg "" "OUTPUT;WORK;EXPORTS;ARCH;LINKER;OBJCOPY;AR;RANLIB" "ARCHIVES")
+    cmake_parse_arguments(PARSE_ARGV 0 arg "" "OUTPUT;WORK;EXPORTS;LINKER;OBJCOPY;AR;RANLIB" "DRIVER;ARCHIVES")
     list(POP_FRONT arg_ARCHIVES core)
     set(object "${arg_WORK}/solaris.o")
     file(REMOVE_RECURSE "${arg_WORK}")
     file(MAKE_DIRECTORY "${arg_WORK}")
-    if(arg_ARCH)
+    if(arg_DRIVER)
         # ld64 rescans archives on its own. Under -r it makes every global
         # missing from the list a local symbol; -S leaves out DWARF.
         set(debug)
         if(CMAKE_INSTALL_DO_STRIP)
-            set(debug -S)
+            set(debug -Wl,-S)
         endif()
-        execute_process(COMMAND "${arg_LINKER}" -r -arch ${arg_ARCH} ${debug}
-            -exported_symbols_list "${arg_EXPORTS}" -o "${object}" -force_load "${core}" ${arg_ARCHIVES}
+        execute_process(COMMAND ${arg_DRIVER} -r -nostdlib ${debug}
+            "-Wl,-exported_symbols_list,${arg_EXPORTS}" -o "${object}" "-Wl,-force_load,${core}" ${arg_ARCHIVES}
             COMMAND_ERROR_IS_FATAL ANY)
     else()
         # Resolve COMDAT groups (C++ inline code) here: once their symbols are

@@ -98,8 +98,11 @@ def main():
             listener.close()
             for thread in list(threads):
                 thread.join(10)
-    # PEM-only, PEM joined to the OS store, and the large PEM bundle.
-    if outcomes["verified"] < 3:
+    # PEM-only, PEM joined to the OS store, and the large PEM bundle reached
+    # this server. The client asserts each trust outcome itself: it closes as
+    # soon as its handshake completes, so the server may see EOF before the
+    # client's TLS 1.3 Finished and cannot tell verified from rejected.
+    if outcomes["verified"] + outcomes["rejected"] < 3:
         raise AssertionError(f"server saw {outcomes}")
     print(f"Operating-system trust contract passed ({ssl.OPENSSL_VERSION})")
 
