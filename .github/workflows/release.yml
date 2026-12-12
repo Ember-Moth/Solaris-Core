@@ -1,11 +1,13 @@
 name: Solaris release
 
 # A pushed v* tag builds shared and static libraries for every target below,
-# checks each installed package from a clean consumer project (built and run
-# natively; built and linked only when cross-compiled for Android and iOS),
-# and publishes them (plus SHA256SUMS) as a GitHub release. A manual run with
-# an existing tag does the same for that tag; without a tag it only keeps the
-# packages as workflow artifacts. AAR/XCFramework packaging stays with hosts.
+# installs them stripped (a static library other than Windows as one
+# prelinked object), checks the libraries and then each installed package
+# from a clean consumer project (built and run natively; built and linked only
+# when cross-compiled for Android and iOS), and publishes them (plus
+# SHA256SUMS) as a GitHub release. A manual run with an existing tag does the
+# same for that tag; without a tag it only keeps the packages as workflow
+# artifacts. AAR/XCFramework packaging stays with hosts.
 on:
   push:
     tags: ["v*"]
@@ -38,6 +40,7 @@ jobs:
           - { platform: windows-x86_64, os: windows-latest, run: true }
           - { platform: android-arm64-v8a, os: ubuntu-latest, abi: arm64-v8a }
           - { platform: android-x86_64, os: ubuntu-latest, abi: x86_64 }
+          - { platform: android-armeabi-v7a, os: ubuntu-latest, abi: armeabi-v7a }
           - { platform: ios-arm64, os: macos-latest, sysroot: iphoneos }
           - { platform: ios-simulator-arm64, os: macos-latest, sysroot: iphonesimulator }
         linkage: [shared, static]
@@ -67,10 +70,11 @@ jobs:
             android-*)
               # The NDK preinstalled on GitHub's Ubuntu images. API 28, the first whose
               # libc declares the posix_spawn family libuv uses, and 16 KiB-page-
-              # compatible ELF segments, as Google Play requires.
+              # compatible ELF segments, as Google Play requires. The C++ runtime
+              # is linked statically: the shared library needs no libc++_shared.so.
               cross="-DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake"
               cross="$cross -DANDROID_ABI=${{ matrix.target.abi }} -DANDROID_PLATFORM=android-28"
-              cross="$cross -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON" ;;
+              cross="$cross -DANDROID_STL=c++_static -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON" ;;
             ios-*)
               cross="-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=${{ matrix.target.sysroot }}"
               cross="$cross -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0" ;;
@@ -87,7 +91,12 @@ jobs:
         run: cmake --build build --config Release --parallel
       - name: Install
         shell: bash
-        run: cmake --install build --config Release --prefix "$PACKAGE"
+        run: cmake --install build --config Release --strip --prefix "$PACKAGE"
+      - name: Check the installed libraries
+        shell: bash
+        # No debug information, no libc++_shared.so, only the public API global,
+        # and a static library other than Windows as exactly one object.
+        run: python scripts/verify/package.py --build build --prefix "$PACKAGE"
       - name: Check the installed package from a clean consumer project
         shell: bash
         run: |
@@ -141,5 +150,5 @@ jobs:
           else
             gh release create "$TAG" solaris-core-* SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag \
               --title "Solaris Core $TAG" \
-              --notes "Solaris Core ${TAG} 的动态库与静态库。每个包都含公开头文件、CMake 配置（find_package(Solaris)）和第三方许可证；静态包另含私有依赖的静态库。用 SHA256SUMS 校验下载。"
+              --notes "Solaris Core ${TAG} 的动态库与静态库，均已去除调试信息。每个包都含公开头文件、CMake 配置（find_package(Solaris)）和第三方许可证。Windows 以外的静态库是单个预链接对象，只导出公开 API；Windows 静态包另含私有依赖的静态库。用 SHA256SUMS 校验下载。"
           fi

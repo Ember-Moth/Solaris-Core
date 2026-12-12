@@ -87,6 +87,22 @@ jobs:
       - name: Verify lifecycle with sanitizer
         run: ctest --test-dir build --output-on-failure -R "sdk_smoke|.*_contract"
 
+  android-armv7:
+    # Cross-compile only, as the 32-bit release package is: catches 32-bit
+    # breakage (size_t, signed socklen_t, 64-bit atomics) under -Werror, and
+    # --no-undefined catches an atomic libcall in the shared library.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Configure
+        run: >-
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake
+          -DANDROID_ABI=armeabi-v7a -DANDROID_PLATFORM=android-28 -DANDROID_STL=c++_static
+          -DSOLARIS_BUILD_TESTS=OFF -DSOLARIS_BUILD_EXAMPLES=OFF
+      - name: Build
+        run: cmake --build build --parallel
+
   module-pruning:
     runs-on: ubuntu-latest
     strategy:
