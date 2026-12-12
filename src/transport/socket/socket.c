@@ -44,6 +44,29 @@ solaris_status_t solaris_dialer_options_normalize(const solaris_dialer_options_t
     return solaris_socket_options(input, output);
 }
 
+solaris_status_t solaris_dialer_lookup_start(const solaris_dialer_options_t *options, solaris_executor_t *owner,
+    const solaris_address_t *target, uint64_t deadline_ns, solaris_resolve_fn callback, void *user, void **request)
+{
+    if (request == NULL) return SOLARIS_EINVAL;
+    *request = NULL;
+    if (options == NULL || owner == NULL || target == NULL || callback == NULL) return SOLARIS_EINVAL;
+    if (options->lookup.start)
+        return options->lookup.start(options->lookup.context, owner, &options->lookup_view, target, deadline_ns,
+            callback, user, request);
+    if (options->require_lookup) return SOLARIS_ENOTSUP;
+    solaris_resolve_t *resolve = NULL;
+    solaris_status_t rc = solaris_resolve_start(owner, target, 0u, callback, user, &resolve);
+    *request = resolve;
+    return rc;
+}
+
+void solaris_dialer_lookup_cancel(const solaris_dialer_options_t *options, void *request)
+{
+    if (request == NULL) return;
+    if (options->lookup.cancel) options->lookup.cancel(options->lookup.context, request);
+    else if (!options->lookup.start) solaris_resolve_cancel(request);
+}
+
 solaris_status_t solaris_socket_prepare(const solaris_dialer_options_t *options,
                                         uv_handle_t *handle, uint32_t family, uint32_t kind)
 {

@@ -58,6 +58,14 @@ typedef struct solaris_dialer_options {
 void solaris_dialer_options_init(solaris_dialer_options_t *options);
 solaris_status_t solaris_dialer_options_normalize(const solaris_dialer_options_t *input,
                                                   solaris_dialer_options_t *output);
+/* Resolve a domain the way a physical TCP dial does: through the options'
+ * DNS lookup (its role, revisions and policy) when present, otherwise the
+ * system resolver. Strict options without a lookup return ENOTSUP. Cancel
+ * with solaris_dialer_lookup_cancel on the same owner and options; the
+ * callback still runs exactly once. */
+solaris_status_t solaris_dialer_lookup_start(const solaris_dialer_options_t *options, solaris_executor_t *owner,
+    const solaris_address_t *target, uint64_t deadline_ns, solaris_resolve_fn callback, void *user, void **request);
+void solaris_dialer_lookup_cancel(const solaris_dialer_options_t *options, void *request);
 solaris_status_t solaris_dialer_open_stream(solaris_executor_t *executor,
                                             const solaris_dialer_options_t *options,
                                             const solaris_address_t *destination,

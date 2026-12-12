@@ -101,6 +101,11 @@ class Chain:
             'dead-middle': record('Exit', 'trojan', 'trojan.chain.test', p['trojan'], **trojan,
                                   **{'underlying-proxy': 'DeadMid'}),
             'unchained': record('Exit', 'trojan', 'trojan.chain.test', p['trojan'], **trojan),
+            # Native UDP outbounds outside a chain: their server names go through the DNS service too.
+            'unchained-ss-native': record('Exit', 'ss', 'ss.chain.test', p['ss-exit'],
+                                          **{'encrypt-method': '2022-blake3-aes-128-gcm', 'password': SS2022,
+                                             'udp-relay': True}),
+            'unchained-socks-udp': record('Exit', 'socks5', 'socks.chain.test', p['socks-exit'], **{'udp-relay': True}),
             'socks-ss-uot': record('Exit', 'ss', 'ss.chain.test', p['ss-exit'],
                                    **{'encrypt-method': '2022-blake3-aes-128-gcm', 'password': SS2022,
                                       'udp-relay': True, 'udp-over-tcp': True, 'udp-over-tcp-version': 2,
@@ -120,7 +125,7 @@ class Chain:
         self.groups = {group['name']: group for group in state['groups']}
         exit = next(node for node in state['nodes'] if node['name'] == 'Exit')
         targets = {**self.ids, **{name: group['id'] for name, group in self.groups.items()}}
-        assert (exit['underlying'] in targets.values()) == (case != 'unchained'), exit
+        assert (exit['underlying'] in targets.values()) == (not case.startswith('unchained')), exit
         assert not next(node for node in state['nodes'] if node['name'] == 'SocksHop')['underlying']
         return listeners['web']['port'], listeners['socks']['port'], revision
 
@@ -269,7 +274,7 @@ def middle_failure(chain, tcp):
     print('middle hop failure reported', flush=True)
 
 
-def local_dns(chain, dns, tcp):
+def local_dns(chain, dns, tcp, udp):
     """No chained flow above asked the host resolver for an exit name; the
     same exit without underlying-proxy must, and fails on NXDOMAIN."""
     assert not dns.chain_queries(), dns.chain_queries()
@@ -277,6 +282,19 @@ def local_dns(chain, dns, tcp):
     refused(web, tcp)
     assert 'trojan.chain.test' in dns.chain_queries(), dns.names
     print('exit names never resolved locally (control: unchained exit queried)', flush=True)
+    # SS native UDP and SOCKS5 UDP once resolved their server with the system
+    # resolver, bypassing strict DNS. Their names must reach the host's DNS now.
+    for case, name in (('unchained-ss-native', 'ss.chain.test'), ('unchained-socks-udp', 'socks.chain.test')):
+        assert name not in dns.chain_queries(), dns.names
+        _, socks, _ = chain.install(case)
+        control, bound = udp_control(socks)
+        with control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            udp_exchange(client, bound, udp, b'resolve', success=False)
+            try:
+                wait_for(lambda: name in dns.chain_queries())
+            except AssertionError:
+                raise AssertionError((case, 'no DNS-service lookup', name, dns.names)) from None
+    print('native UDP server names resolved through the DNS service', flush=True)
 
 
 def probes(chain):
@@ -371,7 +389,7 @@ def test(args):
         group_hop(chain, tcp)
         middle_failure(chain, tcp)
         probes(chain)
-        local_dns(chain, dns, tcp)
+        local_dns(chain, dns, tcp, udp4)
         for udp in (udp4, udp6):
             udp.check()
         runtime.finish()

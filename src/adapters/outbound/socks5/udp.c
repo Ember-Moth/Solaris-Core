@@ -11,7 +11,7 @@ typedef struct socks5_udp {
     solaris_scope_t scope;
     solaris_deferred_t opened;
     solaris_deadline_t *deadline;
-    solaris_resolve_t *resolve;
+    void *resolve;
     solaris_stream_factory_t stream_factory;
     /* open: a proxy chain carries both the control stream and the datagrams,
      * and takes the server and relay names unresolved. */
@@ -62,7 +62,7 @@ static void cancelled(void *context)
     if (!udp->closing) { udp->closing = 1; udp->status = SOLARIS_ECANCELLED; }
     settle_open(udp, udp->status == SOLARIS_OK ? SOLARIS_ECANCELLED : udp->status);
     if (udp->deadline != NULL) solaris_deadline_cancel(udp->deadline);
-    if (udp->resolve != NULL) solaris_resolve_cancel(udp->resolve);
+    if (udp->resolve != NULL) solaris_dialer_lookup_cancel(&udp->options, udp->resolve);
     if (udp->control != NULL) (void)solaris_stream_close(udp->control);
     if (udp->carrier != NULL) (void)solaris_datagram_close(udp->carrier);
 }
@@ -138,7 +138,8 @@ static void control_opened(void *context, solaris_stream_t *control, solaris_sta
     if (udp->relay.port == 0u) { close_status(udp, SOLARIS_EIO); return; }
     if (udp->relay.family == SOLARIS_ADDRESS_DOMAIN && !chained(udp)) {
         udp->resolve_kind = RESOLVE_RELAY;
-        status = solaris_resolve_start(udp->scope.owner, &udp->relay, 0u, resolved, udp, &udp->resolve);
+        status = solaris_dialer_lookup_start(&udp->options, udp->scope.owner, &udp->relay, udp->expires, resolved, udp,
+            &udp->resolve);
         if (status == SOLARIS_OK) solaris_scope_retain(&udp->scope);
     } else status = start_datagram(udp);
     if (status != SOLARIS_OK) close_status(udp, status);
@@ -289,7 +290,9 @@ solaris_status_t solaris_socks5_udp_open(solaris_executor_t *owner,
     if (rc != SOLARIS_OK) { close_status(udp, rc); return rc; }
     solaris_scope_retain(&udp->scope);
     if (server->family == SOLARIS_ADDRESS_DOMAIN && !chained(udp)) {
-        udp->resolve_kind = RESOLVE_SERVER; rc = solaris_resolve_start(owner, server, 0u, resolved, udp, &udp->resolve);
+        /* Same DNS path as TCP dials: the proxy-server lookup role and strict mode. */
+        udp->resolve_kind = RESOLVE_SERVER;
+        rc = solaris_dialer_lookup_start(&udp->options, owner, server, udp->expires, resolved, udp, &udp->resolve);
         if (rc == SOLARIS_OK) solaris_scope_retain(&udp->scope);
     } else if (usable_family(udp, server)) { udp->candidate_count = 1u; udp->candidates[0] = *server; rc = start_control(udp); }
     else rc = SOLARIS_EINVAL;

@@ -9,7 +9,7 @@ typedef struct ss_udp {
     solaris_datagram_t datagram, *carrier;
     solaris_scope_t scope;
     solaris_deadline_t *deadline;
-    solaris_resolve_t *resolve;
+    void *resolve;
     solaris_ss_packet_t *codec;
     solaris_dialer_options_t options;
     solaris_datagram_factory_t factory; /* open: an underlying proxy carries the datagrams */
@@ -38,7 +38,7 @@ static void cancelled(void *context)
     ss_udp_t *udp = context;
     if (!udp->closing) { udp->closing = 1; udp->close_status = SOLARIS_ECANCELLED; }
     if (udp->deadline != NULL) solaris_deadline_cancel(udp->deadline);
-    if (udp->resolve != NULL) solaris_resolve_cancel(udp->resolve);
+    if (udp->resolve != NULL) solaris_dialer_lookup_cancel(&udp->options, udp->resolve);
     if (udp->carrier != NULL) (void)solaris_datagram_close(udp->carrier);
 }
 static void destroyed(void *context)
@@ -184,7 +184,8 @@ solaris_status_t solaris_ss_udp_open(solaris_executor_t *owner, const solaris_da
     solaris_scope_retain(&udp->scope);
     /* A chained carrier takes the server name as is: no local lookup. */
     if (server->family == SOLARIS_ADDRESS_DOMAIN && udp->factory.open == NULL) {
-        rc = solaris_resolve_start(owner, server, 0u, resolved, udp, &udp->resolve);
+        /* Same DNS path as TCP dials: the proxy-server lookup role and strict mode. */
+        rc = solaris_dialer_lookup_start(&udp->options, owner, server, udp->expires, resolved, udp, &udp->resolve);
         if (rc == SOLARIS_OK) solaris_scope_retain(&udp->scope);
     } else rc = open_carrier(udp);
     if (rc != SOLARIS_OK) { close_status(udp, rc); return rc; }
