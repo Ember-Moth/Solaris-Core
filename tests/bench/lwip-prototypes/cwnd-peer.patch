@@ -1,0 +1,15 @@
+Subject: proto: seed the lwIP congestion window from the peer window
+
+diff --git a/src/stack/tun/lwip/stack.c b/src/stack/tun/lwip/stack.c
+--- a/src/stack/tun/lwip/stack.c
++++ b/src/stack/tun/lwip/stack.c
+@@ -189,6 +189,9 @@ static void flow_pump(void *context)
+     lwip_flow_t *flow = context; lwip_stack_t *stack = flow->stack;
+     if (stack->closing && (!flow->closing || flow->graceful)) flow_close(flow, SOLARIS_ECANCELLED);
+     if (!flow->closing && flow->established && !flow->accepted) {
++        /* lwIP resets cwnd after accept_tcp returns; seed it on the deferred accept. */
++        struct tcp_pcb *pcb = flow_pcb(flow);
++        if (pcb != NULL && pcb->snd_wnd > pcb->cwnd) pcb->cwnd = pcb->snd_wnd;
+         solaris_status_t rc = stack->options.accept(stack->options.context, &flow->source, &flow->destination,
+             &flow->stream, &flow->callbacks, &flow->context, &flow->admission);
+         if (flow->admission.release) flow->admission.release(flow->admission.context);

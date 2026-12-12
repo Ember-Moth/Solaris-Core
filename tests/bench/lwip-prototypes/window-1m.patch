@@ -1,0 +1,22 @@
+Subject: proto: scale the lwIP TCP window to 1 MiB
+
+diff --git a/src/stack/tun/lwip/port/lwipopts.h b/src/stack/tun/lwip/port/lwipopts.h
+--- a/src/stack/tun/lwip/port/lwipopts.h
++++ b/src/stack/tun/lwip/port/lwipopts.h
+@@ -48,9 +48,13 @@
+ #define MEMP_MEM_MALLOC 1
+ #define MEM_ALIGNMENT 8
+ #define TCP_MSS 1440
+-#define TCP_WND 32768
+-#define TCP_SND_BUF 32768
+-#define TCP_SND_QUEUELEN 128
++#define LWIP_WND_SCALE 1
++#define TCP_RCV_SCALE 5
++#define TCP_WND (1024 * 1024)
++#define TCP_SND_BUF (1024 * 1024)
++#define TCP_SND_QUEUELEN ((4 * TCP_SND_BUF + TCP_MSS - 1) / TCP_MSS)
++/* Keep the baseline low-water mark within lwIP's 16-bit sanity bound. */
++#define TCP_SNDLOWAT 16384
+ #define TCP_QUEUE_OOSEQ 1
+ #define TCP_OOSEQ_MAX_BYTES 32768
+ #define TCP_OOSEQ_MAX_PBUFS 64

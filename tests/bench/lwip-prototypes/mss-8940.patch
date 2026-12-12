@@ -1,0 +1,14 @@
+Subject: proto: raise the lwIP TCP MSS cap for MTU 9000
+
+diff --git a/src/stack/tun/lwip/port/lwipopts.h b/src/stack/tun/lwip/port/lwipopts.h
+--- a/src/stack/tun/lwip/port/lwipopts.h
++++ b/src/stack/tun/lwip/port/lwipopts.h
+@@ -47,7 +47,7 @@
+ #define MEM_CUSTOM_FREE solaris_lwip_deallocate
+ #define MEMP_MEM_MALLOC 1
+ #define MEM_ALIGNMENT 8
+-#define TCP_MSS 1440
++#define TCP_MSS 8940
+ #define TCP_WND 32768
+ #define TCP_SND_BUF 32768
+ #define TCP_SND_QUEUELEN 128

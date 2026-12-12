@@ -1,0 +1,14 @@
+Subject: proto: disable lwIP TCP timestamps
+
+diff --git a/src/stack/tun/lwip/port/lwipopts.h b/src/stack/tun/lwip/port/lwipopts.h
+--- a/src/stack/tun/lwip/port/lwipopts.h
++++ b/src/stack/tun/lwip/port/lwipopts.h
+@@ -55,7 +55,7 @@
+ #define TCP_OOSEQ_MAX_BYTES 32768
+ #define TCP_OOSEQ_MAX_PBUFS 64
+ #define TCP_LISTEN_BACKLOG 1
+-#define LWIP_TCP_TIMESTAMPS 1
++#define LWIP_TCP_TIMESTAMPS 0
+ #define LWIP_TCP_SACK_OUT 1
+ #define LWIP_CHECKSUM_CTRL_PER_NETIF 0
+ #endif
