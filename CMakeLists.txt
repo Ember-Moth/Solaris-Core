@@ -30,6 +30,9 @@ function(solaris_configure_target target)
     set_target_properties(${target} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4 /WX)
+        # clang-cl turns the CRT's "unsafe function" deprecations (fopen,
+        # getenv, ...) into errors under /WX; the portable C calls are intended.
+        target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
         if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
             target_compile_options(${target} PRIVATE /experimental:c11atomics)
         endif()
@@ -70,8 +73,12 @@ if(BUILD_SHARED_LIBS)
         set_property(TARGET solaris_core APPEND PROPERTY LINK_DEPENDS "${PROJECT_BINARY_DIR}/generated/solaris.exports")
     else()
         target_link_options(solaris_core PRIVATE
-            "LINKER:--version-script=${PROJECT_BINARY_DIR}/generated/solaris.map"
-            "LINKER:--no-undefined")
+            "LINKER:--version-script=${PROJECT_BINARY_DIR}/generated/solaris.map")
+        # Clang links the sanitizer runtime into executables only, so a
+        # sanitized shared library legitimately has undefined runtime symbols.
+        if(SOLARIS_SANITIZER STREQUAL "none")
+            target_link_options(solaris_core PRIVATE "LINKER:--no-undefined")
+        endif()
         set_property(TARGET solaris_core APPEND PROPERTY LINK_DEPENDS "${PROJECT_BINARY_DIR}/generated/solaris.map")
     endif()
     if(ANDROID)
