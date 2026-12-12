@@ -1,6 +1,6 @@
 # Solaris Core 开发计划
 
-更新日期：2026-12-11。本文件是实现进度与阶段状态的唯一维护位置。
+更新日期：2026-12-12。本文件是实现进度与阶段状态的唯一维护位置。
 
 
 2026-11-13 方向调整：**Solaris Core 是面向应用嵌入的独立网络内核，原生配置采用 Surge 风格的 Solaris Conf `.conf`。**
@@ -27,10 +27,10 @@ Solaris Conf v1 与 M3 基础组件已合入 main。M3-01 当前验证安装宿�
 | CFG-07 入站模块化 | 已实现，验收记录见 CFG-07 小节 | `[Listener]` 静态模块登记、窄编译与实例契约、通用监听绑定、SDK 类型字符串 |
 | M3 | 双栈 TUN 接入、TCP/UDP DNS 劫持、跨 owner 与嗅探、Fake-IP 恢复/封装隔离/SDK 检查点均已接线；两种栈的第一阶段数据面已有 Linux VM 证据 | 原生配置与宿主验收见 6.11；第二阶段真实 TUN SNI、strict TUN 与各平台验收仍待验证 |
 | Linux TPROXY | 接入 `[Listener]` 的可裁剪双栈 TCP/UDP 透明代理；复用 route job、UDP association、嗅探与 Fake-IP | 配置/控制消息/回复缓存契约；Linux root netns 测试 `SOLARIS_TEST_REAL_TPROXY=1`，参见 [Linux TPROXY](CONFIGURATION_AND_SDK.md#linux-tproxy) |
-| M4–M6 | M4-02 策略组与主动健康检查、M5-02 严格 ShadowTLS v3、共享 TLS REALITY 与 XHTTP/XMUX 子项已实现；其余按需求排期 | 策略/资源管理、协议/平台、性能；不以补齐第三方功能清单为目标 |
+| M4–M6 | 已实现 M4-02 策略组与主动健康检查；M5-01 Trojan、M5-04 NaiveProxy，M5-02 的严格 ShadowTLS v3、共享 TLS REALITY、XHTTP/XMUX 与固定 Chrome 159 出站 TLS 指纹；M6-03/04 的 TCP 批量写、加密流同轮提交及真实 TUN 测量与 lwIP 调整已上线。其余按需求排期 | 策略/资源管理、协议/平台、性能；不以补齐第三方功能清单为目标。逐项状态见第 2 节阶段表 |
 | 新 SDK/生命周期/安装消费验收 | macOS arm64 原生配置验收通过 | 本次共享 99 项、静态安装/配置 6 项、裁剪 47 项、相关 ASan/UBSan 21 项；更早记录保留在对应阶段 |
 | 远端 CI | `f359e71` 起 Ubuntu 共享/静态 SDK、三种裁剪与 parser fuzz 通过；Windows MSVC 与 Linux ASan/TSan 的剩余失败随后修复 | CFG-05/06 与 DNS 合入后首轮远端矩阵暴露的 GCC/MSVC 诊断、Release 断言参数与 TCP 关闭原因丢失均已修复，后续以 [Actions](https://github.com/Ember-Moth/Solaris-Core/actions) 最新运行为准；本机验证只用 clang 与 MinGW GCC，MSVC 只能由 CI 确认 |
-| 代理协议互通、设备与性能验收 | M1 声明组合的常规互通通过；设备/性能未验收 | 长重复 Xray UDP 存在独立控制端也可复现的外部限制，不宣称生产稳定性 |
+| 代理协议互通、设备与性能验收 | M1 及 M5 已声明组合的常规互通通过；性能有本机/Linux VM 测量记录（[性能复盘](PERFORMANCE_REVIEW.md)），未做多核、能耗或真机测量；设备未验收 | 长重复 Xray UDP 存在独立控制端也可复现的外部限制，不宣称生产稳定性 |
 
 本计划不承诺未经测量的工期和吞吐。各阶段按依赖与验收推进；普通开发不要求保留原接口兼容。
 
@@ -51,13 +51,13 @@ flowchart LR
 | 阶段 | 可交付结果 | 退出门槛 | 当前状态 |
 | --- | --- | --- | --- |
 | M0 | 正常构建、安装、调用的新 Solaris 最小库 | G-BUILD、基础 G-LIFE | 已完成本机与 CI 验收 |
-| M1 | 模块注册、统一 I/O、UDP association、至少两个 workers；新增协议不改通用层 | G-MODULE、G-LIFE、G-WORKER、基础 G-UDP/G-INTEROP | 实现与本机功能验收完成；远端 CI 未运行，长重复限制见下文 |
+| M1 | 模块注册、统一 I/O、UDP association、至少两个 workers；新增协议不改通用层 | G-MODULE、G-LIFE、G-WORKER、基础 G-UDP/G-INTEROP | 已完成实现与本机功能验收，远端 CI 随后续提交覆盖；长重复限制见下文 |
 | M2 | 宿主加载配置、代理、切组、查询和关闭连接 | 原阶段 G-CONFIG/G-RELOAD/G-INTEROP | 原 YAML 范围已完成；控制与事务继续复用，记录见 5.11 |
 | CFG | Solaris Conf v1、统一类型模型和安装宿主 | 原生 G-CONFIG、G-RELOAD、安装消费 | 已完成实现与本机验收；远端 CI 随后续提交复验 |
-| M3 | 原生配置驱动 DNS/Fake-IP、双栈 TUN 与 Android/Apple VPN | G-CONFIG/G-LIFE/G-WORKER/G-UDP/G-DEVICE 的 M3 范围 | 已有基础组件，完整接线与设备验收待完成 |
-| M4 | 有实际需求的策略、规则资源与状态存储 | 每项对应 G-CONFIG/G-RELOAD/G-INTEROP | 待需求排序，不设全量第三方配置覆盖指标 |
-| M5 | 更多协议/传输与 Windows/Linux/OpenHarmony 集成 | 新增组合 G-INTEROP、各平台 G-BUILD/G-DEVICE | 未开始 |
-| M6 | QUIC 等高级能力、栈扩展和有测量依据的性能策略 | 对应 G-INTEROP/G-DEVICE/G-PERF | 未开始 |
+| M3 | 原生配置驱动 DNS/Fake-IP、双栈 TUN 与 Android/Apple VPN | G-CONFIG/G-LIFE/G-WORKER/G-UDP/G-DEVICE 的 M3 范围 | 部分完成：M3-01–04 的 DNS/DoT/DoH、Fake-IP 与检查点、双栈 TUN（lwIP/system）、DNS 劫持和嗅探已接线，Linux VM 以 root 验证真实 TUN 两种栈；M3-05 只有 C SDK 的 FD/packet I/O 与 Apple utun FD 查找，Android/Apple 薄桥、M3-06 中的平台后台/断网/重建补偿及 M3-07 真机验收未完成 |
+| M4 | 有实际需求的策略、规则资源与状态存储 | 每项对应 G-CONFIG/G-RELOAD/G-INTEROP | 部分完成：M4-02 策略组与主动健康检查已实现（`RULE-SET` 宿主命名资源随 CFG-06 交付）；M4-01 资源获取与更新、M4-03 Geo/进程/逻辑规则、M4-04 持久化、M4-05 宿主回归未开始。不设全量第三方配置覆盖指标 |
+| M5 | 更多协议/传输与 Windows/Linux/OpenHarmony 集成 | 新增组合 G-INTEROP、各平台 G-BUILD/G-DEVICE | 部分完成：M5-01 Trojan、M5-04 NaiveProxy，M5-02 的 ShadowTLS v3、REALITY、XHTTP/XMUX 与 Chrome TLS 指纹已实现并经固定对端验证，另有 Linux TPROXY 入站；VMess、HTTP 出站、WS/gRPC/HTTP Upgrade 出站传输，Restls/JLS/ECH 出站接入，以及 M5-03 平台宿主集成未开始 |
+| M6 | QUIC 等高级能力、栈扩展和有测量依据的性能策略 | 对应 G-INTEROP/G-DEVICE/G-PERF | 部分开始：M6-03/04 已完成本机与 Linux VM 的 1/2/4 worker 测量和首批优化（TCP 批量写、加密流同轮提交、真实 TUN 的大 MSS/本地快速重传/单次校验），见[性能复盘](PERFORMANCE_REVIEW.md)；M6-01 QUIC 系列、M6-02、TUN 栈多核扩展与能耗测量未开始 |
 
 门槛定义见 [测试规范](TESTING.md)。配置、协议、平台和性能分别声明已验证范围；阶段完成不代表任何第三方产品的功能等价。
 
