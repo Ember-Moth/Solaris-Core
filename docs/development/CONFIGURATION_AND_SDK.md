@@ -137,7 +137,7 @@ Edge = vless, proxy.example.com, 443, uuid=00112233-4455-6677-8899-aabbccddeeff,
 | `xhttp-uplink-chunk-size`（uplinkChunkSize） | 缺省 cookie `2048-3072`、header `3000-4000`，否则同单个 POST 上限；下限不足 64 时修正为 64 |
 | `xhttp-no-grpc-header`（noGRPCHeader） | 缺省 `false`：stream-one/stream-up 的上传请求带 `Content-Type: application/grpc` |
 | `xhttp-sc-max-each-post-bytes`（scMaxEachPostBytes） | 缺省 `1000000`，下限须大于 0；每条流取一次，作为 packet-up 单个 POST 的上限 |
-| `xhttp-sc-min-posts-interval-ms`（scMinPostsIntervalMs） | 缺省 `30`；相邻 POST 的最小间隔，每次重新取值；下限不大于 0 时不等待 |
+| `xhttp-sc-min-posts-interval-ms`（scMinPostsIntervalMs） | 缺省 `30`；相邻 POST 发出时刻的最小间隔，每次重新取值；POST 不等上一个的响应。上限为 0（含单值 `0`）按 Xray 回到缺省 30，要不等待须写下限为 0 的范围，如 `0-1`。请求/回显负载下每轮约等一次间隔 |
 | `xhttp-xmux-max-concurrency` | 每条连接同时承载的 XHTTP 流上限；不能与 max-connections 同时设置 |
 | `xhttp-xmux-max-connections` | 连接数未达到前总是新建连接 |
 | `xhttp-xmux-c-max-reuse-times` | 单条连接可被选中的次数 |
