@@ -45,7 +45,8 @@ typedef struct solaris_dns_policy_rule {
     const char *name;
     solaris_dns_role_options_t servers;
 } solaris_dns_policy_rule_t;
-/* failover_rcodes bits, indexed by RCODE. Only these three are accepted. */
+/* failover_rcodes bits, indexed by RCODE. Only these three are accepted.
+ * SERVFAIL is a failure answer whether or not its bit is set. */
 #define SOLARIS_DNS_FAILOVER_SERVFAIL (1u << 2)
 #define SOLARIS_DNS_FAILOVER_NOTIMP (1u << 4)
 #define SOLARIS_DNS_FAILOVER_REFUSED (1u << 5)
@@ -99,11 +100,14 @@ typedef struct solaris_dns_resolver_view_options {
      * resolution after a hosts miss with no explicit upstream. Never for wire
      * queries, and never enabled by strict TUN configuration. */
     /* Index is lookup.h role - 1. An empty role has no network upstream.
-     * Ordered failover on transport errors (including egress/protocol
-     * validation) and on the RCODEs selected in failover_rcodes. NOERROR,
-     * NXDOMAIN and NODATA are final. If every upstream fails, the last DNS
-     * response received is returned, else the last transport error. No
-     * implicit public DNS, parallel racing or answer filtering.
+     * Every upstream of the selected list is queried at once; the first
+     * answer wins and the other queries are cancelled. Transport errors
+     * (including egress/protocol validation and timeouts), SERVFAIL and the
+     * RCODEs selected in failover_rcodes are failures, which never win while
+     * another upstream is pending; NOERROR, NXDOMAIN and NODATA are answers.
+     * If every upstream fails, the last failure answer received is returned,
+     * else the last transport error. A terminal status (lookup.h) from any
+     * upstream ends the exchange. No implicit public DNS or answer filtering.
      * Set/list/order/policy changes require a new resolver revision. */
     solaris_dns_role_options_t role[SOLARIS_DNS_ROLE_COUNT];
     const solaris_dns_policy_rule_t *policies;

@@ -1,6 +1,9 @@
-/* Resolver policy, RCODE failover, egress carriers and the role-level cycle
- * guard, against three independent loopback peers (see support/dns/policy.py).
- * Peer N answers A 127.0.0.N; peer 2 answers SERVFAIL for *.fail.test. */
+/* Resolver policy, concurrent upstream queries, failure RCODEs, egress
+ * carriers and the role-level cycle guard, against three independent loopback
+ * peers (see support/dns/policy.py). Peer N answers A 127.0.0.N; peer 2
+ * answers SERVFAIL for *.fail.test, *.double.test and *.late.test and NXDOMAIN
+ * for *.nx.test; peer 2 delays *.slow.test and peer 1 delays *.late.test and
+ * *.nx.test. A fourth port refuses TCP connections. */
 #include "contracts/dns/service.h"
 #include "support/runtime/event.h"
 #include <stdatomic.h>
@@ -11,8 +14,8 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
 typedef struct step {
     const char *name;
-    uint32_t role, view; /* view 0 fails over on SERVFAIL, view 1 does not */
-    uint32_t expect_last, expect_rcode, expect_source;
+    uint32_t role, view; /* view 0 selects failover_rcodes=SERVFAIL, view 1 none */
+    uint32_t expect_last, expect_rcode, expect_source; /* source 0: the request fails */
 } step_t;
 static const step_t steps[] = {
     {"www.corp.test", SOLARIS_DNS_CLIENT_QUERY, 0, 2, 0, SOLARIS_DNS_SOURCE_UPSTREAM},
@@ -24,9 +27,10 @@ static const step_t steps[] = {
     /* Proxy-server/bootstrap roles never consult policies. */
     {"www.corp.test", SOLARIS_DNS_PROXY_SERVER, 1, 3, 0, SOLARIS_DNS_SOURCE_UPSTREAM},
     {"www.corp.test", SOLARIS_DNS_BOOTSTRAP, 1, 1, 0, SOLARIS_DNS_SOURCE_UPSTREAM},
-    /* RCODE failover is explicit; the last answer wins when all fail. */
+    /* SERVFAIL is a failure answer, selected or not; when every upstream
+     * fails, a failure answer is returned. */
     {"a.fail.test", SOLARIS_DNS_CLIENT_QUERY, 0, 1, 0, SOLARIS_DNS_SOURCE_UPSTREAM},
-    {"b.fail.test", SOLARIS_DNS_CLIENT_QUERY, 1, 0, 2, SOLARIS_DNS_SOURCE_UPSTREAM},
+    {"b.fail.test", SOLARIS_DNS_CLIENT_QUERY, 1, 1, 0, SOLARIS_DNS_SOURCE_UPSTREAM},
     {"c.double.test", SOLARIS_DNS_CLIENT_QUERY, 0, 0, 2, SOLARIS_DNS_SOURCE_UPSTREAM},
     /* Egress carriers: the client role may use a lookup-dependent egress. */
     {"x.egress.test", SOLARIS_DNS_CLIENT_QUERY, 0, 3, 0, SOLARIS_DNS_SOURCE_UPSTREAM},
@@ -35,6 +39,14 @@ static const step_t steps[] = {
     {"node.test", SOLARIS_DNS_PROXY_SERVER, 0, 1, 0, SOLARIS_DNS_SOURCE_UPSTREAM},
     /* Retired egress generation is an ordinary upstream failure. */
     {"x.gone.test", SOLARIS_DNS_CLIENT_QUERY, 0, 1, 0, SOLARIS_DNS_SOURCE_UPSTREAM},
+    /* Concurrent upstreams: the slow first upstreams lose to the fast third. */
+    {"a.slow.test", SOLARIS_DNS_CLIENT_QUERY, 0, 3, 0, SOLARIS_DNS_SOURCE_UPSTREAM},
+    /* A fast SERVFAIL waits for the slower answer, even with no failover
+     * RCODE selected; a fast NXDOMAIN is an answer and wins. */
+    {"a.late.test", SOLARIS_DNS_CLIENT_QUERY, 1, 1, 0, SOLARIS_DNS_SOURCE_UPSTREAM},
+    {"a.nx.test", SOLARIS_DNS_CLIENT_QUERY, 1, 0, 3, SOLARIS_DNS_SOURCE_UPSTREAM},
+    /* Every upstream fails at the transport: the request fails. */
+    {"x.dead.test", SOLARIS_DNS_CLIENT_QUERY, 0, 0, 0, 0},
 };
 #define STEP_COUNT (sizeof(steps) / sizeof(*steps))
 typedef struct environment {
@@ -44,7 +56,7 @@ typedef struct environment {
     solaris_dns_binding_t *bindings[2];
     const solaris_dns_wire_t *query;
     solaris_test_event_t finished;
-    uint16_t ports[3];
+    uint16_t ports[4]; /* peers 1-3, then a refusing TCP port */
     size_t step;
     atomic_uint acquired, released, opened, refused, closed;
     atomic_size_t calls, fail_at;
@@ -96,7 +108,13 @@ static void done(void *context, solaris_dns_request_t *request, const solaris_dn
 {
     environment_t *e = context; (void)request;
     const step_t *step = &steps[e->step];
-    if (result->status != SOLARIS_OK) fprintf(stderr, "step %zu (%s): status %d\n", e->step, step->name, result->status);
+    if ((result->status != SOLARIS_OK) != !step->expect_source)
+        fprintf(stderr, "step %zu (%s): status %d\n", e->step, step->name, result->status);
+    if (!step->expect_source) {
+        CHECK(result->status != SOLARIS_OK && !result->response && !solaris_dns_lookup_terminal(result->status));
+        solaris_dns_wire_release(e->query); e->query = NULL;
+        e->step++; next_step(e); return;
+    }
     CHECK(result->status == SOLARIS_OK && result->response);
     const solaris_dns_header_t *header = solaris_dns_wire_header(result->response);
     if (header->rcode != step->expect_rcode || result->source != step->expect_source)
@@ -149,7 +167,10 @@ static void setup(void *context, solaris_status_t status)
         twice[] = {upstream(e, 1, 2, udp, 0), upstream(e, 2, 2, tcp, 0)},
         egress[] = {upstream(e, 1, 3, tcp, 7)}, loop[] = {upstream(e, 1, 3, tcp, 8)},
         gone[] = {upstream(e, 1, 3, tcp, 9), upstream(e, 2, 1, udp, 0)},
-        proxy_loop[] = {upstream(e, 1, 3, tcp, 8), upstream(e, 2, 1, udp, 0)};
+        proxy_loop[] = {upstream(e, 1, 3, tcp, 8), upstream(e, 2, 1, udp, 0)},
+        slow[] = {upstream(e, 1, 2, udp, 0), upstream(e, 2, 2, tcp, 0), upstream(e, 3, 3, udp, 0)},
+        late[] = {upstream(e, 1, 2, udp, 0), upstream(e, 2, 1, tcp, 0)},
+        dead[] = {upstream(e, 1, 3, tcp, 9), upstream(e, 2, 4, tcp, 0)};
     solaris_dns_policy_rule_t rules[] = {
         {SOLARIS_DOMAIN_SUFFIX, "corp.test", {1u, 11u, corp, 1u}},
         {SOLARIS_DOMAIN_EXACT, "api.test", {2u, 12u, api, 1u}},
@@ -157,7 +178,11 @@ static void setup(void *context, solaris_status_t status)
         {SOLARIS_DOMAIN_SUFFIX, "double.test", {4u, 14u, twice, 2u}},
         {SOLARIS_DOMAIN_SUFFIX, "egress.test", {5u, 15u, egress, 1u}},
         {SOLARIS_DOMAIN_SUFFIX, "loop.test", {6u, 16u, loop, 1u}},
-        {SOLARIS_DOMAIN_SUFFIX, "gone.test", {7u, 17u, gone, 2u}}};
+        {SOLARIS_DOMAIN_SUFFIX, "gone.test", {7u, 17u, gone, 2u}},
+        {SOLARIS_DOMAIN_SUFFIX, "slow.test", {8u, 18u, slow, 3u}},
+        {SOLARIS_DOMAIN_SUFFIX, "late.test", {9u, 19u, late, 2u}},
+        {SOLARIS_DOMAIN_SUFFIX, "nx.test", {10u, 20u, late, 2u}},
+        {SOLARIS_DOMAIN_SUFFIX, "dead.test", {11u, 21u, dead, 2u}}};
     solaris_dns_resolver_view_options_t options; solaris_dns_resolver_view_options_init(&options);
     options.network_revision = 13u; options.query_timeout_ms = 2000u; options.wire_use_hosts = 0u;
     for (size_t i = 0; i < SOLARIS_DNS_ROLE_COUNT; i++) options.role[i] = (solaris_dns_role_options_t){0u, i + 1u, base, 1u};
@@ -195,9 +220,9 @@ static void setup(void *context, solaris_status_t status)
 }
 int main(int argc, char **argv)
 {
-    CHECK(argc == 4);
+    CHECK(argc == 5);
     environment_t e; memset(&e, 0, sizeof(e));
-    for (unsigned i = 0; i < 3; i++) e.ports[i] = (uint16_t)strtoul(argv[1 + i], NULL, 10);
+    for (unsigned i = 0; i < 4; i++) e.ports[i] = (uint16_t)strtoul(argv[1 + i], NULL, 10);
     atomic_init(&e.acquired, 0u); atomic_init(&e.released, 0u); atomic_init(&e.opened, 0u);
     atomic_init(&e.refused, 0u); atomic_init(&e.closed, 0u); atomic_init(&e.calls, 0u); atomic_init(&e.fail_at, 0u);
     CHECK(!solaris_test_event_init(&e.finished, 0));

@@ -26,6 +26,17 @@ struct dns_client {
     size_t active;
     int closing;
 };
+/* One upstream of a group's exchange. Every attempt starts at once; the first
+ * answer settles the group and cancels the others. Each pending transport
+ * query retains the group scope until its callback returns, so a late reply
+ * always finds the group alive and is ignored once it settled. */
+typedef struct dns_attempt {
+    dns_group_t *group;
+    const solaris_dns_upstream_t *upstream; /* Inside the group's view. */
+    solaris_dns_egress_lease_t egress;      /* Until a client takes it or the attempt ends. */
+    dns_client_t *client;
+    void *request; /* Transport query on client. */
+} dns_attempt_t;
 struct solaris_dns_request {
     solaris_scope_t scope;
     solaris_scope_t *parent;
@@ -53,17 +64,15 @@ struct dns_group {
     const solaris_dns_role_options_t *servers; /* Inside view. */
     const solaris_dns_wire_t *query;
     const solaris_dns_wire_t *response, *fallback;
-    solaris_dns_egress_lease_t egress; /* Until a client takes it or the attempt ends. */
-    void *request;                     /* Transport query on client. */
-    dns_client_t *client;
     solaris_dns_lookup_view_t identity;
     solaris_dns_cache_key_t key;
     dns_group_t *next;
     solaris_dns_request_t *waiters;
-    size_t waiter_count, next_upstream;
-    uint64_t deadline, upstream_id, epoch;
+    size_t waiter_count, attempt_count, pending; /* pending: transport queries in flight */
+    uint64_t deadline, upstream_id, fallback_id, epoch;
     solaris_status_t status;
     int keyed, refresh, settled;
+    dns_attempt_t attempts[]; /* One per upstream of servers, in list order. */
 };
 struct solaris_dns_service {
     atomic_size_t references;
@@ -92,7 +101,6 @@ static void service_pump(void *context);
 static void request_pump(void *context);
 static void clients_close(solaris_dns_service_t *s, int all, solaris_status_t reason);
 static void group_settle(dns_group_t *g, solaris_status_t status);
-static void group_next(dns_group_t *g);
 static void schedule_service_locked(solaris_dns_service_t *s)
 {
     if (s->scheduled || s->finalizing || s->closed) return;
@@ -489,22 +497,24 @@ static void group_cancelled(void *context)
 {
     dns_group_t *g = context;
     if (!g->settled) { g->settled = 1; g->status = SOLARIS_ECANCELLED; }
-    if (g->request) (void)g->client->module->cancel(g->request);
+    /* Cancelled queries still complete through answered, deferred. */
+    for (size_t i = 0; i < g->attempt_count; i++)
+        if (g->attempts[i].request) (void)g->attempts[i].client->module->cancel(g->attempts[i].request);
 }
 static void group_settle(dns_group_t *g, solaris_status_t status)
 {
     if (g->settled) return;
     g->settled = 1; g->status = status; solaris_scope_cancel(&g->scope);
 }
-static void egress_release(dns_group_t *g)
+static void egress_release(dns_attempt_t *a)
 {
-    if (g->egress.release) g->egress.release(g->egress.context);
-    memset(&g->egress, 0, sizeof(g->egress));
+    if (a->egress.release) a->egress.release(a->egress.context);
+    memset(&a->egress, 0, sizeof(a->egress));
 }
 static void group_done(void *context)
 {
-    dns_group_t *g = context; solaris_dns_service_t *s = g->service; assert(!g->request);
-    egress_release(g);
+    dns_group_t *g = context; solaris_dns_service_t *s = g->service; assert(!g->pending);
+    for (size_t i = 0; i < g->attempt_count; i++) { assert(!g->attempts[i].request); egress_release(&g->attempts[i]); }
     uv_mutex_lock(&s->mutex);
     if (s->closing) g->status = SOLARIS_ECANCELLED;
     else if (g->epoch != s->network_epoch) g->status = SOLARIS_ENETWORK_CHANGED;
@@ -527,29 +537,38 @@ static void group_done(void *context)
     uv_mutex_lock(&s->mutex); schedule_service_locked(s); uv_mutex_unlock(&s->mutex);
     solaris_scope_release(&s->scope);
 }
-/* Exhausted or out of time: a DNS answer received under failover-rcodes is
- * still a valid final answer and is preferred over a later transport error. */
+/* Every upstream failed: a failure answer received from any of them is still
+ * a DNS answer and is preferred over a transport error. */
 static void group_finish(dns_group_t *g, solaris_status_t status)
 {
     if (!solaris_dns_lookup_terminal(status) && g->fallback && !g->response) {
-        g->response = g->fallback; g->fallback = NULL; status = SOLARIS_OK;
+        g->response = g->fallback; g->fallback = NULL; g->upstream_id = g->fallback_id; status = SOLARIS_OK;
     }
     group_settle(g, status);
 }
-static void group_answer(dns_group_t *g, solaris_status_t status, const solaris_dns_wire_t *response)
+/* SERVFAIL and the selected failover RCODEs are failure answers; NOERROR,
+ * NXDOMAIN, NODATA and every other RCODE are answers. */
+static int failure_answer(const dns_group_t *g, const solaris_dns_wire_t *response)
+{
+    uint32_t rcode = solaris_dns_wire_header(response)->rcode;
+    return rcode == 2u || (rcode < 16u && (g->view->options.failover_rcodes & (1u << rcode)));
+}
+/* The first answer wins. A failure never wins while another upstream is
+ * pending; a terminal status (cancel, close, access, network change) ends the
+ * exchange at once. */
+static void group_answer(dns_group_t *g, const dns_attempt_t *a, solaris_status_t status,
+    const solaris_dns_wire_t *response)
 {
     if (g->settled) return;
+    g->upstream_id = a->upstream->id;
     if (status == SOLARIS_OK) {
-        uint32_t rcode = solaris_dns_wire_header(response)->rcode;
-        if (rcode >= 16u || !(g->view->options.failover_rcodes & (1u << rcode))) {
+        if (!failure_answer(g, response)) {
             g->response = response; solaris_dns_wire_retain(g->response); group_settle(g, SOLARIS_OK); return;
         }
         solaris_dns_wire_release(g->fallback); g->fallback = response; solaris_dns_wire_retain(g->fallback);
-        status = SOLARIS_EIO;
+        g->fallback_id = a->upstream->id; status = SOLARIS_EIO;
     }
-    if (!solaris_dns_lookup_terminal(status) && g->next_upstream < g->servers->upstream_count &&
-        solaris_executor_now_ns(g->scope.owner) < g->deadline) group_next(g);
-    else group_finish(g, status);
+    if (solaris_dns_lookup_terminal(status) || !g->pending) group_finish(g, status);
 }
 static void client_closed(void *context)
 {
@@ -581,14 +600,15 @@ static void client_settle_idle(solaris_dns_service_t *s)
             if (!d->closing && same_endpoint(c, d)) { client_close(c, SOLARIS_ECLOSED); break; }
     }
 }
-static void client_key(dns_client_t *c, const dns_group_t *g, const solaris_dns_upstream_t *u,
+static void client_key(dns_client_t *c, const dns_group_t *g, const dns_attempt_t *a,
     const solaris_dns_lookup_view_t *view)
 {
+    const solaris_dns_upstream_t *u = a->upstream;
     memset(c, 0, sizeof(*c)); c->service = g->service; c->module = u->transport; c->address = u->address;
     (void)snprintf(c->server_name, sizeof(c->server_name), "%s", u->server_name ? u->server_name : "");
     (void)snprintf(c->path, sizeof(c->path), "%s", u->path ? u->path : "");
     c->trust = u->server_name ? g->view->options.tls_trust : NULL; c->view = *view; c->egress_id = u->egress_id;
-    c->node_id = g->egress.node_id; c->epoch = g->epoch;
+    c->node_id = a->egress.node_id; c->epoch = g->epoch;
 }
 static dns_client_t *client_find(solaris_dns_service_t *s, const dns_client_t *key)
 {
@@ -599,8 +619,9 @@ static dns_client_t *client_find(solaris_dns_service_t *s, const dns_client_t *k
             c->view.selection_revision == key->view.selection_revision) return c;
     return NULL;
 }
-static solaris_status_t client_create(dns_group_t *g, const dns_client_t *key, dns_client_t **out)
+static solaris_status_t client_create(dns_attempt_t *a, const dns_client_t *key, dns_client_t **out)
 {
+    dns_group_t *g = a->group;
     solaris_dns_service_t *s = g->service; *out = NULL;
     if (s->client_count >= DNS_CLIENT_LIMIT)
         for (dns_client_t *c = s->clients; c; c = c->next)
@@ -611,40 +632,40 @@ static solaris_status_t client_create(dns_group_t *g, const dns_client_t *key, d
     *c = *key;
     solaris_dns_transport_options_t o = {.peer = c->address, .trust = (solaris_tls_context_t *)c->trust,
         .identity = c->server_name[0] ? c->server_name : NULL, .path = c->path[0] ? c->path : NULL, .view = c->view,
-        .egress_id = c->egress_id, .dialer = s->options.dialer, .carrier = g->egress.factory,
+        .egress_id = c->egress_id, .dialer = s->options.dialer, .carrier = a->egress.factory,
         .parent_scope = &s->scope, .on_close = client_closed, .context = c};
     o.dialer.parent_scope = NULL;
     solaris_status_t rc = c->module->create(s->options.owner, &o, &c->client);
     if (rc != SOLARIS_OK) { solaris_memory_free(c); return rc; }
     /* The client now owns the egress carrier for its whole lifetime. */
-    c->egress = g->egress; memset(&g->egress, 0, sizeof(g->egress));
+    c->egress = a->egress; memset(&a->egress, 0, sizeof(a->egress));
     c->next = s->clients; s->clients = c; s->client_count++;
     *out = c; return SOLARIS_OK;
 }
 static void answered(void *context, solaris_status_t status, const solaris_dns_wire_t *response)
 {
-    dns_group_t *g = context; dns_client_t *c = g->client;
-    g->client = NULL; g->request = NULL;
+    dns_attempt_t *a = context; dns_group_t *g = a->group; dns_client_t *c = a->client;
+    a->client = NULL; a->request = NULL; assert(g->pending); g->pending--;
     assert(c && c->active); c->active--;
     client_settle_idle(g->service);
-    group_answer(g, status, response);
+    group_answer(g, a, status, response);
 }
-static solaris_status_t transport_start(dns_group_t *g, const solaris_dns_upstream_t *u)
+static solaris_status_t transport_start(dns_attempt_t *a)
 {
-    solaris_dns_service_t *s = g->service;
+    dns_group_t *g = a->group; solaris_dns_service_t *s = g->service;
     /* The connection is role independent; its selection revision is the
      * egress group's current member, not the requesting flow's selection. */
-    solaris_dns_lookup_view_t view = g->identity; view.selection_revision = g->egress.selection_revision;
-    dns_client_t key; client_key(&key, g, u, &view);
+    solaris_dns_lookup_view_t view = g->identity; view.selection_revision = a->egress.selection_revision;
+    dns_client_t key; client_key(&key, g, a, &view);
     dns_client_t *c = client_find(s, &key);
     solaris_status_t rc = SOLARIS_OK;
-    if (c) egress_release(g); /* The existing client keeps its own carrier. */
-    else rc = client_create(g, &key, &c);
+    if (c) egress_release(a); /* The existing client keeps its own carrier. */
+    else rc = client_create(a, &key, &c);
     if (rc != SOLARIS_OK) return rc;
-    solaris_dns_transport_query_t o = {.method = u->method, .deadline_ns = g->deadline, .view = view,
+    solaris_dns_transport_query_t o = {.method = a->upstream->method, .deadline_ns = g->deadline, .view = view,
         .parent_scope = &g->scope};
-    rc = c->module->query(c->client, g->query, &o, answered, g, &g->request);
-    if (rc == SOLARIS_OK) { c->active++; g->client = c; }
+    rc = c->module->query(c->client, g->query, &o, answered, a, &a->request);
+    if (rc == SOLARIS_OK) { c->active++; a->client = c; }
     else client_settle_idle(s);
     return rc;
 }
@@ -656,36 +677,40 @@ static void clients_close(solaris_dns_service_t *s, int all, solaris_status_t re
 /* The role is the dependency level carried through the whole resolution:
  * proxy-server/bootstrap lookups must never reach an egress whose own server
  * name needs proxy-server lookups again, whatever the group selected now. */
-static solaris_status_t acquire_egress(dns_group_t *g, const solaris_dns_upstream_t *u)
+static solaris_status_t acquire_egress(dns_attempt_t *a)
 {
+    dns_group_t *g = a->group; const solaris_dns_upstream_t *u = a->upstream;
     const solaris_dns_egress_t *provider = &g->view->options.egress;
     if (!u->egress_id) return SOLARIS_OK;
     if (!provider->acquire) return SOLARIS_ENOTSUP;
-    solaris_status_t rc = provider->acquire(provider->context, g->scope.owner, u->egress_id, &u->address, &g->egress);
+    solaris_status_t rc = provider->acquire(provider->context, g->scope.owner, u->egress_id, &u->address, &a->egress);
     /* A retired egress generation only disables this upstream; it is not the
      * caller's cancellation or this service closing. */
-    if (rc != SOLARIS_OK) { memset(&g->egress, 0, sizeof(g->egress)); return rc == SOLARIS_ECLOSED ? SOLARIS_EIO : rc; }
-    if (g->egress.server_lookup &&
+    if (rc != SOLARIS_OK) { memset(&a->egress, 0, sizeof(a->egress)); return rc == SOLARIS_ECLOSED ? SOLARIS_EIO : rc; }
+    if (a->egress.server_lookup &&
         (g->identity.role == SOLARIS_DNS_PROXY_SERVER || g->identity.role == SOLARIS_DNS_BOOTSTRAP)) {
-        egress_release(g); return SOLARIS_EDEADLOCK;
+        egress_release(a); return SOLARIS_EDEADLOCK;
     }
     return SOLARIS_OK;
 }
-static void group_next(dns_group_t *g)
+/* Queries every upstream of the list at once. Transport callbacks are always
+ * deferred, so none settles the group inside this loop; an upstream that
+ * cannot start is an ordinary failure unless its status is terminal. */
+static void group_start(dns_group_t *g)
 {
-    const solaris_dns_role_options_t *role = g->servers;
     solaris_status_t status = SOLARIS_ENOTSUP;
-    while (!g->settled && g->next_upstream < role->upstream_count) {
-        const solaris_dns_upstream_t *u = &role->upstreams[g->next_upstream++]; g->upstream_id = u->id;
-        status = acquire_egress(g, u);
+    for (size_t i = 0; i < g->attempt_count && !g->settled; i++) {
+        dns_attempt_t *a = &g->attempts[i];
+        status = acquire_egress(a);
         if (status == SOLARIS_OK) {
-            status = transport_start(g, u);
-            if (status == SOLARIS_OK) return;
-            egress_release(g);
+            status = transport_start(a);
+            if (status == SOLARIS_OK) { g->pending++; continue; }
+            egress_release(a);
         }
-        if (solaris_dns_lookup_terminal(status) || solaris_executor_now_ns(g->scope.owner) >= g->deadline) break;
+        g->upstream_id = a->upstream->id;
+        if (solaris_dns_lookup_terminal(status)) break;
     }
-    group_finish(g, status);
+    if (!g->settled && (!g->pending || solaris_dns_lookup_terminal(status))) group_finish(g, status);
 }
 static dns_group_t *find_group(solaris_dns_service_t *s, const solaris_dns_cache_key_t *key)
 {
@@ -701,8 +726,12 @@ static solaris_status_t group_create(solaris_dns_request_t *r, const solaris_dns
     if (!servers->upstream_count) return SOLARIS_ENOTSUP;
     uint64_t now = solaris_executor_now_ns(s->options.owner), duration = r->binding->view->options.query_timeout_ms * UINT64_C(1000000);
     if (now > UINT64_MAX - duration) return SOLARIS_EOVERFLOW;
-    dns_group_t *g = solaris_memory_allocate(s->options.budget, sizeof(*g)); if (!g) return SOLARIS_ENOMEM;
-    memset(g, 0, sizeof(*g)); g->service = s; g->view = r->binding->view; g->servers = servers; g->query = r->work_query;
+    size_t size = sizeof(dns_group_t) + servers->upstream_count * sizeof(dns_attempt_t);
+    dns_group_t *g = solaris_memory_allocate(s->options.budget, size); if (!g) return SOLARIS_ENOMEM;
+    memset(g, 0, size); g->service = s; g->view = r->binding->view; g->servers = servers; g->query = r->work_query;
+    g->attempt_count = servers->upstream_count;
+    for (size_t i = 0; i < g->attempt_count; i++)
+        g->attempts[i] = (dns_attempt_t){.group = g, .upstream = &servers->upstreams[i]};
     g->identity = r->options.view; g->keyed = keyed; if (keyed) g->key = *key;
     g->refresh = refresh; g->deadline = now + duration; g->epoch = s->epoch;
     solaris_status_t rc = solaris_scope_init(&g->scope, s->options.owner, group_cancelled, group_done, g);
@@ -741,7 +770,7 @@ static void begin_request(solaris_dns_request_t *r)
                 response = hit.wire;
             }
             if (hit.needs_refresh && !find_group(s, &key)) {
-                dns_group_t *refresh; if (group_create(r, role, &key, 1, 1, &refresh) == SOLARIS_OK) group_next(refresh);
+                dns_group_t *refresh; if (group_create(r, role, &key, 1, 1, &refresh) == SOLARIS_OK) group_start(refresh);
             }
             ready(r, status, status == SOLARIS_OK ? response : NULL, SOLARIS_DNS_SOURCE_CACHE, hit.stale, 0u); return;
         }
@@ -753,7 +782,7 @@ static void begin_request(solaris_dns_request_t *r)
         if (status != SOLARIS_OK) { ready(r, status, NULL, 0u, 0u, 0u); return; }
     }
     r->group = g; r->group_next = g->waiters; g->waiters = r; g->waiter_count++;
-    if (created) group_next(g);
+    if (created) group_start(g);
 }
 static void cancel_request(solaris_dns_request_t *r)
 {

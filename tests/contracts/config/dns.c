@@ -241,18 +241,67 @@ static void policy_contract(void) {
     CHECK(!proxy[2].egress_id && !solaris_config_dns_egress_lookup(image, 0));
     CHECK(policy[0].egress_id && solaris_config_dns_egress_lookup(image, policy[0].egress_id));
     solaris_config_release(image);
-    /* The proxy-server role (explicit, or inherited from upstream) and the
-     * bootstrap role must never egress through a name-addressed server. */
+    /* A written proxy-server or bootstrap list must never egress through a
+     * name-addressed server. */
     static const char *cycles[] = {
         DIRECT NODES "[DNS]\nenabled=true\nupstream=127.0.0.1\nproxy-upstream=tcp://127.0.0.2?egress=Named\n",
         DIRECT NODES "[DNS]\nenabled=true\nupstream=127.0.0.1\nproxy-upstream=tcp://127.0.0.2?egress=Mixed\n",
         DIRECT NODES "[DNS]\nenabled=true\nupstream=127.0.0.1\nproxy-upstream=127.0.0.3\n"
                      "bootstrap-upstream=tcp://127.0.0.2?egress=GLOBAL\n",
-        DIRECT NODES "[DNS]\nenabled=true\nupstream=tcp://127.0.0.1?egress=Named\n",
-        DIRECT NODES "[DNS]\nenabled=true\nupstream=tcp://127.0.0.1?egress=Named\nproxy-upstream=127.0.0.3\n",
+        DIRECT NODES "[DNS]\nenabled=true\nupstream=tcp://127.0.0.1?egress=Named\n"
+                     "bootstrap-upstream=tcp://127.0.0.2?egress=Named\n",
     };
     for (size_t i = 0; i < sizeof(cycles) / sizeof(*cycles); ++i)
         invalid(cycles[i], SOLARIS_EINVAL);
+    /* Unwritten roles never inherit a proxied upstream into direct-target,
+     * proxy-server or bootstrap lookups: those take direct-egress upstreams
+     * (a written direct-upstream first) or stay empty for the system
+     * resolver. Route lookups keep following upstream. */
+    enum { ROUTE = SOLARIS_DNS_ROUTE_TARGET - 1, DIRECT_ROLE = SOLARIS_DNS_DIRECT_TARGET - 1,
+           PROXY = SOLARIS_DNS_PROXY_SERVER - 1, BOOT = SOLARIS_DNS_BOOTSTRAP - 1, QUERY = SOLARIS_DNS_CLIENT_QUERY - 1 };
+    image = valid(DIRECT NODES "[DNS]\nenabled=true\nupstream=tcp://127.0.0.1?egress=Named\n");
+    dns = solaris_config_dns(image);
+    CHECK(dns->upstream_count[QUERY] == 1 && dns->upstream_count[ROUTE] == 1 &&
+          dns->upstreams[ROUTE] == dns->upstreams[QUERY]);
+    CHECK(!dns->upstream_count[DIRECT_ROLE] && !dns->upstream_count[PROXY] && !dns->upstream_count[BOOT]);
+    solaris_config_release(image);
+    image = valid(DIRECT NODES "[DNS]\nenabled=true\nupstream=tcp://127.0.0.1?egress=Named\nproxy-upstream=127.0.0.3\n");
+    dns = solaris_config_dns(image);
+    CHECK(dns->upstream_count[PROXY] == 1 && dns->upstreams[PROXY][0].address.ip[3] == 3);
+    CHECK(!dns->upstream_count[DIRECT_ROLE] && !dns->upstream_count[BOOT]);
+    solaris_config_release(image);
+    image = valid(DIRECT NODES "[DNS]\nenabled=true\n"
+                               "upstream=tcp://127.0.0.1?egress=Named,127.0.0.2,tcp://127.0.0.3?egress=Numeric,"
+                               "udp://127.0.0.4?egress=DIRECT\n");
+    dns = solaris_config_dns(image);
+    CHECK(dns->upstream_count[ROUTE] == 4 && dns->upstreams[ROUTE] == dns->upstreams[QUERY]);
+    for (size_t role = DIRECT_ROLE; role <= BOOT; ++role) {
+        const solaris_dns_upstream_t *u = dns->upstreams[role];
+        CHECK(dns->upstream_count[role] == 2 && u[0].address.ip[3] == 2 && u[1].address.ip[3] == 4);
+        CHECK(!u[0].egress_id && !u[1].egress_id && u[0].id == 2 && u[1].id == 4);
+        CHECK(dns->upstream_set_id[role] == role + 1);
+    }
+    solaris_config_release(image);
+    image = valid(DIRECT NODES "[DNS]\nenabled=true\nupstream=tcp://127.0.0.1?egress=Named,127.0.0.2\n"
+                               "direct-upstream=tcp://127.0.0.5?egress=Numeric,127.0.0.6\n");
+    dns = solaris_config_dns(image);
+    CHECK(dns->upstream_count[DIRECT_ROLE] == 2 && dns->upstreams[DIRECT_ROLE][0].egress_id);
+    for (size_t role = PROXY; role <= BOOT; ++role)
+        CHECK(dns->upstream_count[role] == 1 && dns->upstreams[role][0].address.ip[3] == 6);
+    solaris_config_release(image);
+    image = valid(DIRECT NODES "[DNS]\nenabled=true\nupstream=tcp://127.0.0.1?egress=Named,127.0.0.2\n"
+                               "direct-upstream=tcp://127.0.0.5?egress=Numeric\n");
+    dns = solaris_config_dns(image);
+    for (size_t role = PROXY; role <= BOOT; ++role)
+        CHECK(dns->upstream_count[role] == 1 && dns->upstreams[role][0].address.ip[3] == 2);
+    solaris_config_release(image);
+    /* Without a proxied upstream every unwritten role follows upstream. */
+    image = valid(DIRECT NODES "[DNS]\nenabled=true\nupstream=127.0.0.1,udp://127.0.0.2?egress=DIRECT\n"
+                               "direct-upstream=tcp://127.0.0.5?egress=Numeric\n");
+    dns = solaris_config_dns(image);
+    for (size_t role = ROUTE; role <= BOOT; ++role)
+        CHECK(role == DIRECT_ROLE || (dns->upstream_count[role] == 2 && dns->upstreams[role] == dns->upstreams[QUERY]));
+    solaris_config_release(image);
 #undef NODES
 #endif
 #undef ENABLED

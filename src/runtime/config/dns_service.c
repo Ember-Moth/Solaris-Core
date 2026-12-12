@@ -211,7 +211,11 @@ static void dns_init_view_options(solaris_config_request_t *request, const solar
         options->ipv6 = 0u;
     if (config)
         options->ipv6_wait_ms = config->ipv6_wait_ms;
-    options->allow_system_lookup = !network->strict_dns && (!config || !config->enabled);
+    /* Only a role left without upstreams reaches OS resolution: every role of
+     * a disabled [DNS], or an unwritten direct/proxy-server/bootstrap role
+     * whose `upstream` egresses only through proxies, when the host snapshot
+     * lists no DNS servers. Strict DNS never does (prepare fails instead). */
+    options->allow_system_lookup = !network->strict_dns;
     solaris_config_fakeip_wire_dns(request->manager, config, options);
 }
 static solaris_status_t dns_collect_system_upstreams(const solaris_network_snapshot_t *network,
