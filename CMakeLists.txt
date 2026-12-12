@@ -56,7 +56,15 @@ target_include_directories(solaris_core
     PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE src "${PROJECT_BINARY_DIR}/generated")
 target_compile_definitions(solaris_core PRIVATE SOLARIS_BUILDING_CORE)
-target_link_libraries(solaris_core PRIVATE ${SOLARIS_PRIVATE_LIBRARIES})
+# Static packages other than Windows are installed as one prelinked object.
+set(solaris_prelink_static OFF)
+if(NOT BUILD_SHARED_LIBS AND NOT WIN32)
+    set(solaris_prelink_static ON)
+    include(cmake/SolarisPrelink.cmake)
+    solaris_prelink_link_interface(solaris_core ${SOLARIS_PRIVATE_LIBRARIES})
+else()
+    target_link_libraries(solaris_core PRIVATE ${SOLARIS_PRIVATE_LIBRARIES})
+endif()
 set_target_properties(solaris_core PROPERTIES
     OUTPUT_NAME solaris EXPORT_NAME core
     C_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON
@@ -1504,7 +1512,9 @@ install(TARGETS solaris_core EXPORT SolarisTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-if(NOT BUILD_SHARED_LIBS)
+if(solaris_prelink_static)
+    solaris_prelink_install(solaris_core ${SOLARIS_PRIVATE_LIBRARIES})
+elseif(NOT BUILD_SHARED_LIBS)
     install(TARGETS ${SOLARIS_PRIVATE_LIBRARIES} EXPORT SolarisTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 endif()
 install(EXPORT SolarisTargets NAMESPACE Solaris:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Solaris)

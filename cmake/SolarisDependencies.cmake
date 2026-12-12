@@ -207,14 +207,25 @@ if("boringssl" IN_LIST SOLARIS_DEPENDENCIES)
     target_compile_definitions(crypto INTERFACE
         "$<BUILD_INTERFACE:BORINGSSL_PREFIX=solaris_bssl>"
         "$<BUILD_INTERFACE:ssl_session_st=solaris_bssl_ssl_session_st>")
-    # A C-only installed consumer has no C++ compiler metadata from which
-    # CMake could infer these libraries. Preserve the selected toolchain's
-    # C++ runtime dependency without exposing private crypto headers.
-    foreach(runtime IN LISTS CMAKE_CXX_IMPLICIT_LINK_LIBRARIES)
-        if(runtime MATCHES "^(stdc\\+\\+|c\\+\\+|c\\+\\+abi)$")
-            target_link_libraries(crypto "${runtime}")
+    # The C++ runtime that a C-only consumer of the installed static package
+    # must link: it has no C++ compiler metadata to infer it from. Keep it
+    # off crypto's link interface: the shared library already gets it from
+    # the C++ driver, and an extra -lc++ is the NDK's linker script for
+    # libc++_shared.so. On Android, name the configured STL instead.
+    set(SOLARIS_PACKAGE_CXX_RUNTIME)
+    if(ANDROID)
+        if(ANDROID_STL STREQUAL "c++_shared")
+            set(SOLARIS_PACKAGE_CXX_RUNTIME c++_shared)
+        else()
+            set(SOLARIS_PACKAGE_CXX_RUNTIME c++_static c++abi)
         endif()
-    endforeach()
+    else()
+        foreach(runtime IN LISTS CMAKE_CXX_IMPLICIT_LINK_LIBRARIES)
+            if(runtime MATCHES "^(stdc\\+\\+|c\\+\\+|c\\+\\+abi)$")
+                list(APPEND SOLARIS_PACKAGE_CXX_RUNTIME "${runtime}")
+            endif()
+        endforeach()
+    endif()
     if("tls" IN_LIST solaris_enabled_modules)
         list(APPEND SOLARIS_PRIVATE_LIBRARIES ssl)
     endif()
