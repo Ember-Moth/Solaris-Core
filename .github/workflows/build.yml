@@ -114,10 +114,20 @@ jobs:
           - direct: "ON"
             block: "ON"
             tproxy: "OFF"
+          # The TLS protocol set without XHTTP, then without HTTP/2 (also
+          # pruning Naive and DoH).
+          - direct: "ON"
+            block: "ON"
+            protocols: "ON"
+            xhttp: "OFF"
+          - direct: "ON"
+            block: "ON"
+            protocols: "ON"
+            http2: "OFF"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        if: matrix.shadowsocks == 'ON'
+        if: matrix.shadowsocks == 'ON' || matrix.protocols == 'ON'
         with:
           go-version: "1.27.0"
           # Cache Go modules and builds: test peers otherwise download every
@@ -135,9 +145,12 @@ jobs:
           -DSOLARIS_ENABLE_DNS_LISTENER=${{ matrix.dns_listener || 'ON' }}
           -DSOLARIS_ENABLE_DNS=${{ matrix.dns || 'ON' }}
           -DSOLARIS_ENABLE_TPROXY=${{ matrix.tproxy || 'ON' }}
-          -DSOLARIS_ENABLE_VLESS=OFF -DSOLARIS_ENABLE_SHADOWSOCKS=${{ matrix.shadowsocks || 'OFF' }}
-          -DSOLARIS_ENABLE_ANYTLS=OFF -DSOLARIS_ENABLE_SOCKS5=OFF
-          -DSOLARIS_ENABLE_PROXY_TRANSPORT=${{ matrix.shadowsocks || 'OFF' }} -DSOLARIS_ENABLE_TLS=OFF
+          -DSOLARIS_ENABLE_VLESS=${{ matrix.protocols || 'OFF' }}
+          -DSOLARIS_ENABLE_SHADOWSOCKS=${{ matrix.shadowsocks || matrix.protocols || 'OFF' }}
+          -DSOLARIS_ENABLE_ANYTLS=${{ matrix.protocols || 'OFF' }} -DSOLARIS_ENABLE_SOCKS5=${{ matrix.protocols || 'OFF' }}
+          -DSOLARIS_ENABLE_PROXY_TRANSPORT=${{ matrix.shadowsocks || matrix.protocols || 'OFF' }}
+          -DSOLARIS_ENABLE_TLS=${{ matrix.protocols || 'OFF' }}
+          -DSOLARIS_ENABLE_XHTTP=${{ matrix.xhttp || 'ON' }} -DSOLARIS_ENABLE_HTTP2=${{ matrix.http2 || 'ON' }}
       - name: Build
         run: cmake --build build --parallel
       - name: Verify registry, symbols, and installed consumer

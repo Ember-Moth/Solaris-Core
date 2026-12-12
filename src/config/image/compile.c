@@ -1,5 +1,6 @@
 #include "config/image/internal.h"
 #include "contracts/io/address.h"
+#include "contracts/io/network.h"
 #include "solaris_builtin_modules.h"
 #include <errno.h>
 #include <limits.h>
@@ -252,20 +253,27 @@ static void node_compile(cfg_context_t *c, cfg_node_t *map, size_t index) {
         cfg_fail(c, map, path, SOLARIS_EINVAL, "protocol requires address and port");
     else if (!module->address && (server || port))
         cfg_fail(c, server ? server : port, path, SOLARIS_EINVAL, "protocol takes no address or port");
+    /* A registered proxy network stays in the module view: the outbound and
+     * the network module own that schema. TCP is the core's default carrier. */
     cfg_node_t *network = get(map, "network");
+    size_t consumed = 4;
     if (network) {
         char full[256];
         path_field(full, path, "network");
         const char *carrier = text_field(c, map, "network", path, 0, 16, 1);
         if (!module->address)
             cfg_fail(c, network, full, SOLARIS_ENOTSUP, "field is unsupported for this protocol");
-        else if (carrier && *carrier && strcmp(carrier, "tcp"))
-            cfg_fail(c, network, full, SOLARIS_ENOTSUP, "only TCP carrier is implemented");
+        else if (carrier && *carrier && strcmp(carrier, "tcp")) {
+            if (solaris_proxy_network_find(carrier))
+                consumed = 3;
+            else
+                cfg_fail(c, network, full, SOLARIS_ENOTSUP, "carrier is unknown or disabled in this build");
+        }
     }
     int udp = bool_field(c, map, "udp-relay", path, module->udp_default);
     const char *const common[] = {"name", "type", "udp-relay", "network"};
     solaris_config_view_t view;
-    if (!module_view(c, map, path, common, sizeof(common) / sizeof(*common), &view))
+    if (!module_view(c, map, path, common, consumed, &view))
         return;
     /* The node is registered even when invalid, so references to it do not
      * cascade into further diagnostics; such an image is never published. */

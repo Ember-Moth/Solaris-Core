@@ -65,11 +65,22 @@ solaris_status_t solaris_proxy_config_compile(const solaris_config_view_t *view,
     return compile_endpoint(view, sink, mode, config);
 }
 
+static int listed(const char *name, const char *const *fields, size_t count)
+{
+    for (size_t i = 0; i < count; ++i)
+        if (!strcmp(name, fields[i])) return 1;
+    return 0;
+}
+static void append(const char **allowed, size_t *used, const char *const *fields, size_t count)
+{
+    /* Element copies: MSVC's C compiler reports C4090 for memcpy of these arrays. */
+    for (size_t i = 0; i < count; ++i) allowed[(*used)++] = fields[i];
+}
 solaris_status_t solaris_proxy_tls_config_check_fields(const solaris_config_view_t *view,
     const char *const *fields, size_t count, solaris_budget_t *budget, const solaris_config_sink_t *sink,
-    const solaris_tls_security_module_t **out)
+    solaris_proxy_profile_t *profile)
 {
-    *out = NULL;
+    *profile = (solaris_proxy_profile_t){0};
     const solaris_tls_security_module_t *security = NULL;
     if (view && view->kind == SOLARIS_CONFIG_MAP && view->value.map.fields) {
         for (size_t i = 0; i < view->value.map.count; ++i) {
@@ -82,30 +93,54 @@ solaris_status_t solaris_proxy_tls_config_check_fields(const solaris_config_view
             security = module;
         }
     }
-    *out = security;
-    if (!security) return solaris_config_check_fields(view, fields, count, sink);
-    if (security->field_count > SIZE_MAX / sizeof(*fields) ||
-        count > SIZE_MAX / sizeof(*fields) - security->field_count) return SOLARIS_EOVERFLOW;
-    const char **allowed = solaris_memory_allocate(budget, (count + security->field_count) * sizeof(*allowed));
+    profile->security = security;
+    /* The compiler leaves only a registered, non-TCP network in the view. */
+    solaris_status_t rc = SOLARIS_OK;
+    const solaris_config_view_t *selector = solaris_config_get(view, SOLARIS_PROXY_NETWORK_FIELD);
+    const solaris_proxy_network_module_t *network = NULL;
+    static const char *const selector_field[] = {SOLARIS_PROXY_NETWORK_FIELD};
+    if (selector) {
+        char name[17];
+        rc = solaris_config_string(view, SOLARIS_PROXY_NETWORK_FIELD, 0u, name, sizeof(name), sink);
+        if (rc == SOLARIS_OK && !listed(SOLARIS_PROXY_NETWORK_FIELD, fields, count))
+            rc = solaris_config_fail(sink, selector, SOLARIS_PROXY_NETWORK_FIELD, SOLARIS_ENOTSUP,
+                "proxy network is unsupported for this protocol");
+        else if (rc == SOLARIS_OK && !(network = solaris_proxy_network_find(name)))
+            rc = solaris_config_fail(sink, selector, SOLARIS_PROXY_NETWORK_FIELD, SOLARIS_ENOTSUP,
+                "carrier is unknown or disabled in this build");
+    }
+    profile->network = network;
+    size_t extra = (security ? security->field_count : 0u) + (network ? network->field_count : 0u) + 1u;
+    if (extra > SIZE_MAX / sizeof(*fields) || count > SIZE_MAX / sizeof(*fields) - extra) return SOLARIS_EOVERFLOW;
+    const char **allowed = solaris_memory_allocate(budget, (count + extra) * sizeof(*allowed));
     if (!allowed) return SOLARIS_ENOMEM;
-    /* Element copies: MSVC's C compiler reports C4090 for memcpy of these arrays. */
-    for (size_t i = 0; i < count; ++i) allowed[i] = fields[i];
-    for (size_t i = 0; i < security->field_count; ++i) allowed[count + i] = security->fields[i];
-    solaris_status_t rc = solaris_config_check_fields(view, allowed, count + security->field_count, sink);
+    size_t used = 0u;
+    append(allowed, &used, fields, count);
+    if (security) append(allowed, &used, security->fields, security->field_count);
+    if (network) append(allowed, &used, network->fields, network->field_count);
+    /* An unsupported selector was already reported at its own position. */
+    if (selector && !listed(SOLARIS_PROXY_NETWORK_FIELD, fields, count)) append(allowed, &used, selector_field, 1u);
+    rc = solaris_config_first(rc, solaris_config_check_fields(view, allowed, used, sink));
     solaris_memory_free(allowed);
     return rc;
 }
 solaris_status_t solaris_proxy_tls_config_compile(const solaris_config_view_t *view,
-    const solaris_config_sink_t *sink, solaris_proxy_tls_mode_t mode, const solaris_tls_security_module_t *security,
+    const solaris_config_sink_t *sink, solaris_proxy_tls_mode_t mode, const solaris_proxy_profile_t *profile,
     solaris_budget_t *budget, solaris_proxy_config_t *config)
 {
     memset(config, 0, sizeof(*config));
+    const solaris_tls_security_module_t *security = profile->security;
     if (security && mode == SOLARIS_PROXY_TLS_NONE)
         return solaris_config_fail(sink, view, NULL, SOLARIS_ENOTSUP, "outbound does not support TLS security profiles");
     config->security = security;
     solaris_status_t rc = compile_endpoint(view, sink, mode, config);
     if (security)
         rc = solaris_config_first(rc, security->compile(view, sink, budget, &config->auth_config));
+    if (profile->network) {
+        config->network = profile->network;
+        rc = solaris_config_first(rc, profile->network->compile(view, sink, config->tls, security != NULL,
+            budget, &config->network_config));
+    }
     return rc;
 }
 
@@ -115,6 +150,8 @@ void solaris_proxy_config_clear(solaris_proxy_config_t *config)
 {
     solaris_buffer_release(config->auth_config);
     config->auth_config = NULL;
+    if (config->network) config->network->free_config(config->network_config);
+    config->network = NULL; config->network_config = NULL;
 }
 
 solaris_status_t solaris_proxy_transport_init(const solaris_proxy_config_t *config,
@@ -135,12 +172,22 @@ solaris_status_t solaris_proxy_transport_init(const solaris_proxy_config_t *conf
         transport->auth_config = config->auth_config;
         solaris_proxy_transport_retain(transport);
     }
+    if (config->network) {
+        rc = config->network->create(config->network_config, services, transport, &transport->network_state);
+        if (rc != SOLARIS_OK) return rc;
+        transport->network = config->network;
+    }
     return SOLARIS_OK;
 }
 void solaris_proxy_transport_retain(const solaris_proxy_transport_t *transport)
 {
     if (transport->tls) solaris_tls_backend->retain_context(transport->tls);
     solaris_buffer_retain(transport->auth_config);
+    if (transport->network) transport->network->retain(transport->network_state);
+}
+void solaris_proxy_transport_retire(const solaris_proxy_transport_t *transport)
+{
+    if (transport->network) transport->network->retire(transport->network_state);
 }
 void solaris_proxy_transport_clear(solaris_proxy_transport_t *transport)
 {
@@ -149,12 +196,16 @@ void solaris_proxy_transport_clear(solaris_proxy_transport_t *transport)
     transport->security = NULL;
     solaris_buffer_release(transport->auth_config);
     transport->auth_config = NULL;
+    if (transport->network) transport->network->release(transport->network_state);
+    transport->network = NULL; transport->network_state = NULL;
 }
 solaris_status_t solaris_proxy_transport_open(void *context, solaris_executor_t *owner,
     const solaris_dialer_options_t *options, const solaris_address_t *peer,
     const solaris_stream_callbacks_t *callbacks, void *callback_context, solaris_stream_t **out)
 {
     solaris_proxy_transport_t *transport = context;
+    if (transport->network)
+        return transport->network->open(transport->network_state, options, callbacks, callback_context, out);
     if (transport->tls || transport->security) {
         solaris_tls_open_options_t tls_options = {0};
         if (transport->security) {
