@@ -6,7 +6,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | 能力 | 当前状态 | 任务/验收 |
 | --- | --- | --- |
 | Solaris C 生命周期、操作事件、状态 info、flush/destroy | 已实现；macOS arm64 本机验证 | M0-03 / G-LIFE |
-| 运行时事件与监听状态 | `on_event` 按 `kind` 区分操作完成、监听/包源自行失败（LISTENER）和健康检查改变选择（SELECTION）；只在控制 owner 投递并按监听合并，控制快照报告监听 ACTIVE/FAILED 与失败状态。包源失败经公开 SDK（FD 设备对端关闭）、选择变化经健康服务契约验证；socket 监听失败路径无可控注入，仅代码覆盖 | `runtime_events_sdk_contract` / `group_health_contract` |
+| 运行时事件与监听状态 | `on_event` 按 `kind` 区分操作完成、监听/包源自行失败（LISTENER）和策略组选择（SELECTION：每次 commit/apply 后各组一次 CONFIG 快照，之后健康检查的 HEALTH 变化，均带当前 `selected_id`）；只在控制 owner 投递并按监听合并，控制快照报告监听 ACTIVE/FAILED 与失败状态。包源失败经公开 SDK（FD 设备对端关闭）、选择快照与变化经公开 SDK 和健康服务契约验证；socket 监听失败路径无可控注入，仅代码覆盖 | `runtime_events_sdk_contract` / `group_health_contract` / `runtime_control_contract` / `group_acceptance_contract` |
 | 一次调用应用配置 | `solaris_engine_apply_config` 以单一操作完成 prepare + commit，可取消；两步接口保留 | `runtime_events_sdk_contract` / 配置宿主样例 |
 | ABI 版本与函数表 | `SOLARIS_ABI_VERSION`/`solaris_abi_version` 精确匹配，公开头文件指纹强制递增；`solaris_get_api` 返回由导出清单生成的全部函数表，供 dlopen 宿主单次 dlsym 使用。macOS 共享库经 dlopen 逐项核对；Windows LoadLibrary 未验证 | `dlopen_sdk_contract` / `abi_version_contract` |
 | 构建内容与日志文本 | `solaris_build_get_module` 列出启用的可裁剪模块及各注册表的配置词；`solaris_log_level_string/event_string` 返回静态文本 | `runtime_events_sdk_contract` |

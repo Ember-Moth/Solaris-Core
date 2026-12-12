@@ -1,7 +1,8 @@
 /* Public-SDK contract for the one-call apply, runtime events delivered through
- * on_event, live listener state in the control snapshot, build contents and
- * log text. A packet source whose host end disappears must surface as exactly
- * one LISTENER event and a FAILED listener, never as an operation. */
+ * on_event (including the selections a commit reports), live listener state
+ * in the control snapshot, build contents and log text. A packet source
+ * whose host end disappears must surface as exactly one LISTENER event and a
+ * FAILED listener, never as an operation. */
 #include <solaris/core.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -94,6 +95,24 @@ static void on_prepared(void *context, solaris_status_t status, solaris_prepared
         fprintf(stderr, "prepare: %d %s\n", (int)status, error->message);
     CHECK(status == SOLARIS_OK && prepared && !error);
     *(solaris_prepared_config_t **)context = prepared;
+}
+
+/* These configurations have one group, the generated GLOBAL (DIRECT, REJECT):
+ * every commit reports it once, on its first member. */
+static size_t global_snapshots(fixture_t *f, uint64_t global, uint64_t direct)
+{
+    size_t n = 0;
+    pthread_mutex_lock(&f->mutex);
+    for (size_t i = 0; i < f->count; ++i) {
+        const solaris_event_t *e = &f->events[i];
+        if (e->kind != SOLARIS_EVENT_SELECTION)
+            continue;
+        CHECK(e->selection_reason == SOLARIS_SELECTION_CONFIG && e->group_id == global && e->selected_id == direct);
+        CHECK(e->config_revision && e->selection_revision && !e->operation_id && !e->listener_id);
+        ++n;
+    }
+    pthread_mutex_unlock(&f->mutex);
+    return n;
 }
 
 static void wait_listener_events(fixture_t *f, size_t count)
@@ -230,6 +249,19 @@ int main(void)
     CHECK(listener.id == compiled.id && listener.source_generation);
     CHECK(listener.state == SOLARIS_LISTENER_ACTIVE && listener.last_error == SOLARIS_OK);
     CHECK(count_kind(&f, SOLARIS_EVENT_LISTENER, NULL) == 0);
+    solaris_control_snapshot_t *control = NULL;
+    solaris_group_info_t global;
+    solaris_config_node_info_t direct;
+    CHECK(solaris_engine_get_control_snapshot(engine, &control, NULL) == SOLARIS_OK);
+    CHECK(solaris_control_snapshot_get_group(control, 0, &global) == SOLARIS_OK && !strcmp(global.name, "GLOBAL"));
+    CHECK(solaris_control_snapshot_get_node(control, 0, &direct) == SOLARIS_OK && !strcmp(direct.name, "DIRECT"));
+    CHECK(global.selected_id == direct.id);
+    solaris_control_snapshot_release(control);
+    for (int i = 0; i < 500 && !global_snapshots(&f, global.id, direct.id); ++i)
+        nanosleep(&(struct timespec){.tv_nsec = 10000000}, NULL);
+    solaris_event_t snapshot;
+    CHECK(global_snapshots(&f, global.id, direct.id) == 1 && count_kind(&f, SOLARIS_EVENT_SELECTION, &snapshot) == 1);
+    CHECK(snapshot.config_revision == revision && snapshot.state == SOLARIS_ENGINE_RUNNING);
 
     /* Cancelling an apply never reports a committed revision as uncommitted.
      * The same device (fd number and revision) keeps the running source. */
@@ -299,7 +331,7 @@ int main(void)
     CHECK(solaris_engine_stop(engine, &id, NULL) == SOLARIS_OK);
     CHECK(solaris_engine_flush(engine, 10000, NULL) == SOLARIS_OK);
     CHECK(count_kind(&f, SOLARIS_EVENT_LISTENER, NULL) == 2);
-    CHECK(count_kind(&f, SOLARIS_EVENT_SELECTION, NULL) == 0);
+    CHECK(global_snapshots(&f, global.id, direct.id) >= 1);
     CHECK(solaris_engine_destroy(engine, NULL) == SOLARIS_OK);
     CHECK(close(pair[0]) == 0);
     solaris_config_release(image);

@@ -91,10 +91,14 @@ enum {
      * failure) and config_revision. It stays FAILED until a commit replaces
      * it; the control snapshot reports the same state. */
     SOLARIS_EVENT_LISTENER = 2,
-    /* Health checks changed a policy-group selection or its usable members:
-     * group_id (zero when several groups changed since the last event),
-     * config_revision and the new selection_revision. Host set_mode/select
-     * operations report through their OPERATION event instead. */
+    /* A policy-group selection, with config_revision and selection_revision.
+     * After each successful commit or apply: one event per group that has a
+     * selection (not load-balance), selection_reason CONFIG, group_id and
+     * selected_id its current member. Afterwards, when health checks change
+     * a selection or the usable members: selection_reason HEALTH, group_id
+     * (zero when several groups changed since the last event) and that
+     * group's selected_id (zero for load-balance or several groups). Host
+     * set_mode/select operations report through their OPERATION event. */
     SOLARIS_EVENT_SELECTION = 3
 };
 
@@ -112,6 +116,10 @@ typedef struct solaris_event {
     uint64_t selection_revision; /* SELECTION only. */
     uint64_t listener_id;        /* LISTENER only. */
     uint64_t group_id;           /* SELECTION only. */
+    uint64_t selected_id;        /* SELECTION only: node or group. */
+    /* SELECTION only: SOLARIS_SELECTION_CONFIG or SOLARIS_SELECTION_HEALTH
+     * (control.h), the same codes as solaris_group_info_t.selection_reason. */
+    uint32_t selection_reason;
 } solaris_event_t;
 
 /*

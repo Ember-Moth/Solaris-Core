@@ -208,9 +208,10 @@ stop 清空 active、关闭全部业务资源并使未提交候选失效；重�
 | --- | --- |
 | `SOLARIS_EVENT_OPERATION` | 操作完成：`operation_id`、`operation`、`status`、`config_revision` |
 | `SOLARIS_EVENT_LISTENER` | active 配置的监听 socket 或包源自行关闭（socket 错误、设备 EOF/错误）：`listener_id`、`status`（失败原因）、`config_revision` |
-| `SOLARIS_EVENT_SELECTION` | 健康检查改变了策略组选择或 FLOW 组可用成员：`group_id`（多个组同时变化时为 0）、`config_revision`、新的 `selection_revision` |
+| `SOLARIS_EVENT_SELECTION` | 策略组选择，均带 `config_revision` 与 `selection_revision`。每次 commit/apply 成功后，每个有选择的组（load-balance 除外）各一次：`selection_reason` 为 `SOLARIS_SELECTION_CONFIG`，`group_id`、`selected_id` 为该组及其当前成员。之后健康检查改变选择或 FLOW 组可用成员时：`selection_reason` 为 `SOLARIS_SELECTION_HEALTH`，`group_id`（多个组同时变化时为 0）与该组的 `selected_id`（load-balance 或多个组时为 0） |
 
-运行时事件同样只在控制 owner 上调用宿主，从不在 I/O worker 上调用。生产者只登记状态：每个监听最多欠一次通知，选择变化合并为一个摘要，一个控制节点按当前 active 配置统一投递，因此反复失败的设备不会造成排队或刷屏。属于已被替换配置的事件随之丢弃。宿主发起的 stop、reload 或 set_mode/select 不产生这类事件；它们由自己的 OPERATION 事件报告。运行时事件不是操作，flush 不等待它们；结束该配置的 stop 的事件之后不会再投递。
+运行时事件同样只在控制 owner 上调用宿主，从不在 I/O worker 上调用。生产者只登记状态：每个监听最多欠一次通知，选择变化合并为一个摘要，一个控制节点按当前 active 配置统一投递，因此反复失败的设备不会造成排队或刷屏。属于已被替换配置的事件随之丢弃。
+宿主因此可以只靠事件得知每份配置的初始选择：commit/apply 后的一组 CONFIG 事件报告投递时的最新状态，与它同时欠下的健康变化并入其中，不再单独报告；它与该提交的 OPERATION 事件之间没有先后保证。宿主发起的 stop 与 set_mode/select 不产生运行时事件，由自己的 OPERATION 事件报告。运行时事件不是操作，flush 不等待它们；结束该配置的 stop 的事件之后不会再投递。
 
 同样的状态可以轮询：控制快照中每个监听的 `state` 为 ACTIVE 或 FAILED，`last_error` 是首次失败的状态。FAILED 保持到某次提交替换该监听（例如提供新的设备与 `device_revision`）。已失败的包源不能被原样复用：以同一设备重新 prepare 返回 EAGAIN。
 

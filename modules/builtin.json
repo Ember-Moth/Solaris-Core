@@ -964,7 +964,7 @@
   ],
   "abi": {
     "version": 1,
-    "headers_sha256": "606ebb1e5670c2131947f543a057979c60069a759bd3872a34fbb19e0d5912d3"
+    "headers_sha256": "6bc1bbd0515969474d6e2c641949242bc63a854708dd39a8222e81c2d4adeb99"
   },
   "exports": [
     "solaris_engine_create",

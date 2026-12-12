@@ -147,6 +147,30 @@ static void connection(const solaris_connection_info_t *p)
         printf("%s%llu", i ? "," : "", (unsigned long long)p->hop_ids[i]);
     printf("]}");
 }
+/* SELECTION runtime events, kept until the 'E' command reports and clears
+ * them. Harnesses that never ask only lose the excess. */
+enum { SELECTION_EVENT_LIMIT = 256 };
+typedef struct selection_events
+{
+    atomic_flag lock;
+    size_t count, dropped;
+    solaris_event_t events[SELECTION_EVENT_LIMIT];
+} selection_events_t;
+static selection_events_t selection_events = {ATOMIC_FLAG_INIT, 0, 0, {{0}}};
+static void on_event(void *context, const solaris_event_t *event)
+{
+    (void)context;
+    if (event->kind != SOLARIS_EVENT_SELECTION)
+        return;
+    while (atomic_flag_test_and_set_explicit(&selection_events.lock, memory_order_acquire))
+    {
+    }
+    if (selection_events.count < SELECTION_EVENT_LIMIT)
+        selection_events.events[selection_events.count++] = *event;
+    else
+        selection_events.dropped++;
+    atomic_flag_clear_explicit(&selection_events.lock, memory_order_release);
+}
 /* Optional private acceptance harness extensions. The ordinary and installed
  * SDK consumer leave both macros undefined and use only public headers/APIs. */
 #ifndef SOLARIS_RUNTIME_DRIVER_CREATE
@@ -173,7 +197,8 @@ int main(void)
     options.io_workers = 2;
     options.io_resource_limit = 8192;
     options.buffer_limit_bytes = 64u * 1024u * 1024u;
-    CHECK(SOLARIS_RUNTIME_DRIVER_CREATE(&options, NULL, &engine, NULL) == SOLARIS_OK);
+    const solaris_host_t host = {.on_event = on_event};
+    CHECK(SOLARIS_RUNTIME_DRIVER_CREATE(&options, &host, &engine, NULL) == SOLARIS_OK);
     uint64_t id;
     uint64_t probe_id = 0;
     probe_completion_t probe = {0};
@@ -548,6 +573,25 @@ int main(void)
                    (unsigned long long)p->selection_revision, (unsigned long long)p->node_id,
                    (unsigned long long)p->connection_id, (unsigned long long)p->duration_ns,
                    (unsigned long long)p->bytes_read, (unsigned long long)p->bytes_written);
+        }
+        else if (header[0] == 'E')
+        {
+            while (atomic_flag_test_and_set_explicit(&selection_events.lock, memory_order_acquire))
+            {
+            }
+            printf("{\"status\":0,\"dropped\":%zu,\"events\":[", selection_events.dropped);
+            for (size_t i = 0; i < selection_events.count; ++i)
+            {
+                const solaris_event_t *e = &selection_events.events[i];
+                printf("%s{\"revision\":%llu,\"selection\":%llu,\"group\":%llu,\"selected\":%llu,"
+                       "\"reason\":%u}",
+                       i ? "," : "", (unsigned long long)e->config_revision,
+                       (unsigned long long)e->selection_revision, (unsigned long long)e->group_id,
+                       (unsigned long long)e->selected_id, e->selection_reason);
+            }
+            printf("]}\n");
+            selection_events.count = selection_events.dropped = 0;
+            atomic_flag_clear_explicit(&selection_events.lock, memory_order_release);
         }
         else if (header[0] == 'K')
         {

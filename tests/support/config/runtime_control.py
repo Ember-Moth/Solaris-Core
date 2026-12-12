@@ -82,6 +82,20 @@ class HeadPeer:
             pass
 
 
+def selection_events(runtime, count):
+    """SELECTION runtime events arrive after their operation; collect count of them."""
+    seen = []
+
+    def enough():
+        reply = runtime.command('E')
+        assert not reply['dropped'], reply
+        seen.extend(reply['events'])
+        return len(seen) >= count
+    wait_for(enough)
+    assert len(seen) == count, seen
+    return seen
+
+
 def probe(runtime, revision, target, peer, timeout=5000):
     return runtime.command('B', u64(revision, target, timeout) + peer.url.encode())['operation']
 
@@ -96,10 +110,17 @@ def test(binary):
     state = runtime.command('G')
     nodes = {node['name']: node['id'] for node in state['nodes']}
     groups = {group['name']: group for group in state['groups']}
-    route = groups['Route']['id']
+    route, everything = groups['Route']['id'], groups['GLOBAL']['id']
     direct, reject = nodes['DIRECT'], nodes['REJECT']
     assert groups['Route']['selected'] == direct
     assert groups['Route']['members'] == [direct, reject]
+    # GLOBAL: groups, then proxies, then DIRECT and REJECT; first member selected.
+    assert groups['GLOBAL']['members'] == [route, direct, reject] and groups['GLOBAL']['selected'] == route
+    # The commit reports every selectable group's current selection once.
+    initial = selection_events(runtime, 2)
+    assert sorted((e['group'], e['selected']) for e in initial) == sorted([(route, direct), (everything, route)])
+    assert all(e['reason'] == 1 and e['revision'] == revision and e['selection'] == state['selection']
+               for e in initial), initial
     original_selection = state['selection']
     stable = mode(runtime, revision, 1)
     assert stable['selection'] == original_selection
@@ -138,6 +159,12 @@ def test(binary):
     assert state['mode'] == 3
     group = next(g for g in state['groups'] if g['id'] == route)
     assert group['selected'] == direct and group['reason'] == 1
+    # Host mode/select operations raised none; the reload reports the
+    # migrated selections of the new configuration.
+    reloaded = selection_events(runtime, 2)
+    assert sorted((e['group'], e['selected']) for e in reloaded) == sorted([(route, direct), (everything, route)])
+    assert all(e['reason'] == 1 and e['revision'] == revision and e['selection'] == state['selection']
+               for e in reloaded), reloaded
     select(runtime, revision, route, reject)
     runtime.prepare(2, conf_config(http, socks, members='DIRECT'))
     revision = runtime.commit(2)['revision']
