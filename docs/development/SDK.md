@@ -25,11 +25,17 @@ find_package(Solaris CONFIG REQUIRED)
 target_link_libraries(my_host PRIVATE Solaris::core)
 ```
 
-包含 `<solaris/core.h>`，或按需包含 config/control/observe/probe/log/engine/error/version 头文件。静态安装的私有依赖归档需要一并保留，链接由导出目标完成；共享包包含其私有实现，不向宿主暴露 libuv 等私有依赖的 API。
+包含 `<solaris/core.h>`，或按需包含 config/control/observe/probe/log/engine/error/version 头文件。静态安装（Windows 除外）是单个预链接对象，私有依赖已在其中且不导出；Windows 的静态安装另含私有依赖归档，需要一并保留。两种情况下链接都由导出目标完成。共享包包含其私有实现，不向宿主暴露 libuv 等私有依赖的 API。
 
 ### 发布包
 
-推送 `v*` 标签后，`.github/workflows/release.yml` 以 Release 配置构建动态库与静态库：Linux x86_64/arm64、macOS arm64、Windows x86_64，以及交叉编译的 Android `arm64-v8a`/`x86_64`（API 28，兼容 16 KiB 页）和 iOS 真机/模拟器 arm64（iOS 15）。全部用 LLVM 编译：Linux 为 clang，Windows 为 clang-cl + Ninja + NASM（BoringSSL 保留 x86_64 汇编），Apple 与 Android 本就是 LLVM 工具链；常规 CI 用同样的编译器（共用 `.github/actions/llvm`）。每个包都用 `tests/consumer` 从安装目录构建一次，本机平台另外运行，交叉编译的只检查链接；再连同 `SHA256SUMS` 发布到同名 GitHub Release。包名为 `solaris-core-<版本>-<平台>-<shared|static>`，Windows 为 `.zip`，其余为 `.tar.gz`；内容即上面的安装前缀：`include/solaris`、`lib`（Windows 动态库在 `bin`）、`lib/cmake/Solaris` 与 `share/Solaris`（许可证与示例）。手动运行可指定已有标签补发。AAR、XCFramework 等平台打包仍归宿主（见[平台边界](CONFIGURATION_AND_SDK.md#7-平台边界)）。
+推送 `v*` 标签后，`.github/workflows/release.yml` 以 Release 配置构建动态库与静态库：Linux x86_64/arm64、macOS arm64、Windows x86_64，以及交叉编译的 Android `arm64-v8a`/`armeabi-v7a`/`x86_64`（API 28，兼容 16 KiB 页；不提供 32 位 x86）和 iOS 真机/模拟器 arm64（iOS 15）。全部用 LLVM 编译：Linux 为 clang，Windows 为 clang-cl + Ninja + NASM（BoringSSL 保留 x86_64 汇编），Apple 与 Android 本就是 LLVM 工具链；常规 CI 用同样的编译器（共用 `.github/actions/llvm`），并另外交叉编译 `armeabi-v7a`，及早发现 32 位问题。安装后先由 `scripts/verify/package.py` 检查库，再用 `tests/consumer` 从安装目录构建一次，本机平台另外运行，交叉编译的只检查链接；最后连同 `SHA256SUMS` 发布到同名 GitHub Release。包名为 `solaris-core-<版本>-<平台>-<shared|static>`，Windows 为 `.zip`，其余为 `.tar.gz`；内容即上面的安装前缀：`include/solaris`、`lib`（Windows 动态库在 `bin`）、`lib/cmake/Solaris` 与 `share/Solaris`（许可证与示例）。手动运行可指定已有标签补发；不指定标签时只构建、检查并保留为工作流产物，不发布。AAR、XCFramework 等平台打包仍归宿主（见[平台边界](CONFIGURATION_AND_SDK.md#7-平台边界)）。
+
+- **已剥离**：发布包用 `cmake --install --strip` 安装，库中不含调试信息（BoringSSL 在 Release 下也带 `-ggdb`），ELF 动态库也去掉了静态符号表。不另发未剥离的调试符号包；需要时用同一提交自行构建。
+- **Android 的 C++ 运行时**：以 `ANDROID_STL=c++_static` 构建，动态库静态链接 libc++，不依赖 `libc++_shared.so`；版本脚本只导出公开 API，libc++ 符号不外露。
+- **静态库是单个预链接对象**（Windows 除外）：安装时把 Solaris 与启用模块用到的私有依赖（libuv、BoringSSL、lwIP、nghttp2、llhttp、Brotli、BLAKE3）重定位链接（`ld -r`）为一个对象，`libsolaris.a` 只有这一个成员。其中只有公开 API（即动态库的导出表）保持全局：Apple 用 `-exported_symbols_list`，Linux/Android 用 `objcopy --keep-global-symbols`；其余符号都变为本地符号，所以宿主可以同时链接自己的 libuv、BoringSSL 等，也不会遇到同名成员。实现见 `cmake/SolarisPrelink.cmake`，只作用于安装，构建目录中的静态库不变。Apple 静态安装一次只含一种架构，多架构由宿主分别构建后用 lipo 或 XCFramework 合并。
+- **静态消费者要链接的库**：预链接对象仍引用系统库和 C++ 运行时（BoringSSL 含 C++ 代码）。`find_package(Solaris)` 得到的 `Solaris::core` 已带上它们，纯 C 工程也无需启用 C++：Linux 为 libuv 用到的 `pthread`/`dl`/`rt`、`Threads::Threads` 与 `stdc++`，Apple 为 `Threads::Threads` 与 `c++`，Android 为 `dl`、`c++_static` 与 `c++abi`（以安装包的 `SolarisTargets.cmake` 为准）。不用 CMake 时按此手动链接。
+- **Windows 静态包**保持原样：`solaris.lib` 加各私有依赖的 `.lib`，由导出目标一并链接；内部符号不隐藏，因为 COFF 工具链没有等价的重定位链接。Windows 的发布包不含调试信息（不生成 PDB），也不参与上面的库检查。
 
 ## 安装后的 C 配置宿主
 
