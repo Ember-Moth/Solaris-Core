@@ -36,7 +36,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | 双栈 TUN 入站 | `[Listener]` 的 `tun` 类型和 C SDK 的 FD/packet I/O，lwIP/system、跨 owner TCP/UDP bridge、异步路由、UDP/TCP DNS 劫持及 Fake-IP 恢复；Apple 提供 NetworkExtension utun FD 查找；native/Wintun 为内部接口。[限制与用法](TUN.md) | M3-T01/T02/T03/C01，实际 Extension/驱动待验收 |
 | Linux TPROXY 入站 | `tproxy` 数字地址监听，双栈 TCP/UDP、Fake-IP 与共用嗅探；宿主配置防火墙、策略路由和 socket mark。`SOLARIS_ENABLE_TPROXY=OFF` 裁剪；非 Linux 编译监听返回 ENOTSUP。[用法](CONFIGURATION_AND_SDK.md#linux-tproxy) | G-MODULE/G-DEVICE，真实转发由 Linux root opt-in 验收 |
 | TUN 嗅探 | HTTP/1 Host、TLS SNI、QUIC v1/v2 client Initial；Fake-IP 优先，UDP 只看首包，不解析 ECH 内层 SNI | M3-T04，公开 SDK 合成包测试与 RFC 向量 |
-| Android/Apple 系统 VPN 与薄绑定 | 尚未实现/真机未验证 | M3-05–M3-06 / G-DEVICE |
+| 平台接入（系统 VPN 服务、语言绑定、打包） | 由宿主实现，不属于本项目交付；内核提供 C SDK 的 FD/packet I/O、socket 策略回调与 Apple utun FD 查找，真机验收由宿主进行 | M3-05（内核侧） |
 | Provider、Geo/进程/逻辑规则、持久化 | 尚未实现（`RULE-SET` 宿主命名资源已随 CFG-06 交付，不含自动下载/Geo `.dat`/逻辑组合） | M4 / G-CONFIG/G-RELOAD |
 | 策略组与主动健康检查 | 原生 `select`、`url-test`、`fallback`、`load-balance` 独立模块；DAG 嵌套、时延滞回、故障切换、rendezvous hashing/源地址粘滞/每 worker 轮转；单一去重健康服务与公开 `check_now`、网络失效、健康/选择快照。已接纳 TCP/UDP plan 固定；不提供被动失败判定、TTL 粘滞表或选择持久化 | M4-02 / G-CONFIG/G-RELOAD/G-INTEROP |
 | 连接追踪与流量 | 接纳/握手/待路由/flow/association 记录、有界历史、公开按 ID/当前集合关闭并等待排空；USER/PROBE 逻辑分桶与独立物理 socket 汇总 | M1-07 / M2-05c / G-LIFE |

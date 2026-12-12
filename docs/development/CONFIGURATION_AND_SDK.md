@@ -552,12 +552,12 @@ packet callback 与控制事件独立管理线程和容量；库回调不假定�
 
 | 平台 | 宿主拥有 | 库提供 |
 | --- | --- | --- |
-| Android | VpnService、VPN 权限、系统 TUN、protect、网络与 UID 信息 | `libsolaris.so`、C SDK、JNI/AAR 或 P/Invoke 薄绑定 |
-| iOS/macOS | Network Extension、NEPacketTunnelFlow、VPN 生命周期 | `Solaris.xcframework`、module map/Swift 包装、packet callback |
+| Android | VpnService、VPN 权限、系统 TUN、protect、网络与 UID 信息，以及 JNI/AAR 等绑定与打包 | `libsolaris.so`、C SDK |
+| iOS/macOS | Network Extension、NEPacketTunnelFlow、VPN 生命周期，以及 Swift/ObjC 包装与 XCFramework 打包 | C 库与头文件、packet callback 或 utun FD |
 | Windows | Wintun、路由、DNS、物理接口与权限 | `solaris.dll`、header/import library、packet callback |
 | Linux | 系统 TUN、路由策略与权限 | 共享/静态库、fd 或 packet callback |
-| OpenHarmony | VPN Extension、TUN、保护与宿主事件循环 | `libsolaris.so`、C SDK、N-API/宿主薄绑定 |
+| OpenHarmony | VPN Extension、TUN、保护与宿主事件循环，以及 N-API 等绑定 | `libsolaris.so`、C SDK |
 
-证书信任、网络变化、进程查询和资源路径是明确的平台能力；不能假定所有平台共享同一系统证书路径或进程 API。实际平台能力与构建产物分别验证。
+平台接入的薄层（语言绑定、打包、系统 VPN 服务）由宿主实现，Solaris 的边界是 C ABI。证书信任、网络变化、进程查询和资源路径是明确的平台能力；不能假定所有平台共享同一系统证书路径或进程 API。实际平台能力与构建产物分别验证。
 
 早期 mihomo/libclash 调查保存在 [历史总体草案](../archive/2026-11-03/MIHOMO_LIBRARY_DESIGN.md)，作为技术资料，不定义 Solaris 原生配置或当前完成条件。

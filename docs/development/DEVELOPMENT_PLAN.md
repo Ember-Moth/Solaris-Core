@@ -30,7 +30,7 @@ Solaris Conf v1 与 M3 基础组件已合入 main。M3-01 当前验证安装宿�
 | M4–M6 | 已实现 M4-02 策略组与主动健康检查；M5-01 Trojan、M5-04 NaiveProxy，M5-02 的严格 ShadowTLS v3、共享 TLS REALITY、XHTTP/XMUX、WS/HTTP Upgrade/gRPC 与固定 Chrome 159 出站 TLS 指纹；M6-03/04 的 TCP 批量写、加密流同轮提交及真实 TUN 测量与 lwIP 调整已上线。其余按需求排期 | 策略/资源管理、协议/平台、性能；不以补齐第三方功能清单为目标。逐项状态见第 2 节阶段表 |
 | 新 SDK/生命周期/安装消费验收 | macOS arm64 原生配置验收通过 | 本次共享 99 项、静态安装/配置 6 项、裁剪 47 项、相关 ASan/UBSan 21 项；更早记录保留在对应阶段 |
 | 远端 CI | `f359e71` 起 Ubuntu 共享/静态 SDK、三种裁剪与 parser fuzz 通过；Windows MSVC 与 Linux ASan/TSan 的剩余失败随后修复 | CFG-05/06 与 DNS 合入后首轮远端矩阵暴露的 GCC/MSVC 诊断、Release 断言参数与 TCP 关闭原因丢失均已修复，后续以 [Actions](https://github.com/Ember-Moth/Solaris-Core/actions) 最新运行为准；本机验证只用 clang 与 MinGW GCC，MSVC 只能由 CI 确认 |
-| 代理协议互通、设备与性能验收 | M1 及 M5 已声明组合的常规互通通过；性能有本机/Linux VM 测量记录（[性能复盘](PERFORMANCE_REVIEW.md)），未做多核、能耗或真机测量；设备未验收 | 长重复 Xray UDP 存在独立控制端也可复现的外部限制，不宣称生产稳定性 |
+| 代理协议互通、设备与性能验收 | M1 及 M5 已声明组合的常规互通通过；性能有本机/Linux VM 测量记录（[性能复盘](PERFORMANCE_REVIEW.md)），未做多核、能耗或真机测量；平台接入与真机验收由宿主负责 | 长重复 Xray UDP 存在独立控制端也可复现的外部限制，不宣称生产稳定性 |
 
 本计划不承诺未经测量的工期和吞吐。各阶段按依赖与验收推进；普通开发不要求保留原接口兼容。
 
@@ -54,9 +54,9 @@ flowchart LR
 | M1 | 模块注册、统一 I/O、UDP association、至少两个 workers；新增协议不改通用层 | G-MODULE、G-LIFE、G-WORKER、基础 G-UDP/G-INTEROP | 已完成实现与本机功能验收，远端 CI 随后续提交覆盖；长重复限制见下文 |
 | M2 | 宿主加载配置、代理、切组、查询和关闭连接 | 原阶段 G-CONFIG/G-RELOAD/G-INTEROP | 原 YAML 范围已完成；控制与事务继续复用，记录见 5.11 |
 | CFG | Solaris Conf v1、统一类型模型和安装宿主 | 原生 G-CONFIG、G-RELOAD、安装消费 | 已完成实现与本机验收；远端 CI 随后续提交复验 |
-| M3 | 原生配置驱动 DNS/Fake-IP、双栈 TUN 与 Android/Apple VPN | G-CONFIG/G-LIFE/G-WORKER/G-UDP/G-DEVICE 的 M3 范围 | 部分完成：M3-01–04 的 DNS/DoT/DoH、Fake-IP 与检查点、双栈 TUN（lwIP/system）、DNS 劫持和嗅探已接线，Linux VM 以 root 验证真实 TUN 两种栈；M3-05 只有 C SDK 的 FD/packet I/O 与 Apple utun FD 查找，Android/Apple 薄桥、M3-06 中的平台后台/断网/重建补偿及 M3-07 真机验收未完成 |
+| M3 | 原生配置驱动 DNS/Fake-IP、双栈 TUN，以及宿主接入系统 VPN 所需的 C 接口 | G-CONFIG/G-LIFE/G-WORKER/G-UDP 的 M3 范围（G-DEVICE 由宿主承担） | 部分完成：M3-01–04 的 DNS/DoT/DoH、Fake-IP 与检查点、双栈 TUN（lwIP/system）、DNS 劫持和嗅探已接线，Linux VM 以 root 验证真实 TUN 两种栈；M3-05 的内核侧接口（C SDK 的 FD/packet I/O、socket 策略回调、Apple utun FD 查找）已提供；M3-06 的后台/断网/重建补偿需在宿主场景中回归。平台薄层（JNI/AAR、Swift/ObjC 包装、VpnService/NEPacketTunnelProvider）、移动端打包和真机验收归宿主，不在本项目 |
 | M4 | 有实际需求的策略、规则资源与状态存储 | 每项对应 G-CONFIG/G-RELOAD/G-INTEROP | 部分完成：M4-02 策略组与主动健康检查已实现（`RULE-SET` 宿主命名资源随 CFG-06 交付）；M4-01 资源获取与更新、M4-03 Geo/进程/逻辑规则、M4-04 持久化、M4-05 宿主回归未开始。不设全量第三方配置覆盖指标 |
-| M5 | 更多协议/传输与 Windows/Linux/OpenHarmony 集成 | 新增组合 G-INTEROP、各平台 G-BUILD/G-DEVICE | 部分完成：M5-01 Trojan、M5-04 NaiveProxy，M5-02 的 ShadowTLS v3、REALITY、XHTTP/XMUX、WS/HTTP Upgrade/gRPC 出站传输与 Chrome TLS 指纹已实现并经固定对端验证，另有 Linux TPROXY 入站；VMess、HTTP 出站，Restls/JLS/ECH 出站接入，以及 M5-03 平台宿主集成未开始 |
+| M5 | 更多协议/传输与 Windows/Linux/OpenHarmony 集成 | 新增组合 G-INTEROP、各平台 G-BUILD/G-DEVICE | 部分完成：M5-01 Trojan、M5-04 NaiveProxy，M5-02 的 ShadowTLS v3、REALITY、XHTTP/XMUX、WS/HTTP Upgrade/gRPC 出站传输与 Chrome TLS 指纹已实现并经固定对端验证，另有 Linux TPROXY 入站；VMess、HTTP 出站，Restls/JLS/ECH 出站接入；M5-03 中内核侧的平台后端按需补充，语言绑定与系统 VPN 集成归宿主 |
 | M6 | QUIC 等高级能力、栈扩展和有测量依据的性能策略 | 对应 G-INTEROP/G-DEVICE/G-PERF | 部分开始：M6-03/04 已完成本机与 Linux VM 的 1/2/4 worker 测量和首批优化（TCP 批量写、加密流同轮提交、真实 TUN 的大 MSS/本地快速重传/单次校验），见[性能复盘](PERFORMANCE_REVIEW.md)；M6-01 QUIC 系列、M6-02、TUN 栈多核扩展与能耗测量未开始 |
 
 门槛定义见 [测试规范](TESTING.md)。配置、协议、平台和性能分别声明已验证范围；阶段完成不代表任何第三方产品的功能等价。
@@ -794,8 +794,8 @@ M3 的交付目标是：仅使用安装后的 C SDK 与薄平台绑定，以 Sol
 | Fake-IP | 双栈地址池、排除、租约、DNS TTL 保留、TCP/UDP 恢复、歧义隔离、完整停止检查点 | M3 提供状态导入/导出与宿主示例；自动 profile 磁盘管理和崩溃恢复策略继续 M4 |
 | TUN | 复用已有 IP codec、lwIP/system、FD/packet/device backend，接入异步路由、跨 owner bridge、DNS 劫持与观测 | lwIP 仍为单个 stack owner；不增加 gVisor/mixed 栈，不宣称输入分片重组、完整 ICMP/PMTU 或线性多核加速 |
 | Sniff | 有界 HTTP/1 Host、TLS ClientHello SNI、QUIC v1/v2 client Initial 的可见 SNI；Fake-IP 恢复与 sniff 结果分开 | QUIC 仅用公开 Initial 密钥重组首个 UDP 数据报内的 CRYPTO，不猜测会话密钥；不识别 ECH 内层域名及任意应用协议 |
-| SDK/平台 | typed DNS/platform/tunnel API，Android FD/protect/JNI/AAR，Apple packet flow/module map/Swift/XCFramework，最小 VPN 宿主 | 权限、路由、系统 DNS、签名和 UI 属于宿主；Windows/Linux/OpenHarmony 完整 VPN 集成继续 M5 |
-| 验收 | 原生配置/类型模型一致性、公开安装宿主、故障/取消/重载、两 owner、设备与产物分层记录 | 本地 raw packet/模拟器/签名或链接不能替代实际 VPN 路由与真机结果 |
+| SDK/平台 | typed DNS/platform/tunnel C API：FD 与 packet I/O、protect 所需的 socket 策略回调、Apple utun FD 查找 | JNI/AAR、Swift/ObjC 包装、XCFramework/AAR 打包、VpnService/NEPacketTunnelProvider、权限、路由、系统 DNS、签名和 UI 都属于宿主；Windows/Linux/OpenHarmony 的系统 VPN 集成同样由宿主完成 |
+| 验收 | 原生配置/类型模型一致性、公开安装宿主、故障/取消/重载、两 owner、产物分层记录 | 本地 raw packet 与 Linux 真实 TUN 是内核侧证据；系统 VPN 路由与真机结果由宿主验收 |
 
 以下按原计划基线识别可复用内容与接线缺口；工作区已新增的组件需在 CFG-00 单独收口，不把该基线表视为最新构建/运行结果：
 
@@ -1002,20 +1002,20 @@ DNS server 变化可只失效相关 resolver cache；物理绑定失效需取消
 排空 bridge/transport/所有旧代及宿主 ACK → 释放 core FD 副本/attachment → 宿主释放 PFD、packet 队列及回调上下文 → 完成平台 stop。
 service owner 在所有依赖其回包/释放的对象结束后才能关闭；不得让 host 先关闭执行 protect completion 的队列，再让 core 永久等待该队列。
 
-| 平台 | 最小交付与宿主职责 | 验收边界 |
+| 平台 | 内核提供 | 宿主负责 |
 | --- | --- | --- |
-| Android | `libsolaris.so` + 薄 JNI/AAR；arm64-v8a 真机、x86_64 模拟器；最小 VpnService 负责授权、Builder 网络设置、PFD/protect/底层网络与前台生命周期 | JNI 不跨线程复用 JNIEnv，不重写核心配置/路由；逐个 so 和 AAR/APK 验证 16 KiB 页对齐；模拟器不替代真机 |
-| iOS | XCFramework iphoneos/arm64 与独立 iphonesimulator/arm64+x86_64 slice，module map/Swift/ObjC 薄桥及最小 NEPacketTunnelProvider | 公开 NEPacketTunnelFlow 交付裸 IP；宿主负责 entitlement/签名/授权/网络设置；不使用私有 KVC 获取 FD |
-| macOS | XCFramework macOS/arm64+x86_64；Extension packet flow 与合法 host utun FD 按实际路径分开声明 | universal 构建及双架构消费；native utun、Extension、system/lwIP 的设备证据分别记录 |
-| Windows/Linux/OpenHarmony | 保留当前 backend/契约/编译回归，平台接口不写进协议模块 | 完整系统 VPN、宿主绑定和设备声明继续 M5，不把 M3 的移动验证外推到这些平台 |
+| Android | `libsolaris.so`（arm64-v8a、x86_64，16 KiB 页对齐）与 C SDK：FD 模式 TUN、供宿主调用 `VpnService.protect` 的 socket 策略回调 | JNI/AAR 等绑定与打包、VpnService 授权与 Builder 网络设置、PFD/底层网络与前台生命周期、真机验收；绑定不跨线程复用 JNIEnv，不重写核心配置/路由 |
+| iOS | iphoneos 与 iphonesimulator 的 C 库与头文件；packet callback 与 FD 两种接入、`solaris_platform_find_utun` | Swift/ObjC 包装、XCFramework 打包、NEPacketTunnelProvider、entitlement/签名/授权/网络设置、真机验收；公开 NEPacketTunnelFlow 交付裸 IP，不使用私有 KVC 获取 FD |
+| macOS | arm64+x86_64 的 C 库；Extension packet flow 与合法 host utun FD 两种接入 | Extension 或 native utun 的宿主实现、打包与设备验收 |
+| Windows/Linux/OpenHarmony | 现有 device backend（Wintun、POSIX FD）、packet callback 与编译回归；平台接口不写进协议模块 | 系统 VPN 集成、语言绑定、打包与设备验收 |
 
 Android 的 protect-before-connect 与宿主 VPN 创建流程以 [VpnService 官方指南](https://developer.android.com/develop/connectivity/vpn) 为平台依据。
 Apple 使用公开 [packet flow 读取](https://developer.apple.com/documentation/networkextension/nepackettunnelflow/readpackets%28completionhandler%3A%29) 与
 [写入](https://developer.apple.com/documentation/networkextension/nepackettunnelflow/writepackets%28_%3Awithprotocols%3A%29) API；数据与地址族一一对应，回调队列由 bridge 管理。
 合法宿主已有 FD 仍可使用显式 framing 接口，但不假定 NetworkExtension 一定暴露这样的 FD。
 
-产物构建必须可复现，带固定依赖/许可证/私有符号及完整静态依赖闭包；移动宿主只消费安装包，不引用源码树的头文件或归档。
-Android/Apple 最小宿主只服务内核与生命周期验收，不加入订阅、账户、桌面网络管理器或产品 UI。
+库产物构建必须可复现，带固定依赖/许可证/私有符号及完整静态依赖闭包；宿主只消费安装包，不引用源码树的头文件或归档。
+平台薄层（语言绑定、移动端打包、系统 VPN 服务）和最小 VPN 宿主由宿主项目维护，本项目不提供。
 
 ### 6.9 工作包、依赖与并行安排
 
@@ -1026,9 +1026,9 @@ Android/Apple 最小宿主只服务内核与生命周期验收，不加入订阅
 | M3-02 加密 DNS 与网络 | a. TLS ALPN/nghttp2 codec；b. DoT/DoH；c. fallback；d. system snapshot/网络失效/依赖环 | DNS/transport/platform 接口；依赖 00/01，网络事件与 06 共用 | 身份验证、错误响应、请求隔离、取消/GOAWAY、无明文退化、无解析回环 |
 | M3-03 Fake-IP/DNAT | a. pool/lease；b. DNS 应答与排除；c. TCP/UDP 元数据与歧义 lane；d. sealed checkpoint | `src/dns/fakeip/`、flow/mapping；依赖 00/01，接线依赖 04 | 活动地址不误复用，所有声明 datagram 封装的回复归属正确，停止/重启边界可复现 |
 | M3-04 TUN 与 sniff | a. 有界 stream/packet bridge；b. stable attachment/异步 admission；c. DNS hijack；d. HTTP/TLS/QUIC sniff；e. 双 worker/观测 | `src/flow/`、TUN/stack、`src/policy/`；a 可与 DNS/pool 并行 | stack owner≠flow owner 实测；M2 固定 plan、半关闭、背压和最后关闭屏障保持成立 |
-| M3-05 SDK/平台 | a. platform/tunnel/DNS facade；b. Android/Apple 薄桥；c. 可搬迁产物与最小宿主 | `include/solaris/`、`src/api/`、平台/绑定/构建脚本；依赖 00、04，平台运行依赖 01–03/06 | 安装包独立消费；FD/token/packet 生命周期正确；各声明平台有单独设备证据 |
+| M3-05 SDK/平台 | a. platform/tunnel/DNS 的 C facade；b. 可搬迁的库产物（平台薄桥与最小宿主归宿主，不在本项目） | `include/solaris/`、`src/api/`、平台/绑定/构建脚本；依赖 00、04，平台运行依赖 01–03/06 | 安装包独立消费；FD/token/packet 生命周期正确；设备证据由宿主提供 |
 | M3-06 更新与恢复 | a. host plan/READY/CAS；b. 网络 revision；c. stop/drain；d. 后台/断网/重建补偿 | runtime/config 与平台宿主；依赖 00/04/05，复用 M2 operation/publication | 失败旧状态不伪成功、发布后取消不伪未应用、无旧回调复活新代、资源回收可核对 |
-| M3-07 完整验收 | a. 原生配置与独立对端；b. 安装 raw-packet 宿主；c. 故障矩阵；d. 移动设备/产物记录 | 测试骨架可提前；最终依赖 01–06 | 下列适用验收 ID 完成，兼容/SDK/TUN/运行时文档与代码一致 |
+| M3-07 完整验收 | a. 原生配置与独立对端；b. 安装 raw-packet 宿主；c. 故障矩阵；d. 库产物记录（移动设备验收归宿主） | 测试骨架可提前；最终依赖 01–06 | 下列适用验收 ID 完成，兼容/SDK/TUN/运行时文档与代码一致 |
 
 ```mermaid
 flowchart TD
@@ -1045,7 +1045,7 @@ flowchart TD
     T --> R[M3-06 更新与恢复]
     H --> R
     E --> R
-    R --> V[M3-05b至c 移动宿主与产物]
+    R --> V[M3-05b 库产物]
     V --> A[M3-07 完整验收]
     CEND[CFG-03与04 原生宿主及门禁] --> A
 ```
@@ -1055,7 +1055,7 @@ flowchart TD
 | 第一批 | 收口 DNS 组件并提供原生 role 需求 | 收口 lease/DNAT/bridge 并明确数据面语义 | 收口 platform/attachment/READY 契约 | 先完成 CFG-00/01；统一代际/预算/接口，不并行修改共享头/manifest |
 | 第二批 | DNS codec、UDP/TCP/cache | pool/lease 与无 I/O mapping | socket token、packet/stream bridge | 独立契约、分配失败与关闭屏障先通过，再接消费者 |
 | 第三批 | policy、DoT/DoH/bootstrap | TUN async route、DNS hijack/sniff、DNAT | SDK facade、host plan、network event | 接线按依赖推进；重点审查 strict TUN 无旁路与跨 owner 回收 |
-| 第四批 | 原生配置/模型一致性、DNS 独立对端 | raw packet/UDP/租约/重载故障矩阵 | Android/Apple 构建、最小宿主与设备 | 完成安装消费及逐项证据，缺设备明确保持待验收 |
+| 第四批 | 原生配置/模型一致性、DNS 独立对端 | raw packet/UDP/租约/重载故障矩阵 | 库产物与安装消费 | 完成安装消费及逐项证据；设备验收归宿主 |
 
 `modules/builtin.json`、CMake/依赖锁、公开头/导出、shared contracts、配置发布点和状态文档仍由单一集成负责人协调。
 DNS 测试 worker 不另建一套 operation 表，Fake-IP 不自行重建 TUN，平台 wrapper 不复制 DNS/路由语义。
@@ -1089,16 +1089,16 @@ DNS 测试 worker 不另建一套 operation 表，Fake-IP 不自行重建 TUN，
 | M3-P01 | Android真机授权/拒绝/撤销、真实FD/protect、双栈DNS/TCP/UDP、Wi-Fi↔蜂窝、前后台、服务重建、PFD与JNI引用释放 |
 | M3-P02 | Apple实际Extension packet flow/网络设置、includeAllNetworks/backend能力、睡眠/恢复、旧read回调、签名安装；macOS native路径独立记录 |
 | M3-P03 | 声明平台各至少30次启停、10次网络切换/断网恢复，16条TCP流与16个UDP关联连续10分钟；记录完整性/失败原因/FD与内存趋势，不冒称M6性能基准 |
-| M3-E01 | 仅安装SDK/绑定的宿主从.conf/类型化配置到DNS/Fake-IP/双栈TUN、控制/观测、失败与成功更新、停止/恢复；至少两flow owners |
+| M3-E01 | 仅安装SDK的宿主从.conf/类型化配置到DNS/Fake-IP/双栈TUN、控制/观测、失败与成功更新、停止/恢复；至少两flow owners |
 | M3-B01 | 共享/静态、TUN与backend/DNS-TLS裁剪、私有符号/许可证、Android ABI与页对齐、Apple slices/搬迁消费、相关sanitizers和新增fuzz |
 
-退出分为三层，但最终 M3 需要合并满足：
+退出分为三层：前两层属于本项目，第三层由宿主在其 VPN 实现上完成：
 
 - **核心功能就绪**：CFG-03/04 的原生入口、DNS、Fake-IP、bridge/TUN、更新/取消契约与公开 raw-packet 宿主通过；既有协议/生命周期回归保持。
-- **SDK/产物就绪**：Android/Apple 声明 ABI/slice、独立消费、网络与生命周期最小宿主齐备；编译/模拟结果单列。
-- **平台验收完成**：M3-P01/P02/P03 的声明设备实际通过，G-DEVICE 与 G-LIFE/G-WORKER/G-UDP/G-CONFIG/G-RELOAD 的 M3 范围有对应证据。
+- **SDK/产物就绪**：各平台 C 库产物可独立消费；编译/模拟结果单列。
+- **平台验收**：M3-P01/P02/P03 由宿主执行；本项目提供契约并修复宿主报告的内核问题，不以宿主的设备结果作为内核完成条件。
 
-没有真机时可完成前两层并标记设备待验收，不能把整个 M3 标记为平台完成。
+内核侧的 M3 以前两层为完成条件。
 本次仅完成计划与源码分析，不执行 TUN 创建、系统代理/路由/DNS 修改或设备授权；实际设备阶段按宿主/测试设备逐项确认后执行。
 
 ### 6.11 首批可执行工作
@@ -1185,7 +1185,7 @@ M4-02 本机验收（macOS arm64、AppleClang 21）：Debug 共享、Debug 静�
 | --- | --- | --- |
 | M5-01 | M5 | 已接入可裁剪 Trojan TCP/UDP，使用共享出站 TLS；`trojan_codec_contract`、`trojan_config_contract` 验证线格式边界与离线配置，`trojan_interop_contract` 经 `.conf` → SDK 对接固定 sing-box v1.12.12，验证双 worker TCP、UDP 多目的/双栈/域名及失败路径。HTTP outbound、VMess 等仍待逐项接入及 G-MODULE/G-INTEROP 验收 |
 | M5-02 | M5 | WS/gRPC/HTTP Upgrade/XHTTP，REALITY/ShadowTLS/Restls/JLS 与额外安全/指纹组合；按 TLS 补丁设计和独立对端逐项验收。已接入严格 ShadowTLS v3 流插件：SS AEAD/2022 TCP 与 UoT v2 经 `.conf` → SDK 对接固定 sing-box，负向用例验证握手失败不发送 SS 数据。共享 TLS REALITY 已接入并可独立裁剪：固定 Xray 验证 VLESS/XUDP 与 Vision 双向 raw，固定 sing-box v1.12.12 验证 AnyTLS/UoT；负向用例确认认证失败不发送代理数据。XHTTP/XMUX 已作为可裁剪的代理网络模块接入（仅 HTTP/2），VLESS 与 Trojan 可在 TLS/REALITY 上使用；WS、HTTP Upgrade 与 gRPC 已作为三个可裁剪的代理网络模块接入，记录见下。其余组合仍待逐项接入 |
-| M5-03 | M5 | Windows/Linux/OpenHarmony 宿主接口、绑定与产物；各平台独立构建和设备验收 |
+| M5-03 | M5 | Windows/Linux/OpenHarmony 的内核侧平台后端与库产物、各平台独立构建；语言绑定、系统 VPN 集成和设备验收归宿主 |
 | M5-04 | M5 | 已接入独立可裁剪的 NaiveProxy HTTP/2 出站（不含 HTTP/3/QUIC），复用 TLS、共享 HTTP/2 client、session pool、record filter 和 UoT v2；`naive_config_contract`、`naive_protocol_contract`、`naive_interop_contract` 验证离线配置、线路、多流、fast open 及固定 sing-box v1.12.12 的双向 UoT。共享 client 额外验证明文 h2c、TLS、流控、RST/GOAWAY；XHTTP 已作为第二个消费者接入。详见 [Naive HTTP/2 基线](TLS_BACKEND.md#naive-http2-connect)。Snell/SSR/WireGuard 等按明确宿主需求另排 |
 | M6-01 | M6 | QUIC backend、Hysteria2/TUIC/DoQ/HTTP3 等按实际需求顺序接入，不能绕过 socket/protect 服务 |
 | M6-02 | M6 | 额外链式代理、更多高级规则与协议组合；不突破公共依赖边界 |
