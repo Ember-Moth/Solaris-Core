@@ -20,6 +20,13 @@ typedef struct solaris_http2_client_options {
     solaris_dialer_options_t dialer;
     uint32_t profile;
     size_t max_streams; /* 0 uses 100 */
+    /* Largest encoded request header block, kept in one HEADERS frame.
+     * 0 uses SOLARIS_HTTP2_HEADER_BLOCK; at most SOLARIS_HTTP2_HEADER_BLOCK_MAX. */
+    size_t header_block;
+    /* Nonzero: PING after this long without a received frame and fail the
+     * connection with ETIMEDOUT when no ACK arrives within ping_timeout_ms
+     * (0 uses 15000). */
+    uint64_t keepalive_ms, ping_timeout_ms;
     /* A carrier can validate an already-open transport, e.g. TLS ALPN. */
     solaris_status_t (*check_carrier)(void *context, solaris_stream_t *carrier);
     void (*on_goaway)(void *context, int32_t last_stream_id, uint32_t error);

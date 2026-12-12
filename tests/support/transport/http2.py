@@ -103,7 +103,36 @@ def serve(conn, chrome):
     conn.sendall(frame(0, 0, 1, b'G' * 16384) + frame(0, 1, 1, b'G' * (GET_SIZE - initial - 16384)))
 
 
-def case(binary, tls_context=None, cert=None):
+def serve_keepalive(conn):
+    conn.sendall(frame(4, 0, 0, struct.pack('!HI', 4, 8192)))
+    assert exact(conn, len(PREFACE)) == PREFACE
+    assert read(conn) == (4, 0, 0, struct.pack('!HIHI', 2, 0, 6, 262144))
+    upload, headers = 0, False
+    while upload < 8192 or not headers:
+        kind, flags, stream, body = read(conn)
+        if kind == 1:
+            assert stream == 1 and not flags & 1
+            headers = True
+        elif kind == 0:
+            assert stream == 1 and not flags & 1
+            upload += len(body)
+    # A complete response, then NO_ERROR: the 24 KiB still queued is not needed.
+    conn.sendall(frame(4, 1, 0) + frame(1, 5, 1, status(200)) + frame(3, 0, 1, struct.pack('!I', 0)))
+    pings = []
+    try:
+        while True:
+            kind, flags, stream, body = read(conn)
+            if kind == 6 and not flags & 1:
+                pings.append(body)
+                if len(pings) == 1:
+                    conn.sendall(frame(6, 1, 0, body))
+            assert kind != 1, 'no request headers after the reset'
+    except (EOFError, ConnectionResetError):
+        pass
+    assert len(pings) == 2, pings
+
+
+def case(binary, tls_context=None, cert=None, keepalive=False):
     with socket.socket() as server, ExitStack() as stack:
         server.bind(('127.0.0.1', 0))
         server.listen(1)
@@ -111,6 +140,8 @@ def case(binary, tls_context=None, cert=None):
         command = [binary, str(server.getsockname()[1])]
         if cert:
             command.append(str(cert))
+        if keepalive:
+            command.append('keepalive')
         child = subprocess.Popen(command)
         try:
             conn = stack.enter_context(server.accept()[0])
@@ -118,7 +149,10 @@ def case(binary, tls_context=None, cert=None):
             if tls_context:
                 conn = stack.enter_context(tls_context.wrap_socket(conn, server_side=True))
                 assert conn.selected_alpn_protocol() == 'h2'
-            serve(conn, tls_context is not None)
+            if keepalive:
+                serve_keepalive(conn)
+            else:
+                serve(conn, tls_context is not None)
             assert child.wait(timeout=8) == 0
         finally:
             if child.poll() is None:
@@ -130,8 +164,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('binary')
     parser.add_argument('--tls', action='store_true')
+    parser.add_argument('--keepalive', action='store_true')
     args = parser.parse_args()
-    if not args.tls:
+    if args.keepalive:
+        case(args.binary, keepalive=True)
+    elif not args.tls:
         case(args.binary)
     else:
         with tempfile.TemporaryDirectory(prefix='solaris-http2-') as tmp:

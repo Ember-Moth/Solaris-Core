@@ -207,17 +207,90 @@ static void chrome_order(void)
     const solaris_http2_request_t request = {.headers = get, .header_count = sizeof(get) / sizeof(*get)};
     nghttp2_nv fields[SOLARIS_HTTP2_HEADER_COUNT];
     const char *const expected[] = {":method", ":authority", ":scheme", ":path", "x-sample"};
-    CHECK(solaris_http2_profile_headers(SOLARIS_HTTP2_CHROME_159, &request, fields) == SOLARIS_OK);
+    CHECK(solaris_http2_profile_headers(SOLARIS_HTTP2_CHROME_159, SOLARIS_HTTP2_HEADER_BLOCK, &request, fields) == SOLARIS_OK);
     for (size_t i = 0u; i < sizeof(expected) / sizeof(*expected); ++i) CHECK(!strcmp((const char *)fields[i].name, expected[i]));
     CHECK(fields[4].flags == NGHTTP2_NV_FLAG_NO_INDEX);
-    CHECK(solaris_http2_profile_headers(SOLARIS_HTTP2_DEFAULT, &request, fields) == SOLARIS_OK);
+    CHECK(solaris_http2_profile_headers(SOLARIS_HTTP2_DEFAULT, SOLARIS_HTTP2_HEADER_BLOCK, &request, fields) == SOLARIS_OK);
     CHECK(!strcmp((const char *)fields[0].name, ":path"));
+}
+/* Keepalive and RFC 9113 8.1: a PING after idle is answered once; the
+ * second is not and fails the connection. A NO_ERROR reset after a complete
+ * response ends the request without error and settles its pending body. */
+typedef struct keepalive {
+    solaris_executor_t *owner;
+    solaris_budget_t *budget;
+    solaris_test_event_t done;
+    solaris_address_t peer;
+    solaris_http2_client_t *client;
+    solaris_stream_t *stream;
+    int wrote, eof, closed;
+} keepalive_t;
+static void ka_written(void *context, solaris_status_t status)
+{ keepalive_t *k = context; CHECK(status == SOLARIS_OK && !k->wrote); k->wrote = 1; }
+static void ka_opened(void *context, solaris_stream_t *stream, solaris_status_t status)
+{
+    keepalive_t *k = context;
+    CHECK(status == SOLARIS_OK && stream == k->stream);
+    solaris_buffer_t *buffer = NULL;
+    CHECK(solaris_buffer_allocate(k->budget, 32768u, &buffer) == SOLARIS_OK);
+    memset(solaris_buffer_mutable_data(buffer), 'P', 32768u);
+    CHECK(solaris_buffer_set_length(buffer, 32768u) == SOLARIS_OK);
+    solaris_slice_t slice = {buffer, 0u, 32768u};
+    CHECK(solaris_stream_write(stream, &slice, ka_written, k) == SOLARIS_OK);
+    solaris_buffer_release(buffer);
+}
+static void ka_data(void *context, solaris_stream_t *stream, const solaris_buffer_t *buffer)
+{ (void)context; (void)stream; (void)buffer; CHECK(0); }
+static void ka_eof(void *context, solaris_stream_t *stream)
+{ keepalive_t *k = context; CHECK(stream == k->stream && !k->eof); k->eof = 1; }
+static void ka_closed(void *context, solaris_stream_t *stream, solaris_status_t status)
+{
+    keepalive_t *k = context;
+    CHECK(stream == k->stream && status == SOLARIS_OK && k->eof && k->wrote);
+    k->stream = NULL; k->closed = 1;
+}
+static const solaris_stream_callbacks_t ka_callbacks = {ka_opened, ka_data, ka_eof, NULL, ka_closed};
+static void ka_closing(void *context, solaris_status_t status)
+{ keepalive_t *k = context; CHECK(status == SOLARIS_ETIMEDOUT && k->closed); }
+static void ka_client_closed(void *context)
+{ keepalive_t *k = context; k->client = NULL; solaris_test_event_signal(&k->done); }
+static void ka_run(void *context, solaris_status_t status)
+{
+    keepalive_t *k = context;
+    CHECK(status == SOLARIS_OK);
+    solaris_http2_client_options_t options = {.peer = k->peer, .max_streams = 4u, .keepalive_ms = 300u,
+        .ping_timeout_ms = 400u, .on_closing = ka_closing, .on_close = ka_client_closed, .context = k};
+    solaris_dialer_options_init(&options.dialer);
+    options.dialer.open_timeout_ms = 5000u; options.dialer.pending_byte_limit = 65536u;
+    CHECK(solaris_http2_client_open(k->owner, &options, &k->client) == SOLARIS_OK);
+    solaris_http2_request_t request = {.headers = post, .header_count = sizeof(post) / sizeof(*post),
+        .flags = SOLARIS_HTTP2_REQUEST_BODY | SOLARIS_HTTP2_EARLY_OPEN};
+    CHECK(solaris_http2_request_open(k->client, NULL, &request, &ka_callbacks, k, &k->stream) == SOLARIS_OK);
+}
+static int keepalive(solaris_address_t peer)
+{
+    keepalive_t k = {.peer = peer};
+    CHECK(solaris_test_event_init(&k.done, 0u) == 0);
+    CHECK(solaris_budget_create(8u * 1024u * 1024u, NULL, &k.budget) == SOLARIS_OK);
+    const solaris_executor_options_t options = {.id = 1u, .queue_capacity = 32u, .resource_limit = 64u, .budget = k.budget};
+    CHECK(solaris_executor_create(&options, &k.owner) == SOLARIS_OK && solaris_executor_activate(k.owner, 1u) == SOLARIS_OK);
+    CHECK(solaris_executor_post(k.owner, ka_run, &k) == SOLARIS_OK);
+    solaris_test_event_wait(&k.done);
+    CHECK(solaris_executor_quiesce(k.owner) == SOLARIS_OK && solaris_executor_destroy(k.owner) == SOLARIS_OK);
+    CHECK(solaris_budget_used(k.budget) == 0u); solaris_budget_release(k.budget);
+    solaris_test_event_destroy(&k.done);
+    return 0;
 }
 int main(int argc, char **argv)
 {
     CHECK(argc == 2 || argc == 3);
     unsigned long port = strtoul(argv[1], NULL, 10);
     CHECK(port > 0ul && port <= (unsigned long)UINT16_MAX);
+    if (argc == 3 && !strcmp(argv[2], "keepalive")) {
+        solaris_address_t peer;
+        CHECK(solaris_address_parse("127.0.0.1", (uint16_t)port, &peer) == SOLARIS_OK);
+        return keepalive(peer);
+    }
     chrome_order();
     fixture_t f = {0};
     CHECK(solaris_address_parse("127.0.0.1", (uint16_t)port, &f.peer) == SOLARIS_OK);
