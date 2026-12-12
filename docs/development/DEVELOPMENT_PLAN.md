@@ -1004,7 +1004,7 @@ service owner 在所有依赖其回包/释放的对象结束后才能关闭；�
 
 | 平台 | 内核提供 | 宿主负责 |
 | --- | --- | --- |
-| Android | `libsolaris.so`（arm64-v8a、x86_64，16 KiB 页对齐）与 C SDK：FD 模式 TUN、供宿主调用 `VpnService.protect` 的 socket 策略回调 | JNI/AAR 等绑定与打包、VpnService 授权与 Builder 网络设置、PFD/底层网络与前台生命周期、真机验收；绑定不跨线程复用 JNIEnv，不重写核心配置/路由 |
+| Android | `libsolaris.so`（arm64-v8a、armeabi-v7a、x86_64，16 KiB 页对齐，静态链接 libc++）与 C SDK：FD 模式 TUN、供宿主调用 `VpnService.protect` 的 socket 策略回调 | JNI/AAR 等绑定与打包、VpnService 授权与 Builder 网络设置、PFD/底层网络与前台生命周期、真机验收；绑定不跨线程复用 JNIEnv，不重写核心配置/路由 |
 | iOS | iphoneos 与 iphonesimulator 的 C 库与头文件；packet callback 与 FD 两种接入、`solaris_platform_find_utun` | Swift/ObjC 包装、XCFramework 打包、NEPacketTunnelProvider、entitlement/签名/授权/网络设置、真机验收；公开 NEPacketTunnelFlow 交付裸 IP，不使用私有 KVC 获取 FD |
 | macOS | arm64+x86_64 的 C 库；Extension packet flow 与合法 host utun FD 两种接入 | Extension 或 native utun 的宿主实现、打包与设备验收 |
 | Windows/Linux/OpenHarmony | 现有 device backend（Wintun、POSIX FD）、packet callback 与编译回归；平台接口不写进协议模块 | 系统 VPN 集成、语言绑定、打包与设备验收 |
