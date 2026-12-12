@@ -142,7 +142,10 @@ static void connection(const solaris_connection_info_t *p)
     endpoint(&p->logical_target);
     printf(",\"dial\":");
     endpoint(&p->dial_target);
-    printf("}");
+    printf(",\"hops\":[");
+    for (uint32_t i = 0; i < p->hop_count; ++i)
+        printf("%s%llu", i ? "," : "", (unsigned long long)p->hop_ids[i]);
+    printf("]}");
 }
 /* Optional private acceptance harness extensions. The ordinary and installed
  * SDK consumer leave both macros undefined and use only public headers/APIs. */
@@ -382,7 +385,8 @@ int main(void)
                 CHECK(solaris_control_snapshot_get_node(held_control, i, &node) == SOLARIS_OK);
                 if (i)
                     putchar(',');
-                printf("{\"id\":%llu,\"udp\":%u,\"name\":", (unsigned long long)node.id, node.udp_enabled);
+                printf("{\"id\":%llu,\"udp\":%u,\"underlying\":%llu,\"name\":", (unsigned long long)node.id,
+                       node.udp_enabled, (unsigned long long)node.underlying_id);
                 quote(node.name);
                 printf(",\"type\":");
                 quote(node.type);

@@ -122,6 +122,7 @@ solaris_status_t solaris_config_get_node(const solaris_config_t *c, size_t i, so
     const solaris_config_node_t *n = &c->nodes[i];
     out->id = n->id;
     out->udp_enabled = n->udp_enabled;
+    out->underlying_id = n->underlying_id;
     (void)snprintf(out->name, sizeof(out->name), "%s", n->name);
     (void)snprintf(out->type, sizeof(out->type), "%s", n->type);
     return SOLARIS_OK;
@@ -176,6 +177,10 @@ const solaris_config_listener_t *solaris_config_listeners(const solaris_config_t
 uint64_t solaris_config_direct_target(const solaris_config_t *c)
 {
     return c ? c->direct_target : 0;
+}
+const struct solaris_config_chain *solaris_config_chain(const solaris_config_t *c)
+{
+    return c ? c->chain : NULL;
 }
 uint64_t solaris_config_global_target(const solaris_config_t *c)
 {

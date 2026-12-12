@@ -57,7 +57,7 @@ flowchart LR
 | M3 | 原生配置驱动 DNS/Fake-IP、双栈 TUN，以及宿主接入系统 VPN 所需的 C 接口 | G-CONFIG/G-LIFE/G-WORKER/G-UDP 的 M3 范围（G-DEVICE 由宿主承担） | 部分完成：M3-01–04 的 DNS/DoT/DoH、Fake-IP 与检查点、双栈 TUN（lwIP/system）、DNS 劫持和嗅探已接线，Linux VM 以 root 验证真实 TUN 两种栈；M3-05 的内核侧接口（C SDK 的 FD/packet I/O、socket 策略回调、Apple utun FD 查找）已提供；M3-06 的后台/断网/重建补偿需在宿主场景中回归。平台薄层（JNI/AAR、Swift/ObjC 包装、VpnService/NEPacketTunnelProvider）、移动端打包和真机验收归宿主，不在本项目 |
 | M4 | 有实际需求的策略、规则资源与状态存储 | 每项对应 G-CONFIG/G-RELOAD/G-INTEROP | 部分完成：M4-02 策略组与主动健康检查已实现（`RULE-SET` 宿主命名资源随 CFG-06 交付）；M4-01 资源获取与更新、M4-03 Geo/进程/逻辑规则、M4-04 持久化、M4-05 宿主回归未开始。不设全量第三方配置覆盖指标 |
 | M5 | 更多协议/传输与 Windows/Linux/OpenHarmony 集成 | 新增组合 G-INTEROP、各平台 G-BUILD/G-DEVICE | 部分完成：M5-01 Trojan、M5-04 NaiveProxy，M5-02 的 ShadowTLS v3、REALITY、XHTTP/XMUX、WS/HTTP Upgrade/gRPC 出站传输与 Chrome TLS 指纹已实现并经固定对端验证，另有 Linux TPROXY 入站；VMess、HTTP 出站，Restls/JLS/ECH 出站接入；M5-03 中内核侧的平台后端按需补充，语言绑定与系统 VPN 集成归宿主 |
-| M6 | QUIC 等高级能力、栈扩展和有测量依据的性能策略 | 对应 G-INTEROP/G-DEVICE/G-PERF | 部分开始：M6-03/04 已完成本机与 Linux VM 的 1/2/4 worker 测量和首批优化（TCP 批量写、加密流同轮提交、真实 TUN 的大 MSS/本地快速重传/单次校验），见[性能复盘](PERFORMANCE_REVIEW.md)；M6-01 QUIC 系列、M6-02、TUN 栈多核扩展与能耗测量未开始 |
+| M6 | QUIC 等高级能力、栈扩展和有测量依据的性能策略 | 对应 G-INTEROP/G-DEVICE/G-PERF | 部分开始：M6-03/04 已完成本机与 Linux VM 的 1/2/4 worker 测量和首批优化（TCP 批量写、加密流同轮提交、真实 TUN 的大 MSS/本地快速重传/单次校验），见[性能复盘](PERFORMANCE_REVIEW.md)；M6-02 的 TCP/UDP 代理链已交付（见 M6-02 记录）；M6-01 QUIC 系列、M6-02 其余高级规则与协议组合、TUN 栈多核扩展与能耗测量未开始 |
 
 门槛定义见 [测试规范](TESTING.md)。配置、协议、平台和性能分别声明已验证范围；阶段完成不代表任何第三方产品的功能等价。
 
@@ -495,7 +495,7 @@ M2-01a 先冻结受支持字段表：重复 key、merge 覆盖次序、非字符
 
 未知字段按层处理：影响协议/传输/路由/监听的未知或未实现项拒绝；`external-controller`、`external-ui`、`secret`
 识别后报告库模式不执行；模板/扩展节点按固定参考支持 anchor 承载，不能一律拒绝全部未知顶层 key；模块私有字段保持严格白名单。
-M2 的平面 select 只引用已编译节点；嵌套组和 dialer-proxy 在未实现时明确拒绝，不仅检测循环后就标为可用。
+M2 的平面 select 只引用已编译节点；嵌套组和 dialer-proxy 在未实现时明确拒绝，不仅检测循环后就标为可用。嵌套组已在 M4-02 实现；链式拨号由 M6-02 的 `underlying-proxy`（可裁剪的 `proxy_chain` 模块）提供，节点与组的混合引用环在编译时拒绝。
 
 ### 5.4 路由、UDP 与控制更新规则
 
@@ -1188,13 +1188,22 @@ M4-02 本机验收（macOS arm64、AppleClang 21）：Debug 共享、Debug 静�
 | M5-03 | M5 | Windows/Linux/OpenHarmony 的内核侧平台后端与库产物、各平台独立构建；语言绑定、系统 VPN 集成和设备验收归宿主 |
 | M5-04 | M5 | 已接入独立可裁剪的 NaiveProxy HTTP/2 出站（不含 HTTP/3/QUIC），复用 TLS、共享 HTTP/2 client、session pool、record filter 和 UoT v2；`naive_config_contract`、`naive_protocol_contract`、`naive_interop_contract` 验证离线配置、线路、多流、fast open 及固定 sing-box v1.12.12 的双向 UoT。共享 client 额外验证明文 h2c、TLS、流控、RST/GOAWAY；XHTTP 已作为第二个消费者接入。详见 [Naive HTTP/2 基线](TLS_BACKEND.md#naive-http2-connect)。Snell/SSR/WireGuard 等按明确宿主需求另排 |
 | M6-01 | M6 | QUIC backend、Hysteria2/TUIC/DoQ/HTTP3 等按实际需求顺序接入，不能绕过 socket/protect 服务 |
-| M6-02 | M6 | 额外链式代理、更多高级规则与协议组合；不突破公共依赖边界 |
+| M6-02 | M6 | 链式代理已交付：`underlying-proxy` 经节点或组拨号，TCP 与原生 UDP 均可多跳（记录见下）。更多高级规则与协议组合待定；不突破公共依赖边界 |
 | M6-03 | M6 | 串行栈瓶颈测量、可隔离/分片栈后端验证及 worker 分配优化 |
 | M6-04 | M6 | 1/2/4 workers、普通/批量 I/O、单流/多流/Mux 性能测量；以数据确定默认值与预算 |
 
 M5-01 Trojan 本机验收（macOS arm64、AppleClang 21）：Debug 共享、Debug 静态及 ASan/UBSan 完整测试各 124 项；Release 构建和三个 Trojan 契约通过。单独关闭 Trojan、关闭 TLS 及 CI 六种模块裁剪均验证；未运行 Windows/MSVC 或 Linux 原生测试。
 
 M5-04 Naive 本机验收（macOS arm64、AppleClang 21）：Debug 共享、Debug 静态、ASan/UBSan 和 Release 均通过 147 项测试。经 `.conf` → SDK 对接未修改的固定 sing-box，覆盖同载体并发 TCP、双向 UoT v2 与错误凭据；受控对端验证每条 CONNECT 都可提前发 DATA，以及 ALPN、截断帧和载体故障。尚无 Windows/MSVC、Linux 原生运行或真实 NaiveProxy/Caddy 的证据。
+
+M6-02 代理链（2026-12-12）：新增可裁剪模块 `proxy_chain`（`SOLARIS_ENABLE_PROXY_CHAIN`），由 `chain_config` 与 `chain_runtime` 两个单符号能力登记。
+载体契约增加数据报工厂（`solaris_datagram_factory_t`）与 `solaris_outbound_stream_carrier/datagram_carrier`，SS 原生 UDP、SOCKS5 UDP 经它们发送，DNS 上游出口改用同一对函数。
+离线编译解析 `underlying-proxy`、拒绝节点/组混合引用环、校验各跳能力并生成“每条路径一个实例”的布局；worker 按布局创建实例并对承载实例持模块租约；取 plan 时用路由的控制视图选择下层组。
+公开 ABI 升为 2：节点信息增加 `underlying_id`，连接记录增加 `hop_ids`/`hop_count` 与 `SOLARIS_CONNECTION_HOP_LIMIT`，导出不变。链式节点的 DNS 依赖按第一跳计算。
+验证（macOS arm64，Homebrew Clang）：`config_chain_contract` 覆盖解析、环（节点、组、GLOBAL）、无效目标、深度、实例上限、原生 UDP 下层要求、DNS 依赖和裁剪后的 ENOTSUP；`chain_runtime_contract` 以进程内 SOCKS5 对端验证每路径实例、plan 固定、服务器名原样交给首跳、只有经 DIRECT 的路径做本地查询、宿主策略只见首跳 socket 以及载体围栏；
+`runtime_chain_contract` 经 `.conf` → SDK 对接固定 sing-box v1.12.12 与 Xray v26.10.31，覆盖两跳 TCP（SS → VLESS、SOCKS5 → Trojan）、流上 UDP（VLESS XUDP、Trojan UDP、SS UoT v2、AnyTLS UoT）、原生 UDP（SOCKS5 → SS、SS → SOCKS5）、三跳 SOCKS5 → SS → Trojan、组下层切换只影响新流、中间跳失败、测速与 url-test 健康经整条链、中途关闭与重载；宿主网络为严格 DNS，验证链式节点从不本地查询服务器名（未链式的对照会查询）。
+本机结果：Debug 共享库 167/167，关闭 `proxy_chain` 的构建 165/165（实现符号不进入库，字段报 ENOTSUP），ASan/UBSan 167/167；`runtime_chain_contract` 连续 5 次通过。
+未覆盖：Naive 作为链上出口、REALITY/XHTTP/WS/gRPC 与链的组合（共用同一载体入口，未单独互通）、Linux/Windows 与远端 CI。
 
 M5-02 XHTTP/XMUX（2026-12-11）：新增代理网络注册表（`src/contracts/io/network.h`，builtin.json 的 `proxy_network`），通用编译器只把已登记的 `network=` 值留给出站，
 共享 proxy transport 校验/编译网络字段并在打开时改走网络流；VLESS、Trojan 列出 `network` 即可使用，协议层无 XHTTP 分支。`src/transport/xhttp/` 按固定 Xray v26.10.31 实现

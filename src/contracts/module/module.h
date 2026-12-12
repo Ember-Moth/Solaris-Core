@@ -25,6 +25,11 @@ typedef struct solaris_module_services {
     /* Optional carrier injection for stream-based modules. Null open uses
      * the physical dialer. Its context outlives every dependent channel. */
     solaris_stream_factory_t carrier;
+    /* Optional datagram carrier for protocols whose UDP leaves as real
+     * datagrams (SS native UDP, SOCKS5 UDP ASSOCIATE). Null open uses the
+     * physical socket; a non-null one never needs local server resolution.
+     * Same lifetime rule as carrier. */
+    solaris_datagram_factory_t datagram;
     /* Shared across workers/configuration generations; channels retain it.
      * Required by protocols with connection-independent replay state. */
     solaris_replay_store_t *replay;
@@ -41,8 +46,11 @@ typedef struct solaris_module_services {
 } solaris_module_services_t;
 
 /* Bits of solaris_outbound_module_t.requirements for a compiled configuration:
- * TRUST needs services->trust (host PEM), REPLAY needs services->replay. */
-enum { SOLARIS_MODULE_REQUIRES_TRUST = 1u, SOLARIS_MODULE_REQUIRES_REPLAY = 2u };
+ * TRUST needs services->trust (host PEM), REPLAY needs services->replay.
+ * DATAGRAM is not host input: with udp-relay the configuration sends real
+ * datagrams through services->datagram, so an underlying proxy must relay UDP. */
+enum { SOLARIS_MODULE_REQUIRES_TRUST = 1u, SOLARIS_MODULE_REQUIRES_REPLAY = 2u,
+       SOLARIS_MODULE_REQUIRES_DATAGRAM = 4u };
 
 /* Descriptors and their strings have process lifetime. compile runs once, at
  * offline configuration compile, with no network, file, certificate or host

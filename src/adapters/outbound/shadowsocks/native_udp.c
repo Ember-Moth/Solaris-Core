@@ -12,6 +12,7 @@ typedef struct ss_udp {
     solaris_resolve_t *resolve;
     solaris_ss_packet_t *codec;
     solaris_dialer_options_t options;
+    solaris_datagram_factory_t factory; /* open: an underlying proxy carries the datagrams */
     solaris_datagram_callbacks_t callbacks;
     solaris_address_t server;
     solaris_io_snapshot_t stats;
@@ -70,7 +71,9 @@ static void carrier_packet(void *context, solaris_datagram_t *carrier,
 {
     (void)carrier; ss_udp_t *udp = context;
     if (udp->scope.cancelled || !udp->reading) return;
-    if (!solaris_address_equal(source, &udp->server)) { udp->stats.dropped_packets++; return; }
+    /* Through a proxy chain the server may answer from its resolved address;
+     * the AEAD codec still authenticates every packet. */
+    if (udp->factory.open == NULL && !solaris_address_equal(source, &udp->server)) { udp->stats.dropped_packets++; return; }
     solaris_buffer_t *plain = NULL; solaris_address_t peer;
     solaris_status_t rc = solaris_ss_packet_decode(udp->codec, solaris_buffer_data(buffer), solaris_buffer_length(buffer), &peer, &plain);
     if (rc == SOLARIS_OK) {
@@ -94,7 +97,7 @@ static solaris_status_t open_carrier(ss_udp_t *udp)
     solaris_dialer_options_t options = udp->options;
     if (options.pending_byte_limit > (UINT32_MAX - 65536u) / 2u) return SOLARIS_EINVAL;
     options.pending_byte_limit = options.pending_byte_limit * 2u + 65536u;
-    solaris_status_t rc = solaris_dialer_open_datagram(udp->scope.owner, &options, udp->server.family,
+    solaris_status_t rc = solaris_datagram_carrier_open(&udp->factory, udp->scope.owner, &options, udp->server.family,
         &carrier_callbacks, udp, &udp->carrier);
     if (rc == SOLARIS_OK) solaris_scope_retain(&udp->scope);
     return rc;
@@ -153,8 +156,8 @@ static solaris_status_t local(void *state, solaris_address_t *out)
 { ss_udp_t *udp = state; return udp->carrier == NULL ? SOLARIS_ECLOSED : solaris_datagram_local_address(udp->carrier, out); }
 static const solaris_datagram_ops_t ops = {send, reading, close_datagram, snapshot, local};
 static uint64_t packet_clock(void *context) { return solaris_executor_now_ns(context); }
-solaris_status_t solaris_ss_udp_open(solaris_executor_t *owner, const solaris_dialer_options_t *options,
-    const solaris_address_t *server, const solaris_ss_parameters_t *parameters,
+solaris_status_t solaris_ss_udp_open(solaris_executor_t *owner, const solaris_datagram_factory_t *factory,
+    const solaris_dialer_options_t *options, const solaris_address_t *server, const solaris_ss_parameters_t *parameters,
     const solaris_datagram_callbacks_t *callbacks, void *context, solaris_datagram_t **out)
 {
     if (out == NULL) return SOLARIS_EINVAL;
@@ -166,6 +169,7 @@ solaris_status_t solaris_ss_udp_open(solaris_executor_t *owner, const solaris_di
     if (udp == NULL) return SOLARIS_ENOMEM;
     memset(udp, 0, sizeof(*udp));
     udp->callbacks = *callbacks; udp->context = context; udp->server = *server; udp->reading = 1;
+    if (factory != NULL) udp->factory = *factory;
     udp->datagram = (solaris_datagram_t){&ops, udp, owner}; udp->stats.max_message_bytes = SS_UDP_MAX;
     solaris_status_t rc = solaris_dialer_options_normalize(options, &udp->options);
     if (rc == SOLARIS_OK) rc = solaris_ss_packet_create(solaris_executor_budget(owner), parameters, packet_clock, owner, &udp->codec);
@@ -178,7 +182,8 @@ solaris_status_t solaris_ss_udp_open(solaris_executor_t *owner, const solaris_di
     rc = solaris_deadline_start(owner, udp->options.open_timeout_ms, timed_out, udp, &udp->deadline);
     if (rc != SOLARIS_OK) { close_status(udp, rc); return rc; }
     solaris_scope_retain(&udp->scope);
-    if (server->family == SOLARIS_ADDRESS_DOMAIN) {
+    /* A chained carrier takes the server name as is: no local lookup. */
+    if (server->family == SOLARIS_ADDRESS_DOMAIN && udp->factory.open == NULL) {
         rc = solaris_resolve_start(owner, server, 0u, resolved, udp, &udp->resolve);
         if (rc == SOLARIS_OK) solaris_scope_retain(&udp->scope);
     } else rc = open_carrier(udp);

@@ -18,6 +18,7 @@ typedef struct ss_outbound {
     solaris_ss_parameters_t parameters;
     solaris_stream_plugin_config_t plugin;
     solaris_tls_context_t *trust;
+    solaris_datagram_factory_t datagram;
     int retired, uot;
 } ss_outbound_t;
 static uint32_t capabilities(void *state) { return ((ss_outbound_t *)state)->retired ? 0u : SS_CAPS; }
@@ -61,7 +62,7 @@ static solaris_status_t open_datagram(void *state, uint32_t family,
         solaris_stream_factory_t carrier = {.context = ss, .open = open_carrier};
         return solaris_uot_open(ss->outbound.owner, &carrier, &ss->transport.dialer, callbacks, context, out);
     }
-    return solaris_ss_udp_open(ss->outbound.owner, &ss->transport.dialer, &ss->transport.server,
+    return solaris_ss_udp_open(ss->outbound.owner, &ss->datagram, &ss->transport.dialer, &ss->transport.server,
         &ss->parameters, callbacks, context, out);
 }
 static void retire(void *state) { ((ss_outbound_t *)state)->retired = 1; }
@@ -99,7 +100,8 @@ static solaris_status_t compile(const solaris_config_view_t *view, const solaris
 static uint32_t requirements(const void *compiled)
 {
     const ss_config_t *config = compiled;
-    return SOLARIS_MODULE_REQUIRES_REPLAY | (config->plugin.module ? config->plugin.module->requirements : 0u);
+    return SOLARIS_MODULE_REQUIRES_REPLAY | (config->uot ? 0u : SOLARIS_MODULE_REQUIRES_DATAGRAM) |
+        (config->plugin.module ? config->plugin.module->requirements : 0u);
 }
 static void free_config(void *state)
 {
@@ -121,7 +123,7 @@ static solaris_status_t create(const void *compiled, const solaris_module_servic
     solaris_status_t rc = solaris_proxy_transport_init(&config->proxy, services, &ss->transport);
     if (rc != SOLARIS_OK) return rc;
     ss->parameters.key = config->key; ss->parameters.replay = services->replay; ss->parameters.source = services->crypto;
-    ss->uot = config->uot; ss->plugin = config->plugin;
+    ss->uot = config->uot; ss->plugin = config->plugin; ss->datagram = services->datagram;
     if (needs_trust) {
         ss->trust = services->trust;
         solaris_tls_backend->retain_context(ss->trust);

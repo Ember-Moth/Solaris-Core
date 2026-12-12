@@ -13,6 +13,9 @@ typedef struct socks5_udp {
     solaris_deadline_t *deadline;
     solaris_resolve_t *resolve;
     solaris_stream_factory_t stream_factory;
+    /* open: a proxy chain carries both the control stream and the datagrams,
+     * and takes the server and relay names unresolved. */
+    solaris_datagram_factory_t datagram_factory;
     solaris_dialer_options_t options;
     solaris_socks5_credentials_t credentials;
     solaris_socks5_open_info_t control_info;
@@ -85,8 +88,10 @@ static int unspecified(const solaris_address_t *address)
     for (size_t i = 0u; i < size; ++i) if (address->ip[i] != 0u) return 0;
     return 1;
 }
+static int chained(const socks5_udp_t *udp) { return udp->datagram_factory.open != NULL; }
 static int usable_family(socks5_udp_t *udp, const solaris_address_t *address)
 {
+    if (chained(udp)) return address->family != 0u;
     return (address->family == SOLARIS_ADDRESS_IPV4 || address->family == SOLARIS_ADDRESS_IPV6) &&
         (udp->options.local_bind.family == 0u || udp->options.local_bind.family == address->family);
 }
@@ -131,7 +136,7 @@ static void control_opened(void *context, solaris_stream_t *control, solaris_sta
     }
     udp->relay = udp->control_info.bound;
     if (udp->relay.port == 0u) { close_status(udp, SOLARIS_EIO); return; }
-    if (udp->relay.family == SOLARIS_ADDRESS_DOMAIN) {
+    if (udp->relay.family == SOLARIS_ADDRESS_DOMAIN && !chained(udp)) {
         udp->resolve_kind = RESOLVE_RELAY;
         status = solaris_resolve_start(udp->scope.owner, &udp->relay, 0u, resolved, udp, &udp->resolve);
         if (status == SOLARIS_OK) solaris_scope_retain(&udp->scope);
@@ -159,7 +164,8 @@ static solaris_status_t start_control(socks5_udp_t *udp)
     uint64_t now = solaris_executor_now_ns(udp->scope.owner);
     if (now >= udp->expires) return SOLARIS_ETIMEDOUT;
     udp->server = udp->candidates[udp->candidate];
-    solaris_address_t wildcard = {.family = udp->server.family};
+    solaris_address_t wildcard = {.family = udp->server.family == SOLARIS_ADDRESS_DOMAIN ?
+        (uint32_t)SOLARIS_ADDRESS_IPV4 : udp->server.family};
     solaris_dialer_options_t options = udp->options;
     uint64_t remaining = udp->expires - now;
     options.open_timeout_ms = remaining / UINT64_C(1000000) + (remaining % UINT64_C(1000000) != 0u);
@@ -180,7 +186,10 @@ static void carrier_packet(void *context, solaris_datagram_t *carrier, const sol
 {
     (void)carrier; socks5_udp_t *udp = context; if (udp->scope.cancelled || !udp->reading) return;
     if (!udp->open_delivered || udp->open_status != SOLARIS_OK) { udp->stats.dropped_packets++; return; }
-    if (!solaris_address_equal(source, &udp->relay)) { udp->stats.dropped_packets++; return; }
+    /* A relay name is resolved by the chain, which reports the numeric source. */
+    if (!solaris_address_equal(source, &udp->relay) && !(chained(udp) && udp->relay.family == SOLARIS_ADDRESS_DOMAIN)) {
+        udp->stats.dropped_packets++; return;
+    }
     solaris_buffer_t *plain = NULL; solaris_address_t peer;
     solaris_status_t rc = solaris_socks5_packet_decode(solaris_executor_budget(udp->scope.owner), solaris_buffer_data(buffer), solaris_buffer_length(buffer), &peer, &plain);
     if (rc == SOLARIS_OK) {
@@ -209,7 +218,8 @@ static solaris_status_t start_datagram(socks5_udp_t *udp)
     solaris_dialer_options_t options = udp->options;
     uint64_t wire_limit = (uint64_t)options.pending_byte_limit + (uint64_t)options.pending_request_limit * 262u;
     options.pending_byte_limit = wire_limit > UINT_MAX ? UINT_MAX : (size_t)wire_limit;
-    solaris_status_t rc = solaris_dialer_open_datagram(udp->scope.owner, &options, udp->relay.family, &carrier_callbacks, udp, &udp->carrier);
+    solaris_status_t rc = solaris_datagram_carrier_open(&udp->datagram_factory, udp->scope.owner, &options, udp->relay.family,
+        &carrier_callbacks, udp, &udp->carrier);
     if (rc == SOLARIS_OK) solaris_scope_retain(&udp->scope);
     return rc;
 }
@@ -254,7 +264,8 @@ static solaris_status_t local_address(void *state, solaris_address_t *out)
 { socks5_udp_t *udp = state; return udp->carrier == NULL ? SOLARIS_ECLOSED : solaris_datagram_local_address(udp->carrier, out); }
 static const solaris_datagram_ops_t operations = {send_packet, reading, close_datagram, snapshot, local_address};
 solaris_status_t solaris_socks5_udp_open(solaris_executor_t *owner,
-    const solaris_stream_factory_t *carrier, const solaris_dialer_options_t *options,
+    const solaris_stream_factory_t *carrier, const solaris_datagram_factory_t *datagram,
+    const solaris_dialer_options_t *options,
     const solaris_address_t *server, const solaris_socks5_credentials_t *credentials,
     const solaris_datagram_callbacks_t *callbacks, void *context, solaris_datagram_t **out)
 {
@@ -266,6 +277,7 @@ solaris_status_t solaris_socks5_udp_open(solaris_executor_t *owner,
     socks5_udp_t *udp = solaris_memory_allocate(solaris_executor_budget(owner), sizeof(*udp)); if (udp == NULL) return SOLARIS_ENOMEM;
     memset(udp, 0, sizeof(*udp)); udp->callbacks = *callbacks; udp->context = context; udp->credentials = *credentials; udp->server = *server; udp->reading = 1;
     if (carrier != NULL) udp->stream_factory = *carrier;
+    if (datagram != NULL) udp->datagram_factory = *datagram;
     udp->datagram = (solaris_datagram_t){&operations, udp, owner}; udp->stats.max_message_bytes = SOLARIS_SOCKS5_UDP_MAX;
     udp->opened = (solaris_deferred_t){.run = deliver_open, .context = udp};
     solaris_status_t rc = solaris_dialer_options_normalize(options, &udp->options); if (rc != SOLARIS_OK) { destroyed(udp); return rc; }
@@ -276,7 +288,7 @@ solaris_status_t solaris_socks5_udp_open(solaris_executor_t *owner,
     rc = solaris_deadline_start(owner, udp->options.open_timeout_ms, deadline, udp, &udp->deadline);
     if (rc != SOLARIS_OK) { close_status(udp, rc); return rc; }
     solaris_scope_retain(&udp->scope);
-    if (server->family == SOLARIS_ADDRESS_DOMAIN) {
+    if (server->family == SOLARIS_ADDRESS_DOMAIN && !chained(udp)) {
         udp->resolve_kind = RESOLVE_SERVER; rc = solaris_resolve_start(owner, server, 0u, resolved, udp, &udp->resolve);
         if (rc == SOLARIS_OK) solaris_scope_retain(&udp->scope);
     } else if (usable_family(udp, server)) { udp->candidate_count = 1u; udp->candidates[0] = *server; rc = start_control(udp); }

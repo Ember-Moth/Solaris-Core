@@ -930,6 +930,22 @@
         "route_policy",
         "registry"
       ]
+    },
+    {
+      "name": "proxy_chain",
+      "option": "SOLARIS_ENABLE_PROXY_CHAIN",
+      "chain_config": "solaris_builtin_chain_config",
+      "chain_runtime": "solaris_builtin_chain_runtime",
+      "sources": [
+        "src/config/image/chain.c",
+        "src/runtime/config/chain.c"
+      ],
+      "dependencies": [],
+      "requires": [
+        "conf_config",
+        "runtime",
+        "io"
+      ]
     }
   ],
   "public_headers": [
@@ -947,8 +963,8 @@
     "include/solaris/api.h"
   ],
   "abi": {
-    "version": 1,
-    "headers_sha256": "580fd3f5a4fb996ee09a850f78a8b5733aa7aee9ecf72e5f53af848f31e9ce79"
+    "version": 2,
+    "headers_sha256": "34057897263a049eecb84dfe38a7ebbe3e6fd45b2523c0fb3a10ed4969fd24c0"
   },
   "exports": [
     "solaris_engine_create",

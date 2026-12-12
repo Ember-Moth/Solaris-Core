@@ -42,6 +42,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | TUN 嗅探 | HTTP/1 Host、TLS SNI、QUIC v1/v2 client Initial；Fake-IP 优先，UDP 只看首包，不解析 ECH 内层 SNI | M3-T04，公开 SDK 合成包测试与 RFC 向量 |
 | 平台接入（系统 VPN 服务、语言绑定、打包） | 由宿主实现，不属于本项目交付；内核提供 C SDK 的 FD/packet I/O、socket 策略回调与 Apple utun FD 查找，真机验收由宿主进行 | M3-05（内核侧） |
 | Provider、Geo/进程/逻辑规则、持久化 | 尚未实现（`RULE-SET` 宿主命名资源已随 CFG-06 交付，不含自动下载/Geo `.dat`/逻辑组合） | M4 / G-CONFIG/G-RELOAD |
+| 代理链（`underlying-proxy`） | 可裁剪的 `proxy_chain` 模块：远程节点经节点或策略组拨号自己的服务器，任意深度至 8 个节点；编译时拒绝节点/组引用环、无意义的目标与不能承载所需 TCP/原生 UDP 的下层。服务器名交给上一跳、不在本地解析，宿主 socket 策略只作用于第一跳；每条路径一个出站实例，组选择在取 plan 时固定，连接记录给出实际经过的下层节点。固定 sing-box v1.12.12 与 Xray v26.10.31 经 `.conf` → SDK 验证 SS → VLESS（XUDP）、SOCKS5 → Trojan（Trojan UDP）、SOCKS5 → SS UoT、SS → AnyTLS UoT、SOCKS5 → SS 原生 UDP、SS → SOCKS5 原生 UDP、SOCKS5 → SS → Trojan 三跳、组下层切换、中间跳失败、测速与 url-test 健康经整条链、取消与重载；严格 DNS 下无本地查询、首跳外无受保护 socket | M6-02 / G-CONFIG/G-INTEROP；`config_chain_contract`、`chain_runtime_contract`、`runtime_chain_contract` |
 | 策略组与主动健康检查 | 原生 `select`、`url-test`、`fallback`、`load-balance` 独立模块；DAG 嵌套、时延滞回、故障切换、rendezvous hashing/源地址粘滞/每 worker 轮转；单一去重健康服务与公开 `check_now`、网络失效、健康/选择快照。已接纳 TCP/UDP plan 固定；不提供被动失败判定、TTL 粘滞表或选择持久化 | M4-02 / G-CONFIG/G-RELOAD/G-INTEROP |
 | 连接追踪与流量 | 接纳/握手/待路由/flow/association 记录、有界历史、公开按 ID/当前集合关闭并等待排空；USER/PROBE 逻辑分桶与独立物理 socket 汇总 | M1-07 / M2-05c / G-LIFE |
 | HTTP(S) 单次测速 | 公开节点/组目标的 HEAD 请求，完整响应头与写入完成才成功；复制输入、显式 HTTPS 信任/身份验证、整体 deadline、取消与完整回收 | M1-07 / M2-05d / G-INTEROP |

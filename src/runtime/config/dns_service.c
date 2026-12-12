@@ -19,14 +19,6 @@ struct solaris_config_dns_egress {
 typedef struct dns_egress_lease {
     solaris_dial_plan_t plan;
 } dns_egress_lease_t;
-/* Outbound channels have independent scopes, but a carrier must honor the
- * caller's same-owner parent fence until its stream has closed. */
-typedef struct dns_egress_fence {
-    solaris_stream_callbacks_t callbacks;
-    void *context;
-    solaris_scope_t *parent;
-} dns_egress_fence_t;
-
 static void dns_egress_retain(void *context)
 {
     atomic_fetch_add_explicit(&((solaris_config_dns_egress_t *)context)->references, 1, memory_order_relaxed);
@@ -41,39 +33,6 @@ static void dns_egress_release(void *context)
         solaris_config_manager_release(manager);
     }
 }
-static void fence_open(void *context, solaris_stream_t *stream, solaris_status_t status)
-{
-    dns_egress_fence_t *fence = context;
-    fence->callbacks.on_open(fence->context, stream, status);
-}
-static void fence_data(void *context, solaris_stream_t *stream, const solaris_buffer_t *buffer)
-{
-    dns_egress_fence_t *fence = context;
-    fence->callbacks.on_data(fence->context, stream, buffer);
-}
-static void fence_eof(void *context, solaris_stream_t *stream)
-{
-    dns_egress_fence_t *fence = context;
-    if (fence->callbacks.on_eof)
-        fence->callbacks.on_eof(fence->context, stream);
-}
-static void fence_writable(void *context, solaris_stream_t *stream)
-{
-    dns_egress_fence_t *fence = context;
-    if (fence->callbacks.on_writable)
-        fence->callbacks.on_writable(fence->context, stream);
-}
-static void fence_close(void *context, solaris_stream_t *stream, solaris_status_t status)
-{
-    dns_egress_fence_t *fence = context;
-    solaris_scope_t *parent = fence->parent;
-    fence->callbacks.on_close(fence->context, stream, status);
-    solaris_memory_free(fence);
-    if (parent)
-        solaris_scope_release(parent);
-}
-static const solaris_stream_callbacks_t dns_egress_fence_callbacks = {fence_open, fence_data, fence_eof, fence_writable,
-                                                                      fence_close};
 static solaris_status_t dns_egress_open(void *context, solaris_executor_t *owner,
                                         const solaris_dialer_options_t *options, const solaris_address_t *peer,
                                         const solaris_stream_callbacks_t *callbacks, void *callback_context,
@@ -82,23 +41,8 @@ static solaris_status_t dns_egress_open(void *context, solaris_executor_t *owner
     dns_egress_lease_t *lease = context;
     if (lease->plan.outbound->owner != owner)
         return SOLARIS_ETHREAD;
-    solaris_scope_t *parent = options ? options->parent_scope : NULL;
-    if (parent && (parent->owner != owner || parent->cancelled || parent->finishing))
-        return parent->owner != owner ? SOLARIS_ETHREAD : SOLARIS_ECLOSED;
-    dns_egress_fence_t *fence = solaris_memory_allocate(solaris_executor_budget(owner), sizeof(*fence));
-    if (!fence)
-        return SOLARIS_ENOMEM;
-    *fence = (dns_egress_fence_t){.callbacks = *callbacks, .context = callback_context, .parent = parent};
-    if (parent)
-        solaris_scope_retain(parent);
-    solaris_status_t rc =
-        solaris_outbound_open_stream(lease->plan.outbound, peer, &dns_egress_fence_callbacks, fence, out);
-    if (rc != SOLARIS_OK) {
-        solaris_memory_free(fence);
-        if (parent)
-            solaris_scope_release(parent);
-    }
-    return rc;
+    return solaris_outbound_stream_carrier(lease->plan.outbound, owner, options, peer, callbacks, callback_context,
+                                           out);
 }
 static void dns_egress_lease_release(void *context)
 {
@@ -132,10 +76,9 @@ static solaris_status_t dns_egress_acquire(void *context, solaris_executor_t *ow
     dns_egress_lease_t *lease = NULL;
     if (index < bundle->owner_count && bundle->owners[index].owner == owner && bundle->owners[index].worker) {
         solaris_flow_metadata_t flow = {.destination = *destination};
-        target = solaris_config_resolve_target(&bundle->owners[index], control, egress_id, &flow);
         lease = solaris_memory_allocate(manager->budget, sizeof(*lease));
-        rc = lease ? solaris_config_worker_acquire(bundle->owners[index].worker, target, control->revision,
-                                                   &lease->plan, &capabilities)
+        rc = lease ? solaris_config_owner_acquire(&bundle->owners[index], control, egress_id, &flow, &lease->plan,
+                                                  &capabilities, &target)
                    : SOLARIS_ENOMEM;
         if (rc == SOLARIS_OK && !(capabilities & SOLARIS_OUTBOUND_STREAM)) {
             (void)solaris_dial_plan_release(&lease->plan);
@@ -145,8 +88,9 @@ static solaris_status_t dns_egress_acquire(void *context, solaris_executor_t *ow
     if (rc == SOLARIS_OK) {
         out->factory = (solaris_stream_factory_t){.context = lease, .open = dns_egress_open};
         /* Pool identity includes the resolved leaf, which can vary per
-         * exchange even without a selection revision change. */
-        out->selection_revision = target == egress_id ? 0 : control->revision;
+         * exchange even without a selection revision change, and a chained
+         * leaf's hops, which follow the selection like the leaf. */
+        out->selection_revision = target == egress_id && !lease->plan.hop_count ? 0 : control->revision;
         out->node_id = target;
         out->server_lookup = (uint32_t)solaris_config_dns_egress_lookup(image, target);
         out->context = lease;

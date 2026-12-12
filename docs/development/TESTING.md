@@ -85,7 +85,7 @@ mihomo、Surge 或其他实现的对照仅在需要研究或核验差异时使�
 已有 mihomo 完整加载器与 YAML 差分结果保留为 M2 历史证据，已移出原生默认门禁，不能改标签冒充 `.conf` 验收。
 协议线格式、独立对端互通、资源与生命周期测试继续保留；外部格式导入器若将来单独交付，则维护自身明确子集的兼容测试。
 
-当前对应测试：config_compile_contract、config_bounds_contract、config_dns_contract、config_native_contract、config_sdk_contract；
+当前对应测试：config_compile_contract、config_bounds_contract、config_dns_contract、config_native_contract、config_sdk_contract、config_chain_contract（代理链编译，裁剪构建检查 ENOTSUP）；
 控制/事务检查包含 rule 模式的 FINAL 约束及提交失败保留旧配置。runtime_*、route_acceptance、config_host 与 installed_consumer 均已使用原生输入。
 `solaris_config_fuzz` 使用 tests/fuzz/config-seeds/*.conf 与 config.dict；默认 CI 不构建 YAML/mihomo 参考程序。
 

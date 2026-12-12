@@ -69,7 +69,7 @@ flowchart TD
 | `outbound` | 查询有效能力，异步打开 stream/datagram，关闭实例 |
 | `inbound` | 管理入口，向 dispatcher 交付连接/报文与 metadata |
 | `inbound socket profile` | 可选的 TCP bind 前准备与逐包本地端点接收器；Linux TPROXY 用于接收原始目的端点 |
-| `dialer` | 物理网络或经其他 outbound 拨号，统一 DNS、protect、网络绑定和 deadline |
+| `dialer` | 物理网络或经其他 outbound 拨号（代理链），统一 DNS、protect、网络绑定和 deadline |
 | `transport` | 提供模块允许的 TCP/TLS/WS/gRPC/XHTTP 等载体 |
 | `stream plugin` | 包装上游 stream factory，离线编译插件专属字段，不改变出站协议或原生 UDP |
 | `session` | 管理多个子流共享的连接、keepalive、故障传播和退休 |
@@ -106,6 +106,14 @@ DNS upstream 传输（udp/tcp/tls/https）与 outbound 一样以清单描述符�
 ### 嗅探模块契约
 
 `src/contracts/policy/sniff.h` 定义静态 `sniff_descriptor`：传输、端口字段及缺省端口、返回“不匹配/需更多/得到域名”的无 I/O parser。`sniff_stage` 统一编译 TUN/TPROXY 监听参数与跳过列表，按注册表、传输和端口选择 parser，不依赖具体协议名。TCP 有界 prefix 在 flow owner 的路由前读取，最终原样转交；UDP 不等待后续数据报。QUIC parser 仅用公开 Initial 密钥处理首个数据报内已认证的 CRYPTO，不进入 TLS 会话或 QUIC 出站。Fake-IP/显式名称优先，原始目标、逻辑选路、嗅探名称和拨号目标分开保存。
+
+### 代理链模块契约
+
+每个出站协议经 `src/contracts/io/carrier.h` 的两个工厂取得底层：`solaris_stream_factory_t`（所有流，包括 TLS、代理网络与插件之下的那一层）和 `solaris_datagram_factory_t`（只用于真正发出数据报的协议：SS 原生 UDP 与 SOCKS5 UDP ASSOCIATE）。服务里的工厂为空时使用物理 socket；非空的数据报工厂还接受域名目的，此时协议不在本地解析服务器名。协议代码不知道自己是否在链上。
+
+`proxy_chain` 模块（`SOLARIS_ENABLE_PROXY_CHAIN`）以两个单符号能力登记：`chain_config`（`src/config/image/chain.c`）在离线编译中解析 `underlying-proxy`、检查节点与组组成的引用图无环、校验各跳需要承载的流/域名/原生 UDP，并为 image 生成实例布局 `solaris_config_chain_t`：每个链式节点按下层可能经过的每条路径一个 slot，slot 记录承载它的 slot（`via`）和经过的节点，承载者总排在使用者之前。`chain_runtime`（`src/runtime/config/chain.c`）只做两件事：取 plan 时用调用方的控制视图沿下层组选出 slot，以及把 slot 的两个工厂绑定到承载 slot 的受保护 outbound。
+
+worker 按布局逐 slot 创建实例：依赖 slot 在创建时对承载 slot 的实例取一个模块租约，在自己关闭时归还，因此承载实例总比依赖实例晚析构；承载 slot 退休后它的受保护 outbound 拒绝新打开（ECLOSED）。经承载 outbound 打开的通道复用 `solaris_outbound_stream_carrier/datagram_carrier`：它们只使用调用方拨号选项里的 `parent_scope`，在通道 on_close 前一直持有这道围栏（DNS 上游出口用同一对函数）。宿主 socket 策略只出现在第一跳的物理拨号里。plan 携带借用的 `hop_ids`，连接追踪把它复制进记录。没有链式节点的 image 不生成布局，worker 与此前一样每节点一个实例；裁掉模块时字段报 ENOTSUP，两个能力指针为 NULL，代码不链接。
 
 ### 流插件模块契约
 

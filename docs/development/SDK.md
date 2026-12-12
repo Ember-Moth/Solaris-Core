@@ -51,7 +51,7 @@ cmake --build host-build
 - **命名。** `*_info_t` 是调用方持有、不含指针的普通结构体，由 `get_info` 等函数拷贝输出；`*_snapshot_t` 是 owned、不可变、带 retain/release 的句柄，通过 `get_info`（连接快照为 `count`）与按下标的 `get_<元素>(snapshot, index, &out)` 读取，越界返回 EINVAL，可在 engine 销毁后读取。配置 image、prepared 候选、诊断和 Fake-IP 检查点是按用途命名的 owned 对象。
 - **异步操作。** prepare、commit、apply、set_mode、select、check_now、probe、关闭连接与 Fake-IP 导出都遵循同一形式：接纳时写入非零 operation ID；拒绝时写零，不持有任何输入，也没有回调或事件。每个操作恰好完成一次，可用 `solaris_engine_cancel` 请求取消。
 - **回调形状。** typed callback 统一为 `(context, status, result, error)`，一律可省略（NULL）。它在控制 owner 上先于通用 OPERATION 事件执行。成功时 `result` 非 NULL、`error` 为 NULL；失败时 `error` 借用到回调返回，`result` 为 NULL，除非该操作说明了部分结果（probe 报告已观察到的节点/时延，关闭连接报告已请求关闭的数量）。省略回调时，owned 结果（prepared 候选、检查点）由 core 释放。
-- **ABI 版本。** `SOLARIS_ABI_VERSION`（`<solaris/version.h>`）与 `solaris_abi_version()` 是精确匹配的守卫：公开结构体、枚举、常量、回调或函数签名的任何变化都必须递增它。`abi_version_contract` 对去掉注释与空白的公开头文件计算指纹，与 `modules/builtin.json` 记录的版本和指纹比对，不递增就失败。它不是兼容范围，也没有结构体大小或版本字段。
+- **ABI 版本。** `SOLARIS_ABI_VERSION`（`<solaris/version.h>`）与 `solaris_abi_version()` 是精确匹配的守卫：公开结构体、枚举、常量、回调或函数签名的任何变化都必须递增它。`abi_version_contract` 对去掉注释与空白的公开头文件计算指纹，与 `modules/builtin.json` 记录的版本和指纹比对，不递增就失败。它不是兼容范围，也没有结构体大小或版本字段。当前为 2：在 1 的基础上为代理链增加了 `solaris_config_node_info_t.underlying_id`、`solaris_connection_info_t.hop_ids/hop_count` 与常量 `SOLARIS_CONNECTION_HOP_LIMIT`，导出函数不变。
 - **状态与文本。** `solaris_status_string`、`solaris_log_level_string`、`solaris_log_event_string` 返回进程级静态英文文本，未知码返回固定字符串；记录本身只含代码，宿主自行本地化。
 
 ## 已实现入口
@@ -118,6 +118,7 @@ int inspect_config(const char *path) {
 
 输入 bytes、options 字符串、`resources` 数组及其字节块、parser 生命周期均不被 image 借用。config/diagnostics 的 retain/release 可跨线程使用；
 `get_info`、`get_node`、`get_listener`、`diagnostics_get` 返回调用者持有的纯值拷贝，公开节点信息不含密码。
+节点信息的 `underlying_id` 是 `underlying-proxy` 指向的节点或组 ID，零表示直接拨号（代理链见[原生配置](CONFIGURATION_AND_SDK.md#14-proxy)）。
 `fingerprint` 是不包含凭据的非加密结构摘要，不能用于判断完整配置相等、跳过认证更新或安全校验。
 `source_name` 用于诊断，`base_directory` 仅作为来源元数据保留；file 入口默认使用 Solaris Conf 所在目录。
 `RULE-SET` 使用的内容必须由宿主经 `solaris_config_options_t.resources` / `resource_count` 显式传入内存字节块（受 `resource_limit_bytes` 约束，缺省 4 MiB、上限 64 MiB）；内核不读取本地规则集文件或网络，更新规则集通过提供新资源重新编译并走 `prepare → commit` 完成。
@@ -234,7 +235,8 @@ TCP 在接纳时固定控制视图，包含仍在协议握手或 DNS 阶段的�
 记录覆盖 TCP 接纳、握手和等待路由的阶段，以及 UDP association；尚未选路时 node/目标可能尚未确定。
 SOCKS5 UDP 控制 TCP 保留自身零业务字节记录，UDP association 单独计数，以便关闭全部也能撤销空闲控制连接。
 
-记录包含配置/选择 revision、实际叶节点、规则索引、flow owner 的 `worker_id`、目标、状态、字节包数及待处理队列。TUN 监听快照的 `worker_id` 是 stack owner，可能与连接记录不同。
+记录包含配置/选择 revision、实际叶节点、规则索引、flow owner 的 `worker_id`、目标、状态、字节包数及待处理队列。
+叶节点是链式节点时，`hop_ids[0..hop_count)` 按拨号顺序列出该流经过的下层节点（第一跳在前，也是唯一使用宿主 socket 策略的物理连接），下层组已解析为取得 plan 时选中的节点；最多 `SOLARIS_CONNECTION_HOP_LIMIT`（7）个，`hop_count` 为零表示不经代理链。TUN 监听快照的 `worker_id` 是 stack owner，可能与连接记录不同。
 `original_target` 是接纳时的客户端目标；`logical_target` 是规则采用的目标；`sniffed_target` 只记录采用的嗅探名称；`dial_target` 是交给出站的目标，不保证已做出站 DNS 解析。`domain_source` 区分无域名、显式名称、Fake-IP 恢复和嗅探；数字目标不因嗅探或 Fake-IP 而被覆盖。
 `rule_index=UINT64_MAX` 表示模式选择或默认 DIRECT，没有匹配规则；未完成路由的字段不能解释为已选路证据。
 公开信息不包含认证密码或用户名。

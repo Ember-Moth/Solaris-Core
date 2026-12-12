@@ -181,11 +181,11 @@ static void acquire_direct(void *context, solaris_status_t status)
     fixture_t *f = context;
     CHECK(status == SOLARIS_OK);
     uint32_t caps;
-    CHECK(solaris_config_worker_acquire(f->worker, node_id(f->set, "DIRECT"), 71, &f->plan, &caps) == SOLARIS_OK);
+    CHECK(solaris_config_worker_acquire(f->worker, node_id(f->set, "DIRECT"), 71, NULL, &f->plan, &caps) == SOLARIS_OK);
     CHECK((caps & SOLARIS_OUTBOUND_DATAGRAM) && (caps & SOLARIS_OUTBOUND_LOCAL_RESOLUTION) &&
           f->plan.selection_revision == 71);
     solaris_dial_plan_t blocked;
-    CHECK(solaris_config_worker_acquire(f->worker, node_id(f->set, "no-udp"), 72, &blocked, &caps) == SOLARIS_OK);
+    CHECK(solaris_config_worker_acquire(f->worker, node_id(f->set, "no-udp"), 72, NULL, &blocked, &caps) == SOLARIS_OK);
     CHECK(!(caps & (SOLARIS_OUTBOUND_DATAGRAM | SOLARIS_OUTBOUND_DATAGRAM_MULTI | SOLARIS_OUTBOUND_DATAGRAM_DOMAIN)));
     CHECK((caps & SOLARIS_OUTBOUND_STREAM) && blocked.outbound->owner == f->owner);
     solaris_datagram_t *datagram = (void *)1;

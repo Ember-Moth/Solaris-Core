@@ -32,8 +32,9 @@ solaris_status_t solaris_ss_replay(const solaris_ss_parameters_t *parameters, co
 uint64_t solaris_ss_read64(const uint8_t *bytes);
 void solaris_ss_write64(uint8_t *bytes, uint64_t value);
 extern const solaris_stream_codec_ops_t solaris_ss_stream_codec;
-solaris_status_t solaris_ss_udp_open(solaris_executor_t *owner, const solaris_dialer_options_t *options,
-    const solaris_address_t *server, const solaris_ss_parameters_t *parameters,
+/* factory may be NULL or have a null open: the physical UDP socket. */
+solaris_status_t solaris_ss_udp_open(solaris_executor_t *owner, const solaris_datagram_factory_t *factory,
+    const solaris_dialer_options_t *options, const solaris_address_t *server, const solaris_ss_parameters_t *parameters,
     const solaris_datagram_callbacks_t *callbacks, void *context, solaris_datagram_t **out);
 
 #endif
