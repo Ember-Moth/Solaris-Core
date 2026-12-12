@@ -81,6 +81,11 @@ typedef struct solaris_engine_options {
     uint32_t io_resource_limit;
     /* Shared engine quota for I/O buffers and request allocations. */
     uint64_t buffer_limit_bytes;
+    /* Optional UTF-8 file path, copied by create: the engine keeps its Fake-IP
+     * pool in this file itself (config.h, "Fake-IP checkpoint"). NULL keeps
+     * persistence with the host. The parent directory must exist; the engine
+     * also writes path + ".tmp". */
+    const char *fakeip_checkpoint_path;
 } solaris_engine_options_t;
 
 typedef uint32_t solaris_event_kind_t;

@@ -28,6 +28,17 @@ typedef struct solaris_config_source_input {
     int host_fd;
 } solaris_config_source_input_t;
 
+/* One temporary-file write and rename on the control loop (fakeip_file.c). */
+typedef struct solaris_fakeip_writer {
+    uv_fs_t request;
+    solaris_buffer_t *current, *waiting;
+    char *temporary;
+    uv_file file;
+    size_t offset;
+    int step, writing;
+    solaris_status_t failure;
+} solaris_fakeip_writer_t;
+
 typedef enum solaris_bundle_state {
     BUNDLE_PREPARING = 0,
     BUNDLE_READY,
@@ -142,6 +153,10 @@ struct solaris_config_request {
     uint32_t fakeip_flags;
     solaris_buffer_t *fakeip_checkpoint;
     solaris_fakeip_checkpoint_manifest_t fakeip_manifest;
+    /* Built-in checkpoint file, read in the background before the pool is
+     * created: its bytes, or why there are none (fakeip_file.c). */
+    solaris_buffer_t *fakeip_file;
+    solaris_status_t fakeip_file_status;
     uv_work_t work;
     int work_active, cancelled;
     solaris_operation_t kind;
@@ -223,6 +238,17 @@ struct solaris_config_manager {
     atomic_int fakeip_published, fakeip_authorized;
     uint32_t fakeip_prefix[2];
     solaris_address_t fakeip_network[2];
+    /* Built-in checkpoint file (fakeip_file.c), active when the engine option
+     * fakeip_path is set. Pool owner: the debounce timer and the revision last
+     * saved. Under mutex: the newest unsaved copy and its control node.
+     * Control: the write in flight. */
+    const char *fakeip_path;
+    solaris_deadline_t *fakeip_timer;
+    uint64_t fakeip_saved;
+    solaris_buffer_t *fakeip_next;
+    int fakeip_file_queued;
+    solaris_control_completion_t fakeip_file_node;
+    solaris_fakeip_writer_t fakeip_writer;
 };
 
 /* Core manager and bundle lifecycle (manager.c) */

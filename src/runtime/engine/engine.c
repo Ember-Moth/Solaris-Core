@@ -58,6 +58,7 @@ struct solaris_engine {
     uint64_t generation;
     solaris_budget_t *budget;
     struct solaris_tls_session_cache *tls_sessions;
+    char *fakeip_checkpoint_path;
 };
 static void progress(solaris_engine_t *engine);
 static void *default_allocate(void *context, size_t size)
@@ -203,6 +204,8 @@ static void release_storage(solaris_engine_t *engine)
         services.deallocate(services.context, engine->operations);
     if (engine->executors)
         services.deallocate(services.context, engine->executors);
+    if (engine->fakeip_checkpoint_path)
+        services.deallocate(services.context, engine->fakeip_checkpoint_path);
     solaris_budget_release(engine->budget);
     solaris_network_snapshot_release(engine->host.network);
     services.deallocate(services.context, engine);
@@ -671,6 +674,10 @@ solaris_status_t solaris_runtime_create(const solaris_engine_options_t *options,
     if (buffer_limit > SIZE_MAX)
         return solaris_error_set(error, SOLARIS_EINVAL, 0, NULL);
 #endif
+    const char *fakeip_path = options ? options->fakeip_checkpoint_path : NULL;
+    const size_t fakeip_path_length = fakeip_path ? strlen(fakeip_path) : 0u;
+    if (fakeip_path && (fakeip_path_length == 0u || fakeip_path_length > SOLARIS_FAKEIP_PATH_MAX))
+        return solaris_error_set(error, SOLARIS_EINVAL, 0, "Fake-IP checkpoint path is empty or too long");
     if (workers > SOLARIS_MAX_IO_WORKERS || io_capacity > 65536u || resource_limit > 65536u ||
         capacity > SOLARIS_MAX_COMMAND_CAPACITY ||
         (services != NULL &&
@@ -701,6 +708,14 @@ solaris_status_t solaris_runtime_create(const solaris_engine_options_t *options,
         return solaris_error_set(error, SOLARIS_ENOMEM, 0, NULL);
     }
     memset(engine->operations, 0, window * sizeof(*engine->operations));
+    if (fakeip_path) {
+        engine->fakeip_checkpoint_path = selected.allocate(selected.context, fakeip_path_length + 1u);
+        if (engine->fakeip_checkpoint_path == NULL) {
+            release_storage(engine);
+            return solaris_error_set(error, SOLARIS_ENOMEM, 0, NULL);
+        }
+        memcpy(engine->fakeip_checkpoint_path, fakeip_path, fakeip_path_length + 1u);
+    }
     /* Fixed control storage is separate from the existing I/O-byte snapshot,
      * just like commands/executors, and bounded by command_capacity. */
     solaris_status_t ledger_status =
@@ -879,6 +894,10 @@ solaris_status_t solaris_runtime_cancel(solaris_engine_t *engine, uint64_t id, s
 solaris_budget_t *solaris_runtime_budget(solaris_engine_t *engine)
 {
     return engine ? engine->budget : NULL;
+}
+const char *solaris_runtime_fakeip_checkpoint_path(solaris_engine_t *engine)
+{
+    return engine ? engine->fakeip_checkpoint_path : NULL;
 }
 size_t solaris_runtime_trim_sessions(solaris_engine_t *engine, solaris_memory_level_t level)
 {

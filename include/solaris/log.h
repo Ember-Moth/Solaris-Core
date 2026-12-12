@@ -17,7 +17,13 @@ enum {
     SOLARIS_LOG_PREPARE = 2,
     SOLARIS_LOG_COMMIT = 3, /* Also the outcome of an apply. */
     SOLARIS_LOG_CONTROL = 4,
-    SOLARIS_LOG_PROBE = 5
+    SOLARIS_LOG_PROBE = 5,
+    /* Built-in Fake-IP checkpoint file (engine.h fakeip_checkpoint_path):
+     * INFO with OK when imported, INFO with ECLOSED when there is no file;
+     * WARNING when a file was unreadable (EIO, EOVERFLOW), corrupt (EINVAL)
+     * or for another pool (EACCESS) and the pool started empty, or when a
+     * write failed (EIO). */
+    SOLARIS_LOG_FAKEIP_CHECKPOINT = 6
 };
 
 typedef struct solaris_log_record {

@@ -88,6 +88,15 @@ solaris_status_t solaris_fakeip_seal(solaris_fakeip_store_t *store, uint64_t sea
                                    solaris_buffer_t **out, solaris_fakeip_checkpoint_manifest_t *manifest);
 /* After successful seal and with unchanged lifecycle; no locks/allocations. */
 void solaris_fakeip_commit_seal(solaris_fakeip_store_t *store, uint64_t seal_id);
+/* Owner-only best-effort copy in the seal format, taken in any lifecycle state
+ * of an initialized store, pinned mappings included: their reuse quarantine
+ * restarts as if released now. Its seal ID is the last one plus one and is not
+ * committed, so seal and export are unaffected. EACCESS before first start. */
+solaris_status_t solaris_fakeip_snapshot(solaris_fakeip_store_t *store, solaris_buffer_t **out,
+                                         solaris_fakeip_checkpoint_manifest_t *manifest);
+/* Owner-only count of mappings created so far; changes mean a new snapshot
+ * differs in more than remaining durations. */
+uint64_t solaris_fakeip_revision(const solaris_fakeip_store_t *store);
 solaris_status_t solaris_fakeip_import(solaris_fakeip_store_t *store,
                                      const void *bytes, size_t length,
                                      const solaris_fakeip_checkpoint_manifest_t *manifest);

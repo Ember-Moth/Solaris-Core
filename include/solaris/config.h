@@ -221,7 +221,9 @@ typedef struct solaris_fakeip_checkpoint_input {
 
 /* DIRTY: the host durably recorded a dirty marker before running. FRESH: the
  * host confirms no client may still use a previous mapping of this numeric
- * range; required for the first start unless importing a clean checkpoint. */
+ * range; required for the first start unless importing a clean checkpoint.
+ * With an engine fakeip_checkpoint_path the engine keeps the pool itself and
+ * neither flag is required: see "Fake-IP checkpoint" below. */
 enum { SOLARIS_FAKEIP_HOST_DIRTY_RECORDED = 1, SOLARIS_FAKEIP_HOST_FRESH_POOL = 2 };
 
 typedef struct solaris_config_prepare_options {
@@ -354,6 +356,20 @@ SOLARIS_API solaris_status_t solaris_engine_input_packets(solaris_engine_t *engi
     uint64_t source_generation, const solaris_packet_view_t *packets, size_t count, size_t *accepted);
 
 /* ---- Fake-IP checkpoint ------------------------------------------------- */
+
+/*
+ * Built-in persistence (engine.h fakeip_checkpoint_path). When a prepare
+ * creates the engine's pool and the host gave neither fakeip_checkpoint nor
+ * SOLARIS_FAKEIP_HOST_FRESH_POOL, the engine imports the file; a missing,
+ * unreadable, corrupt or mismatched file starts the pool empty with a
+ * SOLARIS_LOG_FAKEIP_CHECKPOINT record and never fails the prepare. The
+ * engine then writes the pool to the file (temporary file, flush, rename) on
+ * a background thread: within about two seconds after new mappings and once
+ * more when the engine stops or is destroyed; stop completes after that
+ * write. Best effort: a crash loses mappings made since the last write, and
+ * the file is not a clean manifest for solaris_config_prepare_options_t. The
+ * export below keeps working alongside it.
+ */
 
 /* Success transfers one owned immutable checkpoint (released by the core when
  * there is no callback); failure gives NULL. */

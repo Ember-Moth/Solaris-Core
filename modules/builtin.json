@@ -191,6 +191,7 @@
       "sources": [
         "src/runtime/config/fakeip.c",
         "src/runtime/config/fakeip_checkpoint.c",
+        "src/runtime/config/fakeip_file.c",
         "src/dns/fakeip/pool.c"
       ],
       "dependencies": [],
@@ -965,7 +966,7 @@
   ],
   "abi": {
     "version": 1,
-    "headers_sha256": "dea0eb171875412c9e728eb1b77025ef6ac5446036329d5876dffeb32bff5f87"
+    "headers_sha256": "1ceb187ae6179d230f483169ae2702fec6b3f98d2dc2e08c73fcafbfcbceb2c6"
   },
   "exports": [
     "solaris_engine_create",

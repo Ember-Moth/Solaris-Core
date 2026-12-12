@@ -436,7 +436,12 @@ UDP association 的每个目的映射各自持有租约，回复报文的来源�
 地址落在池内但没有映射，或已过最后一次可见 TTL 且没有任何租约时，以 EACCESS 拒绝（即使地址仍处于复用隔离期）；不会把合成地址当作真实目的拨出。
 共享 lane 的出站（如 Direct UDP）上，若两个映射解析到同一个真实 IP:port，后出现的映射在首次发送前改用独立 lane，回复不会被归到错误的合成地址；lane 资源不足时该报文明确失败。
 
-地址池属于 engine，在第一次启用 Fake-IP 的 prepare 私下创建（可导入宿主提供的 clean 检查点），commit 后才固定数值范围；之后 prepare 不同范围返回 ENOTSUP，需要新 engine。
+地址池属于 engine，在第一次启用 Fake-IP 的 prepare 私下创建（可导入宿主提供的 clean 检查点，或 engine 自己的检查点文件），commit 后才固定数值范围；之后 prepare 不同范围返回 ENOTSUP，需要新 engine。
+
+**检查点路径。** engine 选项 `fakeip_checkpoint_path` 缺省为 NULL，地址池的持久化由宿主通过导出/导入接口完成。设置为文件路径后由 engine 自己保存：
+创建地址池时（宿主未提供检查点、也未声明 fresh）在后台读取并导入该文件；文件缺失、损坏或与当前 `fake-ip-range`/`fake-ip6-range` 不匹配时从空池开始并记一条 `SOLARIS_LOG_FAKEIP_CHECKPOINT` 日志，配置永不因此失败；修改地址池范围后旧文件即视为不匹配。
+运行中新映射出现后约 2 秒、以及 engine stop/destroy 时，以“临时文件 → fsync → rename”原子覆盖该文件，写盘经 libuv 线程池完成，不阻塞任何 worker；stop 在最终写入完成后才完成。
+该模式不要求宿主的 dirty/fresh 声明，代价是尽力而为：进程崩溃会丢失最后一次写入后约 2 秒内的新映射。细节见 [SDK](SDK.md)。
 reload（包括关闭 Fake-IP 或修改 filter/TTL）不删除、不改绑已有映射，旧映射仍可恢复；同一 engine 的 stop/start 保留映射、可见期与隔离期，新分配从上次位置继续，不从池头重新分配。
 映射的地址在没有租约、最后一次可见期结束且再经过 60 秒隔离期后才可能复用给其他名称。宿主须在 prepare 选项中提供持久化声明，见 [SDK](SDK.md)。
 

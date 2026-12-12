@@ -17,7 +17,7 @@ Solaris Core 按独立内核推进，当前配置入口为 Solaris Conf v1 `.con
 | 单 datagram 多目的复用、空包/真实 source | Direct socket 路径已验证 | M1-02/M1-04 / G-UDP 子项 |
 | UDP association、目的映射/reply endpoint 服务 | 已实现；命名空间隔离、固定 worker/plan、双栈/域名、deadline/关闭本机验证；映射模式可查询 | M1-05 / G-UDP 基础子集 |
 | DNAT/Fake-IP 回复恢复 | `.conf` → SDK 验证每映射租约及 Direct 隔离；SS 原生 UDP/UoT、VLESS XUDP、AnyTLS UoT、SOCKS5 各用独立对端验证同端点隔离、回复地址族与端口恢复、资源耗尽 | M3-F01–F03 / G-UDP；不外推至公网 NAT 与设备 |
-| Fake-IP 检查点 | C SDK 导入与导出、候选回滚、同 engine 重启保留与冷启动恢复；持久化由宿主负责 | M3-F04 / `fakeip_checkpoint_sdk_contract` |
+| Fake-IP 检查点 | C SDK 导入与导出、候选回滚、同 engine 重启保留与冷启动恢复；持久化由宿主负责，或设置 `fakeip_checkpoint_path` 由 engine 尽力保存到文件 | M3-F04 / `fakeip_checkpoint_sdk_contract`、`fakeip_persist_sdk_contract` |
 | 中立 TLS、裸 VLESS TCP/plain 或 TLS | 内部配置工厂已接入；固定 sing-box v1.12.12 双 worker/双栈/域名互通；显式 CA 与 identity 校验；encryption/flow 组合分别见下表，`.conf` → SDK 的 plain/TLS 与 XUDP 基线已验证 | M1-06a/b / G-INTEROP 子项 |
 | VLESS encryption | 已接入 `mlkem768x25519plus`，native/xorpub/random、1-RTT/0-RTT、X25519/ML-KEM 密钥及 relay 链；固定 Xray 的 TCP/XUDP/association 与独立 crypto fixture 本机通过 | M1-06c / G-INTEROP |
 | VLESS `xtls-rprx-vision` | 已接入 padding、内层 TLS 1.3 识别和双向 raw 切换；固定 Xray 的 TLS 1.3、三种 encryption 外观及 encryption-over-TLS 组合通过；基础 flow 拒绝 UDP 443，后缀 `-udp443` 放行 | M1-06d / G-INTEROP |

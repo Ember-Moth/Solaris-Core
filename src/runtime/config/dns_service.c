@@ -498,8 +498,10 @@ static void dns_commit(solaris_service_commit_t phase, solaris_config_request_t 
 static solaris_status_t dns_prepare(solaris_service_prepare_t phase, solaris_config_request_t *request,
                                     solaris_config_bundle_t *bundle)
 {
-    if (phase == SOLARIS_SERVICE_PREPARE_WORK)
+    if (phase == SOLARIS_SERVICE_PREPARE_WORK) {
+        solaris_config_fakeip_file_read(request);
         return dns_prepare_view(request);
+    }
     if (phase == SOLARIS_SERVICE_PREPARE_BUNDLE) {
         bundle->dns_view = request->dns_view;
         request->dns_view = NULL;
@@ -518,7 +520,8 @@ static solaris_status_t dns_prepare(solaris_service_prepare_t phase, solaris_con
 static int dns_stop(solaris_service_stop_t phase, solaris_config_manager_t *manager)
 {
     if (phase == SOLARIS_SERVICE_DRAINED)
-        return !manager->dns_close_pending && manager->dns_state == DNS_RUNTIME_OFF;
+        return !manager->dns_close_pending && manager->dns_state == DNS_RUNTIME_OFF &&
+               solaris_config_fakeip_file_idle(manager);
     if (phase == SOLARIS_SERVICE_DESTROY) {
         assert(manager->dns_state == DNS_RUNTIME_OFF && !manager->dns_service);
         solaris_config_fakeip_destroy(manager);
@@ -529,8 +532,10 @@ static int dns_stop(solaris_service_stop_t phase, solaris_config_manager_t *mana
 static void dns_release(solaris_service_release_t phase, solaris_config_request_t *request,
                          solaris_config_bundle_t *bundle)
 {
-    if (phase == SOLARIS_SERVICE_RELEASE_REQUEST)
+    if (phase == SOLARIS_SERVICE_RELEASE_REQUEST) {
         solaris_dns_resolver_view_release(request->dns_view);
+        solaris_config_fakeip_file_release(request);
+    }
     else if (phase == SOLARIS_SERVICE_RELEASE_BUNDLE) {
         solaris_dns_binding_release(bundle->dns_binding);
         solaris_dns_resolver_view_release(bundle->dns_view);

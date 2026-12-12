@@ -170,7 +170,13 @@ prepare 必须在已启动的 runtime 上执行。它可提前绑定并 listen�
 
 宿主先停止设备生产、执行 engine stop 并等待排空，然后用 `solaris_engine_export_fakeip_checkpoint` 排队导出。成功 typed callback 转移 owned checkpoint 引用，先于 `SOLARIS_OPERATION_FAKEIP_EXPORT`；`solaris_fakeip_checkpoint_bytes` 借出字节与元数据，`solaris_fakeip_checkpoint_release` 释放。导出和 start 按操作顺序串行；已导入或导出的 seal ID 只能递增。输出包含剩余持续时间和完整性校验，不含 wall clock 或文件路径。
 
-库不读写检查点文件。宿主须先把字节及新 manifest 写入持久存储，再原子发布 latest clean 指针；写入失败或进程非正常退出时不得用旧合法文件冒充最新 clean。冷启动导入前先取得独立可信的 latest clean manifest，再持久化本次运行的 dirty 标记；两者不同。导入比对 epoch/seal/latest 与范围，重新按本地单调时间保守计时；校验和只检测损坏，不能验证真实性，也不能单靠 wall clock 或修改 epoch 证明新鲜性。无法证明 clean 且不能确认不重叠范围时拒绝启用。
+**内置检查点文件。** `solaris_engine_options_t.fakeip_checkpoint_path` 为 NULL（缺省）时库不读写任何文件，按本节其余部分由宿主持久化。设置为 UTF-8 文件路径（1–4095 字节，create 时复制；父目录须已存在，engine 另写同目录的 `路径.tmp`）后，engine 自己保存地址池：
+
+- **导入。** 某次 prepare 创建本 engine 的地址池、且宿主既没有提供 `fakeip_checkpoint` 也没有声明 `SOLARIS_FAKEIP_HOST_FRESH_POOL` 时，在后台线程读取该文件并导入（宿主的显式输入优先）。此模式下不需要 `SOLARIS_FAKEIP_HOST_DIRTY_RECORDED`，文件本身就是 engine 的持久记录。文件缺失、不可读、超过 `SOLARIS_FAKEIP_CHECKPOINT_MAX_BYTES`、损坏或属于另一地址池（范围或 epoch 不同）时，地址池从空开始并写一条 `SOLARIS_LOG_FAKEIP_CHECKPOINT` 日志（component `fakeip`），prepare 绝不因此失败。日志 status：OK（已导入，INFO）、ECLOSED（没有文件，INFO）、EIO/EOVERFLOW（不可读/过大，WARNING）、EINVAL（损坏，WARNING）、EACCESS（不匹配，WARNING）。
+- **写入。** 新映射出现后约 2 秒（防抖，期间的新映射合并为一次写入）以及 engine stop 或 destroy 时，worker 0 取一份快照，由控制线程的 libuv 异步文件请求写入：写 `路径.tmp`、fsync、close，再 rename 覆盖原文件，阻塞 I/O 在 libuv 线程池执行，不占用任何 owner 循环。stop 等这次最终写入完成后才完成，因此 stop 的 OPERATION 事件之后文件已是最新。写入失败只记 WARNING（status EIO）日志，不影响运行。同一 engine 的 stop/start 仍以内存中的地址池为准，不重新读文件。
+- **语义。** 这是尽力而为的持久化：正常 stop/destroy 保存全部映射；进程崩溃或被系统杀死时，最后一次写入之后约 2 秒内新建的映射会丢失，重启后这些数值地址可能被重新分配。文件格式与导出检查点相同，但它不是 clean manifest，不能代替宿主独立保存的 manifest 传给 `fakeip_checkpoint`。导出接口照常可用，与文件互不影响。需要严格的 dirty/clean 证明时不设置该路径，按下文由宿主持久化。
+
+未设置该路径时库不读写检查点文件。宿主须先把字节及新 manifest 写入持久存储，再原子发布 latest clean 指针；写入失败或进程非正常退出时不得用旧合法文件冒充最新 clean。冷启动导入前先取得独立可信的 latest clean manifest，再持久化本次运行的 dirty 标记；两者不同。导入比对 epoch/seal/latest 与范围，重新按本地单调时间保守计时；校验和只检测损坏，不能验证真实性，也不能单靠 wall clock 或修改 epoch 证明新鲜性。无法证明 clean 且不能确认不重叠范围时拒绝启用。
 
 状态：`EINVAL` 拒绝损坏、错误版本、重复记录和不完整输入；`EOVERFLOW` 拒绝超过 `SOLARIS_FAKEIP_CHECKPOINT_MAX_BYTES` 的输入；`EACCESS` 拒绝缺失声明、dirty/过期或不匹配的 manifest/范围、非递增 seal；`EBUSY` 表示已有 pool 的重复导入或运行时导出，`ECLOSED` 表示没有已发布的 pool 可导出。预算不足返回 `ENOMEM`。
 
@@ -282,6 +288,7 @@ stop/destroy 等待已接纳的 probe 完成取消和回调。
 日志只公开安全 component、事件类别、status 和标识元数据，不复制 peer 原始文本、URL 或凭据。
 该接口为轮询拷贝，不在 I/O worker 调用宿主回调；快照可在 engine 销毁后读取和释放。
 `solaris_log_level_string` 与 `solaris_log_event_string` 把记录中的级别和事件码映射为静态英文文本，记录仍只保存代码。
+`SOLARIS_LOG_FAKEIP_CHECKPOINT`（component `fakeip`）只在设置了 `fakeip_checkpoint_path` 时出现，报告检查点文件的导入结果与写入失败，见上文“内置检查点文件”。
 
 ## 构建内容
 
@@ -329,6 +336,7 @@ if (!api) { /* 不使用这个库，继续使用当前内核 */ }
 | `io_queue_capacity` | 每 worker 普通队列默认 128，上限 65536 |
 | `io_resource_limit` | 每 worker scope 默认上限 1024，可设到 65536；包括内部 deadline/request scopes |
 | `buffer_limit_bytes` | engine 共享 I/O 分配预算，默认 16 MiB；包含缓冲、通道与请求元数据，不等于 RSS |
+| `fakeip_checkpoint_path` | 默认 NULL（Fake-IP 持久化由宿主负责）；设置后由 engine 读写该文件，见上文“内置检查点文件” |
 
 以上零值取默认。创建时 worker 停放，start 激活，stop 排空并停放，destroy 才释放线程。worker 数在 engine 生命周期内固定。
 
