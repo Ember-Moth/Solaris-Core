@@ -4,7 +4,7 @@
 
 ```ini
 [Listener]
-tun0 = tun, stack=lwip, inet4=198.19.0.1/16, inet6=fd00::1/64, mtu=1500, dns-hijack="198.19.0.2:53,[fd00::2]:53"
+tun0 = tun, stack=lwip, inet4=198.19.0.1/16, inet6=fd00::1/64, mtu=9000, dns-hijack="198.19.0.2:53,[fd00::2]:53"
 ```
 
 | 参数 | 范围及缺省值 |
@@ -12,7 +12,7 @@ tun0 = tun, stack=lwip, inet4=198.19.0.1/16, inet6=fd00::1/64, mtu=1500, dns-hij
 | `stack` | `lwip`（缺省）或 `system`；未编入的栈返回 ENOTSUP |
 | `inet4`, `inet6` | 至少配置一个接口单播地址及 `/prefix`；不接受 scope 或混合地址族 |
 | `peer4`, `peer6` | `system` 可选，同族的另一个单播地址，缺省为接口地址加一；宿主负责到 peer 的回注路由 |
-| `mtu` | 缺省 1500，最大 65535；lwIP 或启用 IPv6 时至少 1280，纯 IPv4 system 至少 576 |
+| `mtu` | 缺省 9000，最大 65535；lwIP 或启用 IPv6 时至少 1280，纯 IPv4 system 至少 576。宿主应将实际 VPN 接口设为相同 MTU；平台不支持 9000 时两处均显式使用支持的值。 |
 | `tcp-flow-limit`, `udp-association-limit`, `udp-mapping-limit` | 缺省 512 / 512 / 64；最小 1，上限为 TCP 60000（lwIP）/64512（system）、UDP 4096、映射 128 |
 | `pending-byte-limit`, `pending-packet-limit` | 缺省 262144 字节 / 64 包；范围 65536–16777216 字节 / 1–4096 包 |
 | `idle-timeout-ms`, `open-timeout-ms` | 缺省 60000 / 10000 毫秒；范围 1–86400000 / 1–3600000 |
@@ -31,7 +31,7 @@ system 的映射仅由合法初始 SYN 建立，绑定源/目标四元组，接�
 
 Apple NetworkExtension 不会把扩展进程自己的流量送进它的隧道，system 的转发 listener 绑定在 TUN 地址上，回包 `A:P → B:natPort` 可能按路由从物理网卡发出，握手无法完成。Apple 宿主须在 options 中填写 utun 的 `interface_index`：system 在 listen 前以 `IP_BOUND_IF` / `IPV6_BOUND_IF` 绑定 listener，accept 出的连接继承该绑定。其他平台的非零值返回 ENOTSUP。UDP、ICMP 和 lwIP 在用户态处理，不受此影响。
 
-两种 backend 共用 TCP relay、UDP association 和异步 route job。TCP 在初始 SYN 捕获 admission，握手后运行 route job；UDP 在首包接纳时固定 admission，目标变化不重新选择既有 association 的 plan。TCP 按 attachment 与四元组分配 flow owner；UDP 按 attachment 与客户端源端点分配，目标 A/B/A 不换 owner。相同 owner 直接调用，共用一套 relay/association；跨 owner 时 TCP 使用预留读 credit 的有界 stream bridge，UDP 使用双向有界消息队列。收到对端确认后才释放已接纳缓冲与 Fake-IP 租约；回复由 stack owner 编码、分片和 emit。停止等待两侧关闭和所有完成，不会向替换后的设备写入旧代际报文。出站自身没有 HALF_CLOSE 能力时，TUN 不能创造该能力。
+lwIP 使用监听配置的 MTU 协商 MSS：MTU 9000 时 IPv4/IPv6 分别最多 8960/8940 B（TCP 选项另占空间），更高 MTU 仍受 lwIP 的 8960 B 编译上限约束。两种 backend 共用 TCP relay、UDP association 和异步 route job。TCP 在初始 SYN 捕获 admission，握手后运行 route job；UDP 在首包接纳时固定 admission，目标变化不重新选择既有 association 的 plan。TCP 按 attachment 与四元组分配 flow owner；UDP 按 attachment 与客户端源端点分配，目标 A/B/A 不换 owner。相同 owner 直接调用，共用一套 relay/association；跨 owner 时 TCP 使用预留读 credit 的有界 stream bridge，UDP 使用双向有界消息队列。收到对端确认后才释放已接纳缓冲与 Fake-IP 租约；回复由 stack owner 编码、分片和 emit。停止等待两侧关闭和所有完成，不会向替换后的设备写入旧代际报文。出站自身没有 HALF_CLOSE 能力时，TUN 不能创造该能力。
 
 ## 嗅探
 

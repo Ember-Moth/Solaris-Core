@@ -9,8 +9,31 @@ static uint32_t get32(FILE *file)
     uint8_t p[4]; CHECK(fread(p, 1, 4, file) == 4);
     return (uint32_t)p[0] << 24u | (uint32_t)p[1] << 16u | (uint32_t)p[2] << 8u | p[3];
 }
+static uint16_t reference_checksum(const uint8_t *p, size_t n)
+{
+    uint32_t sum = 0;
+    while (n > 1u) { sum += ((uint32_t)p[0] << 8u) | p[1]; p += 2; n -= 2; }
+    if (n) sum += (uint32_t)p[0] << 8u;
+    while (sum >> 16u) sum = (sum & 65535u) + (sum >> 16u);
+    return (uint16_t)~sum;
+}
+static void checksum_vectors(void)
+{
+    size_t lengths[] = {0, 1, 2, 3, 7, 8, 9, 17, 1199, 1200, 8959, 9000, 65535, 65536, 65537, 131073};
+    uint8_t *bytes = malloc(131080u); CHECK(bytes);
+    for (size_t i = 0; i < 131080u; ++i) bytes[i] = (uint8_t)(i * 29u + (i >> 8u));
+    for (size_t pattern = 0; pattern < 2u; ++pattern) {
+        for (size_t off = 0; off < 8u; ++off) {
+            for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i)
+                CHECK(solaris_ip_checksum(bytes + off, lengths[i]) == reference_checksum(bytes + off, lengths[i]));
+        }
+        memset(bytes, 255, 131080u);
+    }
+    free(bytes);
+}
 int main(int argc, char **argv)
 {
+    checksum_vectors();
     CHECK(argc == 2); FILE *file = solaris_test_fopen(argv[1], "rb"); CHECK(file);
     uint32_t count = get32(file);
     solaris_budget_t *budget; CHECK(solaris_budget_create(300000, NULL, &budget) == SOLARIS_OK);

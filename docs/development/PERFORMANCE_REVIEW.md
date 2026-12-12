@@ -272,3 +272,128 @@ Linux `ss` 1/8 流的 TX/MiB **670 [635–688] → 538 [509–544] / 653 [600–
 原矩阵的 8 流 Direct 对照触发 Linux 吞吐/CPU 门槛，原结果不替换。该路径不走任何改动层，Linux 的 TCP/relay/SOCKS5 入站目标文件反汇编一致，包数及分配稳定。等量独立 5 对复测，Linux 纯 A/A 吞吐配对 −7.3% [−12.5%, +24.5%]；Direct A/B 的吞吐和 CPU 配对分别为 −0.3% [−10.7%, +11.9%]、+1.3% [−5.2%, +5.3%]；macOS 为 +0.7% [−4.6%, +4.7%]、−1.4% [−3.9%, −0.8%]。原对照异常未复现，不把它归因为加密层变化，也不改写原门槛结果。
 
 macOS 全量 151/151、ASan/UBSan 相关与协议合约 44/44；MinGW x64 `OPENSSL_NO_ASM=ON` 链接通过。Linux 非 root 的 curl 证书检查和 SOCKS5 IPv6 `localhost` 两个已知环境项仍失败；排除两项复测为 148 通过、1 项 TProxy 特权合约跳过。DoT 对端 EOF 观察一次竞态，单独和全量排除复测均通过。
+## TUN 真实链路测量
+
+**状态：真实 TUN 基线 160/160、独立原型 A/B + 采样/丢包 602/602 次成功；合并实现的真实 TUN A/B 201/201 次成功，全部验收门槛通过（见本节末尾）。** Linux aarch64 Lima VM（6 vCPU，Ubuntu、7.3.0-9、GCC 15.3），RelWithDebInfo，veth MTU 固定 1500。VM/宿主同时有其它构建和基准，范围反映共享环境波动。上面的 SDK 合成 peer 数字不是本节基线。
+
+### 复现与口径
+
+在 macOS 主机上运行以下命令（Lima 来宾中需要 `sudo -n` 权限）。脚本只同步到 VM 的 `~/solaris-tunperf`，先以普通用户构建，再持有主机 `/tmp/solaris-bench.lock` 执行 VM 测量。不使用 `~/solaris`、第三方 Python 包、iperf3 或默认 CTest。若需与其他任务交替占用 VM，可按 `--stacks`/`--mtus` 拆分运行矩阵。每条完整命令本身持锁。
+
+```sh
+# 冒烟：两种 TUN 栈、两个对照、上传和下载；只验证连通及计数。
+bash tests/bench/tun_real_lima.sh --mtus 1500 --flows 1 --mib 1 --repeats 1 > tun-smoke.jsonl
+# 基线：两种栈 × 3 MTU × 双向 × 1/8 流 × 5 次；另有两个对照。
+bash tests/bench/tun_real_lima.sh > tun-baseline.jsonl
+python3 tests/bench/tun_real_summary.py < tun-baseline.jsonl > tun-baseline.csv
+# 独立采样，不将采样运行的吞吐当基线；目录相对于 VM 的测量目录。
+bash tests/bench/tun_real_lima.sh --stacks lwip --mtus 1500 --flows 1 --mib 1024 --repeats 1 \
+  --perf-dir build-perf/tun-profile > tun-profile.jsonl
+# 在 VM 测量目录中，以有权限的用户读 perf 数据：
+# perf report --stdio --no-children --sort dso,symbol -i build-perf/tun-profile/lwip-1500-upload-1-1-A.data
+# 单个 1,200 B 段：无丢包对照与确定丢一个包的重传等待。
+bash tests/bench/tun_real_lima.sh --stacks lwip --mtus 1500 --directions download --flows 1 \
+  --loss-probe --idle-seconds 5 > tun-no-loss.jsonl
+bash tests/bench/tun_real_lima.sh --stacks lwip --mtus 1500 --directions download --flows 1 \
+  --loss-probe --drop-first --idle-seconds 5 > tun-loss.jsonl
+# 历史复现：在未实施本轮生产改动的 81242fb worktree 中运行六个原型：
+bash tests/bench/tun_real_ab_lima.sh tun-ab.jsonl
+python3 tests/bench/tun_real_summary.py < tun-ab.jsonl > tun-ab.csv
+```
+
+Linux 不用 Lima 时，按「复现」构建 `build-perf/tests/bench/solaris_bench_host`，在有 `/dev/net/tun`、`unshare` 和 `ip` 的环境运行 `sudo python3 -B tests/bench/tun_real.py build-perf/tests/bench/solaris_bench_host`，参数相同。丢包探针额外需要 `nft`，采样需 `perf` 及相应权限。每次新建匿名 client/engine、server 两个 namespace；在 client namespace 用 `IFF_TUN|IFF_NO_PI` 打开真实 TUN，SDK 采用非阻塞 FD。默认路由进入 TUN；源是 TUN 地址的客户端也用源策略路由进入 TUN，未绑定源的 Solaris Direct 用 connected veth 路由到 server。两个路由在开始前均检查；每轮校验 server 对端地址及 TUN 数据方向的字节。两端都使用内核 TCP；client/server 同一 VM，但不走同 namespace loopback。veth 直连和 Solaris SOCKS5 → Direct 两个对照都走同一 veth（默认始终 1500，`--veth-mtu` 可以单独改）；对照不重复 TUN MTU 这一维。仅 IPv4、1 worker，此处不推及 IPv6、多 worker、真实长 RTT 或同条件的物理网机。
+
+每格默认 256 MiB **总量**均分给流，建立连接并启动所有收发线程后同步开始，连续大块 `sendall`，接收端收齐最后一字节为止，不含半关闭；校验每流字节数及最终 EOF。格顺序按轮打散；同格 A/B 逐轮交替 AB/BA。JSONL 包括 Linux `TCP_INFO` MSS、TUN 包/字节计数与失败格；CSV 报中位数、min–max 及有效/失败轮数，不把失败当作 0。CPU 是两个 `getrusage(RUSAGE_SELF)` 的差（仅 SDK 宿主、用户态 + 内核态，包含各 worker，不含对端进程或未记在 SDK PID 名下的 softirq）；除以单向应用 MiB，不与上面 echo 的双方向 CPU 分子等同。RSS 是宿主进程历史高水位，另报引擎预算峰值。loss probe 在 TUN ingress 安装有计数的单次丢包规则，仅下载一段且等对端收完才关闭，避免 fast retransmit、FIN 或应用数据掩盖重传定时器；`stall_ms` 是从开始到收齐的墙钟时间，须与同 build 无丢包对照。原型 `--idle-seconds` 在建连前采样；合并实现 A/B 改为在 TCP 已建立但未开始传输时，记录 SDK 各线程自愿上下文切换/s（阻塞唤醒的近似值，不是 `sched_wakeup` 精确计数）。
+
+### 基线结果
+
+每格 5 次，256 MiB/次，中位数（min–max）。下载/上传均以 client 为参照。veth 对照没有 Solaris 宿主，CPU 留空。
+
+| 方向 / 流数 | 栈 | TUN MTU | MiB/s | 宿主 CPU ms/MiB |
+| --- | --- | ---: | ---: | ---: |
+| 下载 / 1 | veth | — | 5939 (4557–8189) | — |
+| 下载 / 1 | SOCKS5 → Direct | — | 1351 (1047–1404) | 0.72 (0.71–0.74) |
+| 下载 / 1 | lwIP | 1500 | 237 (178–308) | 4.14 (3.20–5.22) |
+| 下载 / 1 | lwIP | 9000 | 250 (142–309) | 3.95 (3.21–4.59) |
+| 下载 / 1 | lwIP | 65535 | 225 (157–295) | 4.42 (3.37–4.55) |
+| 下载 / 1 | system | 1500 | 178 (161–203) | 5.62 (4.93–6.12) |
+| 下载 / 1 | system | 9000 | 349 (244–375) | 2.86 (2.66–4.00) |
+| 下载 / 1 | system | 65535 | 392 (362–502) | 2.55 (1.99–2.63) |
+| 下载 / 8 | veth | — | 12615 (9605–14087) | — |
+| 下载 / 8 | SOCKS5 → Direct | — | 1045 (767–1092) | 0.79 (0.74–0.99) |
+| 下载 / 8 | lwIP | 1500 | 241 (131–263) | 3.86 (3.08–4.54) |
+| 下载 / 8 | lwIP | 9000 | 134 (115–232) | 4.19 (4.08–5.07) |
+| 下载 / 8 | lwIP | 65535 | 137 (113–243) | 4.39 (3.62–5.58) |
+| 下载 / 8 | system | 1500 | 184 (144–226) | 5.39 (4.43–6.91) |
+| 下载 / 8 | system | 9000 | 326 (267–421) | 3.06 (2.37–3.75) |
+| 下载 / 8 | system | 65535 | 343 (292–362) | 2.61 (1.75–2.84) |
+| 上传 / 1 | veth | — | 6260 (5614–7481) | — |
+| 上传 / 1 | SOCKS5 → Direct | — | 468 (397–523) | 2.13 (1.91–2.51) |
+| 上传 / 1 | lwIP | 1500 | 84 (79–112) | 11.69 (8.89–12.19) |
+| 上传 / 1 | lwIP | 9000 | 86 (75–99) | 11.58 (10.07–13.26) |
+| 上传 / 1 | lwIP | 65535 | 92 (77–113) | 10.85 (8.86–12.95) |
+| 上传 / 1 | system | 1500 | 176 (166–248) | 5.67 (4.04–6.03) |
+| 上传 / 1 | system | 9000 | 259 (194–308) | 3.76 (3.24–4.99) |
+| 上传 / 1 | system | 65535 | 354 (314–478) | 2.81 (2.07–3.18) |
+| 上传 / 8 | veth | — | 12874 (5483–13000) | — |
+| 上传 / 8 | SOCKS5 → Direct | — | 499 (457–537) | 1.97 (1.83–2.15) |
+| 上传 / 8 | lwIP | 1500 | 93 (82–113) | 10.72 (8.77–12.02) |
+| 上传 / 8 | lwIP | 9000 | 99 (75–121) | 9.92 (8.19–13.24) |
+| 上传 / 8 | lwIP | 65535 | 104 (87–123) | 9.60 (8.03–11.46) |
+| 上传 / 8 | system | 1500 | 194 (153–218) | 5.15 (4.59–6.52) |
+| 上传 / 8 | system | 9000 | 258 (253–310) | 3.78 (3.13–3.95) |
+| 上传 / 8 | system | 65535 | 334 (261–339) | 2.43 (2.28–3.05) |
+
+- **lwIP 不随 TUN MTU 明显扩展。** 三种 MTU 的客户端 `TCP_INFO` 发送 MSS 都是 1428 B（1440 cap 减去实测时间戳选项）；下载的接收 MSS 也为 1428 B。8 流下载在大 MTU 的中位数反而低，范围与 1500 重叠；不能归因于 MTU 拉大 TCP 段。最弱是 **lwIP 上传**：84–104 MiB/s、9.60–11.69 CPU ms/MiB；相同 1500 MTU 的 1 流下载则是 237 MiB/s、4.14 ms/MiB。优先采样上传的输入校验、拷贝与分配，不猜它们各占多少。
+- **system + 大 TUN MTU 是本矩阵最强的 TUN 配置。** 1500→65535，单流下载 178→392 MiB/s（2.21×），上传 176→354（2.01×）；两者 CPU/MiB 约减半，8 流方向一致。system 下载的客户端接收 MSS 为 1448 / 8948 / 65483 B；1500 时下载仍是 lwIP 较快。结论不等于换默认栈，也不等于任意 MTU 都会提升。基线的 TUN listener 缺省是 **1500 B**，本轮实施改为 **9000 B**（见 [TUN](TUN.md)）；宿主仍须同步配置实际设备与路由，system 有额外平台/路由约束。
+- SDK 进程 RSS 各格约 18 MiB；逻辑引擎峰值中位数 lwIP **0.62–1.19 MiB**、system **2.03–2.53 MiB**、Direct **0.63–1.15 MiB**。veth 对照只给同 VM 的内存/虚拟链路上界，8 流每次很短，不代表物理网络带宽。
+
+### 原型 A/B、采样与决策
+
+六个独立的 `proto:` 差异保存在 `tests/bench/lwip-prototypes/`。每格以同一重复的 B/A 计算变化，再取中位数；不跨标签比绝对中位数。MTU 1500/9000，双向，1/8 流，5 对 AB/BA。窗口原型的 A 和 B 都用 1 MiB 待处理上限，使两侧可比。
+
+| 原型 | 配对结果 | 决策 |
+| --- | --- | --- |
+| MSS 8940 | **MTU 9000** 上传 +149%/+155%（CPU/MiB −64%/−61%），下载 +45%/+118%（CPU −31%/−38%）；分别为 1/8 流。1500 包含噪声，未见同等收益；9000 的预算峰值比约 0.97–1.01×。 | 实施；IPv4 编译 cap 改为 8960，保留 32 KiB 窗口。 |
+| deferred accept cwnd | 1500 上传 +6%/+15%，9000 +12%/−3%；下载 −1% 至 +2%，多数 min–max 跨零。 | 实施；短连接避免额外的启动轮次，不把长流的全部中位数变化当作确定收益。 |
+| 窗口 256 KiB / 1 MiB | 8 流下载 **−46% 至 −68%**，对应预算峰值约 2.3–8.5×；1 MiB 的 8 流上传预算约 10×。 | 不实施；保持流控和现有 budget。 |
+| 关闭时间戳 | 大多在 ±6% 内（9000 上传 8 流 +10%，范围跨零）。 | 不实施，保留 PAWS 和时间戳信息。 |
+| 关闭 lwIP 入向 TCP 校验 | 单流上传 +7–11%，单流下载 −4 至 −8%，8 流变化不一。 | 不单独按吞吐推进；与宽累加整合，只在受保护的重写边界移除重复校验。 |
+| ACK 合并 | 未做原型。常规 data ACK 比率由 vendored `tcp_ack()` 决定；仅改 `lwipopts.h` 无法安全改变，SACK/乱序还会强制 ACK。 | 不动 vendored core，不损失快速重传信号。 |
+
+- **丢包：**每次确定丢一段，不发送后续段、不用 dup ACK 触发 fast retransmit。各格 stall 中位 **2172–2254 ms**（60 个样本全部 2065–2478 ms），无丢包中位 0.138 ms（0.113–3.517 ms）。这符合名义 3000 ms 的初始 RTO 在握手后被更新、且以 500 ms 慢 tick 推进；不是禁用重传或窗口不够。
+- **热点：**基线 lwIP、1500、下载、1 流的 `perf record -e cpu-clock -F 399 --call-graph dwarf` 叶符号：`solaris_lwip_lwip_standard_chksum` **9.75%**、Solaris `transport_checksum` **9.75%**（合计约 20%），之后 libc 复制约 5–9%，另见内核唤醒及 syscall。未得到 allocator、lwIP 其余输入/输出、timer 等可靠的互斥总占比；不把调用者和其 `memcpy` 子帧重复计入，也不从下载占比推算上传。
+
+### 已批准的实现与复测
+
+1. **大 MSS + 缺省 MTU 9000。** `TCP_MSS=8960`；lwIP netif 使用实际配置的 MTU，IPv6 在 9000 下最多 8940 B，TCP 选项另扣；更高 MTU 不抬高编译 cap，保证 vendored 16382 上限及两倍 MSS 的 32 KiB 收发窗口。system 同样使用监听默认 MTU。宿主负责同步配置实际接口。
+2. **deferred accept 提高 cwnd。** raw accept 返回后 lwIP 会重置 cwnd，因此在 owner 的 deferred accept 以已通告的 peer window 为上限提高初始 cwnd；小窗口/零窗口不降低原值，实际输出仍验证对端的发送窗口。
+3. **本地腿首个数据重传的 200 ms deadline。** 同一 owner 的单个 timer，仅在尚无重传且存在待确认数据时武装；ACK 推进更新 deadline、排空后停止。走 lwIP 的 RTO 准备/提交及拥塞收缩；后续交还原生退避。没有改 250/500 ms 快/慢钟、persist、keepalive、TIME_WAIT、延迟 ACK 或 vendored 源码。SDK contract 丢弃首个短段，要求 300 ms 内收到同序号重传；macOS Debug/ASan 的验证轮约为 202/202 ms（不是实际 TUN FD）。仍须真实 FD 复测包丢失和 idle。
+4. **验证只做一次并共享宽累加。** 入站验证原始 IPv4/TCP，传递已验证元数据；私有 lwIP 注入只改地址/端口，不重算也不再次验证。lwIP 与 Solaris 共同使用可未对齐的 portable 宽累加，外发依旧生成并在重写后修复校验和。旧逐字节实现作为奇数长度、全 1、进位、跨块和未对齐向量的参考；SDK 坏校验包仍拒绝。
+
+```sh
+bash tests/bench/tun_real_release_lima.sh 81242fb /tmp/solaris-tun-release-ab.jsonl
+python3 tests/bench/tun_real_summary.py < /tmp/solaris-tun-release-ab.jsonl > /tmp/solaris-tun-release-ab.csv
+```
+
+脚本以指定 Git 基线 A 对当前 worktree B，同机编译、分别用独立 FetchContent，只在特权运行阶段持有宿主锁。预期 160 条 bulk（两栈、两 MTU、双向、1/8 流、5 对，256 MiB）、40 条丢包/无丢包 probe（无丢包组建连后采样 idle）、1 条 B 的 lwIP/1500/单流下载 profile。
+
+最终 root A/B（A = `81242fb`，B = 本节四项改动；Lima Linux aarch64 真实 TUN FD，内核 TCP 两端，veth MTU 1500，每格 5 对 AB/BA、256 MiB；201/201 成功，含丢包、空闲与 B 的 profile 采样）。成对中位变化，`/` 前后为 1 / 8 流：
+
+| 栈 / MTU / 方向 | MiB/s A → B（1 流） | 配对吞吐 | 配对 CPU/MiB |
+| --- | ---: | ---: | ---: |
+| lwIP 9000 上传 | 89.6 → 336.1 | +286% / +326% | −75% / −77% |
+| lwIP 9000 下载 | 195.8 → 294.2 | +50% / +224% | −42% / −50% |
+| lwIP 1500 上传 | 88.0 → 95.3 | +14% / +13% | −13% / −12% |
+| lwIP 1500 下载 | 176.8 → 222.0 | +24% / +4% | −16% / −14% |
+| system 9000 上传 | 265.5 → 372.6 | +34% / +29% | −27% / −23% |
+| system 9000 下载 | 287.3 → 427.6 | +40% / +34% | −32% / −30% |
+| system 1500 上传 | 169.6 → 209.9 | +24% / +23% | −19% / −18% |
+| system 1500 下载 | 170.7 → 210.7 | +32% / +22% | −24% / −18% |
+
+- 丢一段（短下载、无重复 ACK）：stall 中位 2733 → 201 ms（MTU 1500）、2716 → 202 ms（MTU 9000）。
+- 已建立空闲：自愿上下文切换 4.2 → 4.0 / 4.2 次/s，不高于 A。
+- 引擎预算峰值各格持平（lwIP 0.62–1.15 MiB，system 2.0–2.4 MiB）。
+- `sudo SOLARIS_TEST_REAL_TUN=1` 的 `tun_linux_real_contract` 在 B 上 lwIP 与 system 均通过（未显式配置监听 MTU，走新默认 9000）。
+
+全部验收门槛通过。主机同时有其它构建与基准运行，绝对中位数在不同轮之间漂移，结论只取同格成对变化。

@@ -82,14 +82,15 @@ static solaris_status_t input(environment_t *env, const solaris_address_t *sourc
     const solaris_address_t *destination, uint8_t flags, uint32_t sequence)
 {
     uint8_t bytes[80]; size_t size = tcp_packet(bytes, source, destination, flags, sequence);
-    return env->stack->ops->input(env->stack->state, bytes, size);
+    solaris_ip_packet_t parsed; CHECK(solaris_ip_parse(bytes, size, 1, &parsed) == SOLARIS_OK);
+    return env->stack->ops->input(env->stack->state, bytes, size, &parsed);
 }
 static solaris_status_t emit(void *context, const uint8_t *bytes, size_t size)
 {
     environment_t *env = context;
     if (env->emit_failure) { env->emit_failure = 0; return SOLARIS_EAGAIN; }
     solaris_ip_packet_t packet; CHECK(solaris_ip_parse(bytes, size, 1, &packet) == SOLARIS_OK);
-    if (env->reentrant_emit) CHECK(env->stack->ops->input(env->stack->state, bytes, size) == SOLARIS_EBUSY);
+    if (env->reentrant_emit) CHECK(env->stack->ops->input(env->stack->state, bytes, size, &packet) == SOLARIS_EBUSY);
     env->mapped_source = packet.source; env->mapped_destination = packet.destination; env->emitted++;
     return SOLARIS_OK;
 }
@@ -208,7 +209,8 @@ static void exercise_packets(environment_t *env)
     solaris_address_t other = env->original_source; other.port++;
     CHECK(input(env, &other, &env->original_destination, 16u, 17u) == SOLARIS_EACCESS);
     uint8_t bytes[80]; size_t size = tcp_packet(bytes, &other, &env->original_destination, 2u, 17u);
-    bytes[size - 1u] ^= 1u; CHECK(env->stack->ops->input(env->stack->state, bytes, size) == SOLARIS_EINVAL);
+    bytes[size - 1u] ^= 1u;
+    solaris_ip_packet_t malformed; CHECK(solaris_ip_parse(bytes, size, 1, &malformed) == SOLARIS_EINVAL);
     /* Two active entries plus one more fill the configured three slots. */
     CHECK(input(env, &other, &env->original_destination, 2u, 17u) == SOLARIS_OK);
     solaris_address_t expired = env->mapped_source;

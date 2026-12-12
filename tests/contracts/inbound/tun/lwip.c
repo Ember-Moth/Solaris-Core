@@ -1,4 +1,5 @@
 #include "contracts/inbound/tun_stack.h"
+#include "codec/ip/packet.h"
 #include "runtime/engine/internal.h"
 #include "support/runtime/event.h"
 #include <stdatomic.h>
@@ -70,7 +71,10 @@ static solaris_status_t emit(void *context, const uint8_t *bytes, size_t length)
     fixture_t *test = context;
     if (test->emit_mode == 1) return SOLARIS_EAGAIN;
     if (test->emit_mode == 2) test->stack->ops->close(test->stack->state);
-    if (test->emit_mode == 3) CHECK(test->stack->ops->input(test->stack->state, bytes, length) == SOLARIS_EBUSY);
+    if (test->emit_mode == 3) {
+        solaris_ip_packet_t parsed; CHECK(solaris_ip_parse(bytes, length, 1, &parsed) == SOLARIS_OK);
+        CHECK(test->stack->ops->input(test->stack->state, bytes, length, &parsed) == SOLARIS_EBUSY);
+    }
     event(context, 'P', bytes, (uint32_t)length); return SOLARIS_OK;
 }
 static solaris_status_t accept_connection(void *context, const solaris_address_t *source, const solaris_address_t *destination,
@@ -115,7 +119,11 @@ static void execute(void *context, solaris_status_t posted_status)
     } else if (command->type == 'M') {
         CHECK(command->length == 4u); atomic_store(&test->fail_after, (int32_t)read32(command->bytes));
     } else if (command->type == 'P') {
-        CHECK(test->stack != NULL); rc = test->stack->ops->input(test->stack->state, command->bytes, command->length);
+        CHECK(test->stack != NULL);
+        solaris_ip_packet_t parsed;
+        rc = solaris_ip_parse(command->bytes, command->length, 1, &parsed);
+        if (rc == SOLARIS_OK)
+            rc = test->stack->ops->input(test->stack->state, command->bytes, command->length, &parsed);
     } else if (command->type == 'S') {
         CHECK(test->stack != NULL); test->stack->ops->close(test->stack->state);
     } else {

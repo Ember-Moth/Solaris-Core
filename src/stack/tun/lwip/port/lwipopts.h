@@ -2,6 +2,7 @@
 #define SOLARIS_LWIP_OPTIONS_H
 #include "solaris_lwip_symbols.h"
 #include "solaris_lwip_def.h"
+#include "codec/ip/checksum.h"
 #define LWIP_DONT_PROVIDE_BYTEORDER_FUNCTIONS 1
 #include <stddef.h>
 void *solaris_lwip_allocate(size_t size);
@@ -47,7 +48,9 @@ void solaris_lwip_deallocate(void *pointer);
 #define MEM_CUSTOM_FREE solaris_lwip_deallocate
 #define MEMP_MEM_MALLOC 1
 #define MEM_ALIGNMENT 8
-#define TCP_MSS 1440
+/* IPv4 at MTU 9000. lwIP subtracts the actual IP/TCP headers when
+ * advertising and using the MSS, then clamps to this ceiling. */
+#define TCP_MSS 8960
 #define TCP_WND 32768
 #define TCP_SND_BUF 32768
 #define TCP_SND_QUEUELEN 128
@@ -58,4 +61,8 @@ void solaris_lwip_deallocate(void *pointer);
 #define LWIP_TCP_TIMESTAMPS 1
 #define LWIP_TCP_SACK_OUT 1
 #define LWIP_CHECKSUM_CTRL_PER_NETIF 0
+/* The port's only IP input is TCP validated at the TUN boundary. */
+#define CHECKSUM_CHECK_IP 0
+#define CHECKSUM_CHECK_TCP 0
+#define LWIP_CHKSUM solaris_checksum_native
 #endif

@@ -27,7 +27,7 @@ def open_tun():
     try:
         # Linux TUNSETIFF, IFF_TUN | IFF_NO_PI; create only in our namespace.
         fcntl.ioctl(fd, 0x400454ca, struct.pack('16sH22x', DEVICE.encode(), 0x1001))
-        ip('link', 'set', 'dev', DEVICE, 'mtu', '1500', 'up')
+        ip('link', 'set', 'dev', DEVICE, 'mtu', '9000', 'up')
         ip('addr', 'add', LOCAL, 'dev', DEVICE)
         ip('route', 'add', '198.18.10.0/24', 'dev', DEVICE)
         ip('route', 'add', f'{REACHABLE_DNS}/32', 'dev', DEVICE)
@@ -123,10 +123,10 @@ def run(binary, stack, sniff):
     finally:
         os.close(fd)
     try:
-        config = profile(stack).replace(b'198.19.0.1/16', LOCAL.encode()).replace(b'127.0.0.1/8', LOCAL.encode())
+        config = profile(stack, mtu=None).replace(b'198.19.0.1/16', LOCAL.encode()).replace(b'127.0.0.1/8', LOCAL.encode())
         config = config.replace(DNS.encode(), REACHABLE_DNS.encode())
         if sniff:
-            config = config.replace(b'mtu=1500,', b'mtu=1500, sniff=true, sniff-tls-ports=*, sniff-override-destination=true,')
+            config = config.replace(b'dns-hijack=', b'sniff=true, sniff-tls-ports=*, sniff-override-destination=true, dns-hijack=')
             config = config.replace(b'[Host]\n', f'[Host]\n{SNI}=127.0.0.1\n'.encode())
             config = config.replace(b'FINAL,REJECT', f'DOMAIN,{SNI},DIRECT\nFINAL,REJECT'.encode())
         h.command('N', config)

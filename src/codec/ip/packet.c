@@ -1,30 +1,20 @@
 #include "codec/ip/packet.h"
-#include <string.h>
+#include "codec/ip/checksum.h"
 
 static uint16_t read16(const uint8_t *p) { return (uint16_t)((uint16_t)p[0] << 8u | p[1]); }
 static void write16(uint8_t *p, uint16_t n) { p[0] = (uint8_t)(n >> 8u); p[1] = (uint8_t)n; }
-static uint32_t sum_bytes(const uint8_t *p, size_t n, uint32_t sum)
-{
-    while (n > 1u) { sum += read16(p); p += 2; n -= 2; }
-    if (n) sum += (uint32_t)*p << 8u;
-    return sum;
-}
-static uint16_t finish(uint32_t sum)
-{
-    while (sum >> 16u) sum = (sum & 65535u) + (sum >> 16u);
-    return (uint16_t)~sum;
-}
 uint16_t solaris_ip_checksum(const uint8_t *bytes, size_t length)
-{ return finish(sum_bytes(bytes, length, 0)); }
+{ return (uint16_t)~solaris_checksum_order(solaris_checksum_native(bytes, length)); }
 static uint16_t transport_checksum(const uint8_t *p, const solaris_ip_packet_t *ip)
 {
-    uint32_t sum = 0;
+    uint32_t sum = solaris_checksum_native(p + ip->transport_offset, ip->transport_length);
     if (ip->protocol != SOLARIS_IP_ICMP) {
-        if (ip->source.family == SOLARIS_ADDRESS_IPV4) sum = sum_bytes(p + 12, 8, 0);
-        else sum = sum_bytes(p + 8, 32, 0);
-        sum += (uint32_t)ip->transport_length + ip->protocol;
+        if (ip->source.family == SOLARIS_ADDRESS_IPV4) sum += solaris_checksum_native(p + 12, 8);
+        else sum += solaris_checksum_native(p + 8, 32);
+        sum += solaris_checksum_order((uint16_t)ip->transport_length);
+        sum += solaris_checksum_order(ip->protocol);
     }
-    return finish(sum_bytes(p + ip->transport_offset, ip->transport_length, sum));
+    return (uint16_t)~solaris_checksum_order(solaris_checksum_fold(sum));
 }
 solaris_status_t solaris_ip_parse(const uint8_t *p, size_t n, int verify, solaris_ip_packet_t *out)
 {
@@ -98,6 +88,19 @@ solaris_status_t solaris_ip_parse(const uint8_t *p, size_t n, int verify, solari
     ip.payload_offset = offset + header; ip.payload_length = n - ip.payload_offset;
     *out = ip; return SOLARIS_OK;
 }
+void solaris_ip_rewrite_fields(uint8_t *p, const solaris_ip_packet_t *ip,
+                               const solaris_address_t *source, const solaris_address_t *destination)
+{
+    if (ip->source.family == SOLARIS_ADDRESS_IPV4) {
+        memcpy(p + 12, source->ip, 4); memcpy(p + 16, destination->ip, 4);
+    } else {
+        memcpy(p + 8, source->ip, 16); memcpy(p + 24, destination->ip, 16);
+    }
+    if (ip->protocol == SOLARIS_IP_TCP || ip->protocol == SOLARIS_IP_UDP) {
+        write16(p + ip->transport_offset, source->port);
+        write16(p + ip->transport_offset + 2, destination->port);
+    }
+}
 solaris_status_t solaris_ip_rewrite(uint8_t *p, size_t n,
                                     const solaris_address_t *source, const solaris_address_t *destination)
 {
@@ -106,19 +109,13 @@ solaris_status_t solaris_ip_rewrite(uint8_t *p, size_t n,
     if (rc != SOLARIS_OK) return rc;
     if (!source || !destination || source->family != ip.source.family || destination->family != source->family)
         return SOLARIS_EINVAL;
+    solaris_ip_rewrite_fields(p, &ip, source, destination);
     if (source->family == SOLARIS_ADDRESS_IPV4) {
-        memcpy(p + 12, source->ip, 4); memcpy(p + 16, destination->ip, 4);
         p[10] = p[11] = 0;
         write16(p + 10, solaris_ip_checksum(p, ip.transport_offset));
-    } else {
-        memcpy(p + 8, source->ip, 16); memcpy(p + 24, destination->ip, 16);
     }
     uint8_t *t = p + ip.transport_offset;
-    size_t checksum_offset;
-    if (ip.protocol == SOLARIS_IP_TCP || ip.protocol == SOLARIS_IP_UDP) {
-        write16(t, source->port); write16(t + 2, destination->port);
-        checksum_offset = ip.protocol == SOLARIS_IP_TCP ? 16u : 6u;
-    } else checksum_offset = 2u;
+    size_t checksum_offset = ip.protocol == SOLARIS_IP_TCP ? 16u : ip.protocol == SOLARIS_IP_UDP ? 6u : 2u;
     write16(t + checksum_offset, 0);
     uint16_t checksum = transport_checksum(p, &ip);
     if (!checksum && ip.protocol == SOLARIS_IP_UDP) checksum = 65535u;

@@ -409,7 +409,7 @@ void solaris_tun_options_init(solaris_tun_options_t *options)
     if (!options) return;
     memset(options, 0, sizeof(*options));
     options->stack = SOLARIS_TUN_STACK_LWIP;
-    options->mtu = 1500; options->tcp_flow_limit = 512; options->udp_association_limit = 512;
+    options->mtu = SOLARIS_TUN_DEFAULT_MTU; options->tcp_flow_limit = 512; options->udp_association_limit = 512;
     options->udp_mapping_limit = 64; options->pending_byte_limit = 262144; options->pending_packet_limit = 64;
     options->idle_timeout_ms = 60000; options->open_timeout_ms = 10000;
 }
@@ -521,7 +521,7 @@ static solaris_status_t input_packet(solaris_tun_t *tun, const uint8_t *packet, 
         tun->stats.unsupported++;
         return SOLARIS_ENOTSUP;
     }
-    if (ip.protocol == SOLARIS_IP_TCP) rc = tun->stack->ops->input(tun->stack->state, packet, length);
+    if (ip.protocol == SOLARIS_IP_TCP) rc = tun->stack->ops->input(tun->stack->state, packet, length, &ip);
     else if (ip.protocol == SOLARIS_IP_UDP) {
         solaris_buffer_t *payload;
         rc = solaris_buffer_copy(solaris_executor_budget(tun->scope.owner), packet + ip.payload_offset,

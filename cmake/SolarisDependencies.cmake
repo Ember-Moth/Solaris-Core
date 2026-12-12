@@ -132,7 +132,8 @@ if("lwip" IN_LIST SOLARIS_DEPENDENCIES)
     target_include_directories(solaris_lwip PUBLIC
         "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/third_party/lwip>"
         "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src/stack/tun/lwip/port>"
-        "$<BUILD_INTERFACE:${solaris_lwip_SOURCE_DIR}/src/include>")
+        "$<BUILD_INTERFACE:${solaris_lwip_SOURCE_DIR}/src/include>"
+        PRIVATE "${PROJECT_SOURCE_DIR}/src")
     if(SOLARIS_SANITIZER STREQUAL "address")
         target_compile_options(solaris_lwip PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
     elseif(SOLARIS_SANITIZER STREQUAL "thread")

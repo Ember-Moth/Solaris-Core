@@ -18,11 +18,11 @@ def checksum(data):
     return (~total) & 65535
 
 
-def packet(source, destination, sport, dport, seq, ack, flags, payload=b""):
+def packet(source, destination, sport, dport, seq, ack, flags, payload=b"", mss=1360, window=65535):
     src, dst = ipaddress.ip_address(source), ipaddress.ip_address(destination)
-    options = b"\x02\x04\x05\x50" if flags & 2 else b""
+    options = struct.pack("!BBH", 2, 4, mss) if flags & 2 else b""
     tcp = struct.pack("!HHIIBBHHH", sport, dport, seq, ack, ((20 + len(options)) // 4) << 4,
-                      flags, 65535, 0, 0) + options + payload
+                      flags, window, 0, 0) + options + payload
     pseudo = src.packed + dst.packed + (struct.pack("!BBH", 0, 6, len(tcp)) if src.version == 4 else struct.pack("!I3xB", len(tcp), 6))
     tcp = tcp[:16] + struct.pack("!H", checksum(pseudo + tcp)) + tcp[18:]
     if src.version == 4:

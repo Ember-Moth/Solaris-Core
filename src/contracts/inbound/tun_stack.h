@@ -6,7 +6,8 @@
 #include "runtime/executor/executor.h"
 
 typedef struct solaris_tun_stack solaris_tun_stack_t;
-enum { SOLARIS_TUN_STACK_LWIP = 1, SOLARIS_TUN_STACK_SYSTEM = 2 };
+struct solaris_ip_packet;
+enum { SOLARIS_TUN_STACK_LWIP = 1, SOLARIS_TUN_STACK_SYSTEM = 2, SOLARIS_TUN_DEFAULT_MTU = 9000 };
 /* All methods and callbacks are owner-only. Packets are bare IP, borrowed
  * until return. emit must copy before returning if it queues a packet.
  * EAGAIN is bounded output congestion; TCP retransmission remains in stack. */
@@ -46,7 +47,9 @@ typedef struct solaris_tun_stack_options {
 } solaris_tun_stack_options_t;
 
 typedef struct solaris_tun_stack_ops {
-    solaris_status_t (*input)(void *state, const uint8_t *packet, size_t length);
+    /* The caller must structurally validate the exact packet and verify its checksums. */
+    solaris_status_t (*input)(void *state, const uint8_t *packet, size_t length,
+                              const struct solaris_ip_packet *parsed);
     void (*close)(void *state);
 } solaris_tun_stack_ops_t;
 struct solaris_tun_stack { const solaris_tun_stack_ops_t *ops; void *state; };

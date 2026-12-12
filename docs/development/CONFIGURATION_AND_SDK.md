@@ -194,11 +194,11 @@ Web = http, 127.0.0.1, 7890, authentication=LocalUsers
 Socks = socks5, ::1, 7891, udp-relay=true, authentication=LocalUsers
 Public = mixed, 127.0.0.1, 7892, authentication=""
 Resolver = dns, 127.0.0.1, 1053
-Tun0 = tun, stack=lwip, inet4=198.19.0.1/16, inet6=fd00::1/64, mtu=1500, dns-hijack="198.19.0.2:53, [fd00::2]:53"
+Tun0 = tun, stack=lwip, inet4=198.19.0.1/16, inet6=fd00::1/64, mtu=9000, dns-hijack="198.19.0.2:53, [fd00::2]:53"
 ```
 
 套接字监听 `名称 = 类型, 数字地址, 端口[, 参数=值...]` 的端口仅 1–65535，地址不经过 DNS；IPv6 地址不加方括号、不带 scope。
-自有包源的 `tun` 监听写作 `名称 = tun[, 参数=值...]`，没有地址/端口位置参数，不接受 socket bind override。
+自有包源的 `tun` 监听写作 `名称 = tun[, 参数=值...]`，没有地址/端口位置参数，不接受 socket bind override。`mtu` 缺省 9000；由宿主将实际 VPN 接口配置为监听使用的同一值。
 重名、相同端点或同地址族同端口的通配地址重叠均拒绝。宿主需要临时端口时，在 prepare 中按已有 listener ID 显式覆盖端口为 0。
 类型是模块注册名；未知或已裁掉的类型报同一条 `SOLARIS_ENOTSUP`（unknown or disabled in this build）。
 

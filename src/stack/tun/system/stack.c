@@ -308,15 +308,15 @@ static solaris_status_t allocate_entry(system_stack_t *stack, system_family_t *f
     }
     return SOLARIS_EAGAIN;
 }
-static solaris_status_t input(void *context, const uint8_t *bytes, size_t size)
+static solaris_status_t input(void *context, const uint8_t *bytes, size_t size, const solaris_ip_packet_t *parsed)
 {
     system_stack_t *stack = context;
     if (!solaris_executor_is_owner(stack->scope.owner)) return SOLARIS_ETHREAD;
     if (stack->scope.cancelled || !solaris_executor_accepting(stack->scope.owner)) return SOLARIS_ECLOSED;
     if (stack->processing) return SOLARIS_EBUSY;
     if (size > stack->options.mtu) return SOLARIS_EMSGSIZE;
-    solaris_ip_packet_t packet; solaris_status_t rc = solaris_ip_parse(bytes, size, 1, &packet);
-    if (rc != SOLARIS_OK) return rc;
+    const solaris_ip_packet_t packet = *parsed;
+    solaris_status_t rc;
     if (packet.protocol != SOLARIS_IP_TCP) return SOLARIS_ENOTSUP;
     if (packet.source.port == 0u || packet.destination.port == 0u || packet.hop_limit == 0u ||
         !unicast(&packet.source) || !unicast(&packet.destination)) return SOLARIS_EINVAL;
@@ -386,7 +386,7 @@ solaris_status_t solaris_tun_system_create_with_services(const solaris_tun_stack
         (options->address4.family == 0u && options->address6.family == 0u)) return SOLARIS_EINVAL;
     solaris_tun_stack_options_t selected = *options;
     if (selected.flow_limit == 0u) selected.flow_limit = 1024u;
-    if (selected.mtu == 0u) selected.mtu = 1500u;
+    if (selected.mtu == 0u) selected.mtu = SOLARIS_TUN_DEFAULT_MTU;
     if (selected.pending_byte_limit == 0u) selected.pending_byte_limit = 256u * 1024u;
     if (selected.idle_timeout_ms == 0u) selected.idle_timeout_ms = 60000u;
     if (selected.flow_limit > SYSTEM_PORT_COUNT || selected.mtu > UINT16_MAX || selected.mtu < 576u ||

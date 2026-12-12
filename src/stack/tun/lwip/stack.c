@@ -1,5 +1,6 @@
 #include "contracts/inbound/tun_stack.h"
 #include "codec/ip/packet.h"
+#include "runtime/executor/uv.h"
 #include "lwip/init.h"
 #include "lwip/netif.h"
 #include "lwip/ip.h"
@@ -36,7 +37,7 @@ struct lwip_flow {
     flow_read_t *read_head, *read_tail;
     flow_write_t *write_head, *write_tail;
     solaris_io_snapshot_t stats;
-    uint64_t last_activity;
+    uint64_t last_activity, rto_at;
     size_t read_bytes;
     uint16_t port;
     solaris_status_t close_status;
@@ -49,6 +50,9 @@ struct lwip_stack {
     solaris_scope_t scope;
     solaris_deferred_t cleanup;
     solaris_deadline_t *timer;
+    uv_timer_t local_rto;
+    size_t rto_pending;
+    int rto_initialized;
     struct netif netif;
     struct tcp_pcb *listener;
     lwip_flow_t *flows;
@@ -106,8 +110,67 @@ static struct tcp_pcb *flow_any_pcb(const lwip_flow_t *flow)
     if (pcb == NULL) for (pcb = tcp_tw_pcbs; pcb != NULL; pcb = pcb->next) if (pcb_matches(pcb, flow)) break;
     return pcb;
 }
+/* Only accelerate the first retry of outstanding local-leg data. The
+ * original fast/slow timer still owns delayed ACKs, persist, keepalive,
+ * TIME_WAIT and subsequent RTO/backoff. No extra timer runs without data. */
+#define LOCAL_RTO_MS 200u
+#define NS_PER_MS UINT64_C(1000000)
+static void local_rto_tick(uv_timer_t *timer);
+static void arm_local_rto(lwip_stack_t *stack, uint64_t delay_ms)
+{
+    if (uv_timer_start(&stack->local_rto, local_rto_tick, delay_ms, 0u) != 0)
+        stack_close_status(stack, SOLARIS_EIO);
+}
+static void clear_local_rto(lwip_flow_t *flow)
+{
+    if (flow->rto_at == 0u) return;
+    flow->rto_at = 0u;
+    if (--flow->stack->rto_pending == 0u && !flow->stack->closing) (void)uv_timer_stop(&flow->stack->local_rto);
+}
+static void watch_local_rto(lwip_flow_t *flow)
+{
+    lwip_stack_t *stack = flow->stack;
+    if (stack->closing || flow->closing) return;
+    uint64_t due = solaris_executor_now_ns(stack->options.owner) + LOCAL_RTO_MS * NS_PER_MS;
+    if (flow->rto_at == 0u && ++stack->rto_pending == 1u) arm_local_rto(stack, LOCAL_RTO_MS);
+    flow->rto_at = due;
+}
+static void local_rto_tick(uv_timer_t *timer)
+{
+    lwip_stack_t *stack = timer->data;
+    uint64_t now = solaris_executor_now_ns(stack->options.owner), next = UINT64_MAX;
+    for (lwip_flow_t *flow = stack->flows; flow != NULL && !stack->closing; flow = flow->next) {
+        if (flow->rto_at == 0u) continue;
+        if (flow->closing) { clear_local_rto(flow); continue; }
+        if (flow->rto_at > now) {
+            if (flow->rto_at < next) next = flow->rto_at;
+            continue;
+        }
+        clear_local_rto(flow);
+        struct tcp_pcb *pcb = flow_pcb(flow);
+        if (pcb == NULL || pcb->nrtx != 0u || (pcb->flags & TF_INFR) != 0u || pcb->persist_backoff != 0u ||
+            tcp_rexmit_rto_prepare(pcb) != ERR_OK) continue;
+        /* Match the congestion response of tcp_slowtmr. Give the retry at
+         * least one full slow tick before the native RTO can fire again. */
+        pcb->rtime = 0;
+        if (pcb->rto < 2) pcb->rto = 2;
+        tcpwnd_size_t half = LWIP_MIN(pcb->cwnd, pcb->snd_wnd) >> 1;
+        tcpwnd_size_t minimum = (tcpwnd_size_t)(2u * pcb->mss);
+        pcb->ssthresh = LWIP_MAX(half, minimum);
+        pcb->cwnd = pcb->mss;
+        pcb->bytes_acked = 0;
+        tcp_rexmit_rto_commit(pcb);
+    }
+    if (!stack->closing && next != UINT64_MAX) arm_local_rto(stack, (next - now + NS_PER_MS - 1u) / NS_PER_MS);
+}
+static void local_rto_closed(uv_handle_t *handle)
+{
+    lwip_stack_t *stack = handle->data;
+    solaris_scope_release(&stack->scope);
+}
 static void flow_abort(lwip_flow_t *flow)
 {
+    clear_local_rto(flow);
     struct tcp_pcb *pcb = flow_any_pcb(flow);
     if (pcb != NULL) { tcp_arg(pcb, NULL); tcp_err(pcb, NULL); tcp_abort(pcb); }
 }
@@ -135,6 +198,10 @@ static err_t emit_packet(struct netif *netif, struct pbuf *p)
             stack->emitting = 1;
             rc = stack->options.emit(stack->options.context, bytes, p->tot_len);
             stack->emitting = 0;
+            if (rc == SOLARIS_OK && parsed.payload_length && flow->established && flow->rto_at == 0u) {
+                struct tcp_pcb *pcb = flow_pcb(flow);
+                if (pcb != NULL && pcb->nrtx == 0u && pcb->persist_backoff == 0u) watch_local_rto(flow);
+            }
         }
     } else rc = SOLARIS_EINVAL;
     solaris_buffer_release(buffer);
@@ -189,6 +256,9 @@ static void flow_pump(void *context)
     lwip_flow_t *flow = context; lwip_stack_t *stack = flow->stack;
     if (stack->closing && (!flow->closing || flow->graceful)) flow_close(flow, SOLARIS_ECANCELLED);
     if (!flow->closing && flow->established && !flow->accepted) {
+        /* lwIP resets the initial cwnd after returning from accept_tcp. */
+        struct tcp_pcb *pcb = flow_pcb(flow);
+        if (pcb != NULL && pcb->snd_wnd > pcb->cwnd) pcb->cwnd = pcb->snd_wnd;
         solaris_status_t rc = stack->options.accept(stack->options.context, &flow->source, &flow->destination,
             &flow->stream, &flow->callbacks, &flow->context, &flow->admission);
         if (flow->admission.release) flow->admission.release(flow->admission.context);
@@ -204,6 +274,7 @@ static void flow_pump(void *context)
             (flow->close_status == SOLARIS_OK ? SOLARIS_ECANCELLED : flow->close_status) : SOLARIS_OK);
     }
     if (flow->graceful) {
+        clear_local_rto(flow);
         /* The application has observed both half-closes. tcp_close transfers
          * the remaining ACK/retransmission work to lwIP; the tuple remains
          * alive independently of the expired stream handle through TIME_WAIT. */
@@ -344,7 +415,13 @@ static err_t receive_tcp(void *context, struct tcp_pcb *pcb, struct pbuf *p, err
     flow_schedule(flow); return ERR_OK;
 }
 static err_t sent_tcp(void *context, struct tcp_pcb *pcb, u16_t length)
-{ (void)pcb; (void)length; flow_schedule(context); return ERR_OK; }
+{
+    lwip_flow_t *flow = context;
+    if (pcb->unacked == NULL) clear_local_rto(flow);
+    else if (length != 0u) watch_local_rto(flow);
+    flow_schedule(flow);
+    return ERR_OK;
+}
 static err_t poll_tcp(void *context, struct tcp_pcb *pcb)
 { (void)pcb; flow_schedule(context); return ERR_OK; }
 static void error_tcp(void *context, err_t status)
@@ -378,6 +455,7 @@ static void cancel_stack(void *context)
     lwip_stack_t *stack = context;
     if (!stack->closing) { stack->closing = 1; stack->close_status = SOLARIS_ECANCELLED; }
     if (stack->timer != NULL) solaris_deadline_cancel(stack->timer);
+    if (stack->rto_initialized) uv_close((uv_handle_t *)&stack->local_rto, local_rto_closed);
     if (!stack->cleanup.queued) {
         solaris_scope_retain(&stack->scope);
         solaris_status_t rc = solaris_executor_defer(stack->scope.owner, &stack->cleanup); assert(rc == SOLARIS_OK); (void)rc;
@@ -386,7 +464,8 @@ static void cancel_stack(void *context)
 static void done_stack(void *context)
 {
     lwip_stack_t *stack = context;
-    assert(stack->flows == NULL && stack->timer == NULL && tcp_active_pcbs == NULL && tcp_tw_pcbs == NULL);
+    assert(stack->flows == NULL && stack->timer == NULL && stack->rto_pending == 0u &&
+           tcp_active_pcbs == NULL && tcp_tw_pcbs == NULL);
     active = NULL; atomic_flag_clear_explicit(&admitted, memory_order_release);
     if (stack->accepted) stack->options.on_close(stack->options.context, stack->close_status);
     if (stack->options.parent) solaris_scope_release(stack->options.parent);
@@ -423,15 +502,15 @@ static void timer_tick(void *context, solaris_status_t status)
     }
     solaris_scope_release(&stack->scope);
 }
-static solaris_status_t input_stack(void *state, const uint8_t *packet, size_t length)
+static solaris_status_t input_stack(void *state, const uint8_t *packet, size_t length, const solaris_ip_packet_t *verified)
 {
     lwip_stack_t *stack = state;
     if (!solaris_executor_is_owner(stack->options.owner)) return SOLARIS_ETHREAD;
     if (stack->closing) return SOLARIS_ECLOSED;
     if (stack->emitting) return SOLARIS_EBUSY;
     if (length > stack->options.mtu || length > UINT16_MAX) return SOLARIS_EMSGSIZE;
-    solaris_ip_packet_t parsed; solaris_status_t rc = solaris_ip_parse(packet, length, 1, &parsed);
-    if (rc != SOLARIS_OK) return rc;
+    const solaris_ip_packet_t parsed = *verified;
+    solaris_status_t rc;
     if (parsed.protocol != SOLARIS_IP_TCP ||
         (parsed.source.family == SOLARIS_ADDRESS_IPV4 ? stack->options.address4.family == 0u : stack->options.address6.family == 0u)) return SOLARIS_ENOTSUP;
     int created = 0; lwip_flow_t *flow = stack->flows;
@@ -466,8 +545,9 @@ static solaris_status_t input_stack(void *state, const uint8_t *packet, size_t l
     assert(p->len == p->tot_len); memcpy(p->payload, packet, length);
     solaris_address_t source, destination;
     internal_address(parsed.source.family, 1, flow->port, &source); internal_address(parsed.source.family, 0, 443u, &destination);
-    rc = solaris_ip_rewrite(p->payload, length, &source, &destination);
-    if (rc != SOLARIS_OK) { pbuf_free(p); return rc; }
+    /* The exact original packet passed boundary verification. The mutated
+     * packet is consumed only by this lwIP port, which does no RX recheck. */
+    solaris_ip_rewrite_fields(p->payload, &parsed, &source, &destination);
     err_t err = ip_input(p, &stack->netif);
     if (err != ERR_OK) pbuf_free(p);
     if (stack->entropy_failed) { stack_close_status(stack, SOLARIS_EIO); return SOLARIS_EIO; }
@@ -488,7 +568,7 @@ solaris_status_t solaris_tun_lwip_create(const solaris_tun_stack_options_t *opti
     lwip_stack_t *stack = solaris_memory_allocate(solaris_executor_budget(options->owner), sizeof(*stack));
     if (stack == NULL) return SOLARIS_ENOMEM;
     memset(stack, 0, sizeof(*stack)); stack->options = *options;
-    if (stack->options.mtu == 0u) stack->options.mtu = 1500u;
+    if (stack->options.mtu == 0u) stack->options.mtu = SOLARIS_TUN_DEFAULT_MTU;
     if (stack->options.flow_limit == 0u) stack->options.flow_limit = 1024u;
     if (stack->options.pending_byte_limit == 0u) stack->options.pending_byte_limit = 65536u;
     if (stack->options.idle_timeout_ms == 0u) stack->options.idle_timeout_ms = 120000u;
@@ -500,6 +580,10 @@ solaris_status_t solaris_tun_lwip_create(const solaris_tun_stack_options_t *opti
     solaris_status_t rc = solaris_scope_init(&stack->scope, options->owner, cancel_stack, done_stack, stack);
     if (rc != SOLARIS_OK) { active = NULL; atomic_flag_clear_explicit(&admitted, memory_order_release); solaris_memory_free(stack); return rc; }
     if (options->parent) solaris_scope_retain(options->parent);
+    if (uv_timer_init(solaris_executor_loop(options->owner), &stack->local_rto) != 0) {
+        stack_close_status(stack, SOLARIS_EIO); return SOLARIS_EIO;
+    }
+    stack->local_rto.data = stack; stack->rto_initialized = 1; solaris_scope_retain(&stack->scope);
     lwip_init();
     ip4_addr_t address4, mask, gateway; IP4_ADDR(&address4, 198u, 18u, 0u, 1u); IP4_ADDR(&mask, 255u, 255u, 255u, 252u); ip4_addr_set_zero(&gateway);
     if (netif_add(&stack->netif, &address4, &mask, &gateway, stack, init_netif, ip_input) == NULL) { stack_close_status(stack, SOLARIS_ENOMEM); return SOLARIS_ENOMEM; }

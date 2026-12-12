@@ -145,6 +145,7 @@ static void execute(void *context, solaris_status_t status)
         }
         solaris_tun_options_t options;
         solaris_tun_options_init(&options);
+        options.mtu = 1500u; /* Exercise fragmentation at a deliberately small MTU. */
         options.owner = test->owner;
         options.context = test;
         options.emit = emit;

@@ -14,6 +14,10 @@ typedef struct solaris_ip_packet {
  * route IPv4 options. Bounded IPv6 hop/destination option chains supported. */
 solaris_status_t solaris_ip_parse(const uint8_t *packet, size_t length,
                                   int verify_checksums, solaris_ip_packet_t *out);
+/* Rewrite fields of the exact parsed packet without repairing checksums.
+ * Only for a private consumer that does not verify the rewritten bytes. */
+void solaris_ip_rewrite_fields(uint8_t *packet, const solaris_ip_packet_t *parsed,
+                               const solaris_address_t *source, const solaris_address_t *destination);
 /* In-place tuple rewrite with complete IPv4/TCP/UDP checksum repair. */
 solaris_status_t solaris_ip_rewrite(uint8_t *packet, size_t length,
                                     const solaris_address_t *source,

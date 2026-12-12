@@ -697,6 +697,11 @@ if(SOLARIS_BUILD_TESTS AND BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
                 set_tests_properties(tun_sdk_${backend}_contract PROPERTIES TIMEOUT 60 LABELS "m3;M3-C01;M3-T01;M3-T02;M3-T03")
             endif()
         endforeach()
+        if("tun_lwip" IN_LIST solaris_enabled_modules)
+            add_test(NAME tun_sdk_lwip_performance_contract COMMAND "${Python3_EXECUTABLE}"
+                "${PROJECT_SOURCE_DIR}/tests/support/inbound/tun/performance.py" "$<TARGET_FILE:solaris_tun_sdk_tests>")
+            set_tests_properties(tun_sdk_lwip_performance_contract PROPERTIES TIMEOUT 30)
+        endif()
         if("tun_lwip" IN_LIST solaris_enabled_modules AND SOLARIS_ENABLE_RULE_CIDR AND
            SOLARIS_ENABLE_SNIFF_HTTP AND SOLARIS_ENABLE_SNIFF_TLS)
             add_test(NAME tun_sdk_sniff_contract COMMAND "${Python3_EXECUTABLE}"
